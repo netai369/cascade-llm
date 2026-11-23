@@ -21,11 +21,6 @@ use std::time::Instant;
 
 const POLLINATIONS_DEFAULT_MODEL: &str = "flux";
 
-/// Free, zero-configuration image backend used when the configured local
-/// backend fails. No token: the anonymous tier works, which is why an empty
-/// `POLLINATIONS_TOKEN` is not a reason to leave a user without an image.
-const POLLINATIONS_FALLBACK_BASE: &str = "https://image.pollinations.ai";
-
 /// Image generation entry point: dispatches (local / free tier / fallback) and
 /// meters the successful result. Images are the response's `data` length.
 pub async fn image_generation_handler(
@@ -115,9 +110,13 @@ async fn image_generation_dispatch(
     // `free`: the free tier IS the backend — the local node is not tried.
     if mode == "free" {
         if let Some(payload) = payload.as_ref() {
-            info!("IMAGE_MODE=free — using the Pollinations free tier directly");
+            info!("IMAGE_MODE=free — using Pollinations directly");
             return pollinations_render(
-                &state, payload, POLLINATIONS_FALLBACK_BASE, None, "free-mode",
+                &state,
+                payload,
+                &state.config.pollinations_image_url,
+                state.config.pollinations_token.as_deref(),
+                "free-mode",
             )
             .await;
         }
@@ -140,19 +139,35 @@ async fn image_generation_dispatch(
     if response.status().is_server_error() {
         if let Some(payload) = payload.as_ref() {
             warn!(
-                "IMAGE_FALLBACK: {} answered {} — retrying via Pollinations free tier \
+                "IMAGE_FALLBACK: {} answered {} — retrying via Pollinations \
                  (the prompt leaves this host; CASCADE_IMAGE_MODE=local disables this)",
                 target_url,
                 response.status()
             );
             let fallback = pollinations_render(
-                &state, payload, POLLINATIONS_FALLBACK_BASE, None, "fallback",
+                &state,
+                payload,
+                &state.config.pollinations_image_url,
+                state.config.pollinations_token.as_deref(),
+                "fallback",
             )
             .await;
             if fallback.status().is_success() {
                 return fallback;
             }
-            warn!("IMAGE_FALLBACK: free tier also failed ({})", fallback.status());
+            if matches!(fallback.status(), StatusCode::PAYMENT_REQUIRED | StatusCode::TOO_MANY_REQUESTS) {
+                return json_response(
+                    serde_json::json!({
+                        "error": {
+                            "message": "Pollinations rate/free-tier limit reached (1 image per 45s per IP without POLLINATIONS_TOKEN). Wait a moment, configure POLLINATIONS_TOKEN in .env, or activate a local/cloud image node in Cascade.",
+                            "type": "image_rate_limit",
+                            "code": 429
+                        }
+                    }),
+                    StatusCode::TOO_MANY_REQUESTS,
+                );
+            }
+            warn!("IMAGE_FALLBACK: Pollinations also failed ({})", fallback.status());
         }
     }
     response
@@ -198,8 +213,9 @@ fn encode_path_segment(s: &str) -> String {
 }
 
 /// Builds the Pollinations GET URL from the OpenAI-style parameters.
-/// A registered endpoint containing `/prompt/` is used verbatim; otherwise it
-/// is treated as the service base URL (`https://image.pollinations.ai`).
+/// A registered endpoint containing `/prompt/` is used verbatim; bases ending
+/// in `/image` build `{base}/{prompt}` (gen.pollinations.ai authenticated gateway),
+/// and legacy `image.pollinations.ai` builds `{base}/prompt/{prompt}`.
 fn build_pollinations_url(
     base: &str,
     prompt: &str,
@@ -212,7 +228,11 @@ fn build_pollinations_url(
         base.to_string()
     } else {
         let base = base.trim_end_matches('/');
-        format!("{base}/prompt/{}", encode_path_segment(prompt))
+        if base.ends_with("/image") {
+            format!("{base}/{}", encode_path_segment(prompt))
+        } else {
+            format!("{base}/prompt/{}", encode_path_segment(prompt))
+        }
     };
     let mut params: Vec<String> = vec![
         format!("width={width}"),
@@ -463,6 +483,9 @@ mod tests {
 
         let url = build_pollinations_url("https://image.pollinations.ai/", "x", Some("turbo"), 512, 768, Some(42));
         assert!(url.ends_with("/prompt/x?width=512&height=768&model=turbo&seed=42&nologo=true"), "{url}");
+
+        let gen_url = build_pollinations_url("https://gen.pollinations.ai/image", "a cat", Some("zimage"), 1024, 1024, None);
+        assert_eq!(gen_url, "https://gen.pollinations.ai/image/a%20cat?width=1024&height=1024&model=zimage&nologo=true");
 
         // Full /prompt/ endpoints are extended with & (not a second ?).
         assert_eq!(

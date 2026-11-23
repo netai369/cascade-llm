@@ -55,6 +55,7 @@ fn allowed(method: &str, path: &str) -> bool {
         | ("GET", "inference-nodes")
         | ("GET", "budget")
         | ("GET", "costs")
+        | ("GET", "costs/records")
         | ("GET", "providers")
         | ("GET", "settings")
         | ("GET", "flavors")
@@ -69,11 +70,17 @@ fn allowed(method: &str, path: &str) -> bool {
         | ("POST", "inference-nodes/pollinations")
         | ("POST", "cloud-toggle")
         | ("POST", "reconcile")
+        | ("POST", "budget")
         | ("PUT", "budget")
         | ("PUT", "settings")
+        | ("POST", "settings")
         | ("POST", "external-llms")
         | ("POST", "external-llms/discover")
         | ("POST", "external-llms/reconcile") => true,
+
+        // --- per-instance / per-node ------------------------------------
+        // GET/DELETE `/instances/{id}` and GET/POST/DELETE on `/inference-nodes/{id}[/{verb}]`.
+        ("GET" | "DELETE", p) if single_slug_path("instances", p) => true,
 
         // --- generic OpenAI-compatible endpoints (per entry) --------------
         // PUT/DELETE `external-llms/{id}` and POST `external-llms/{id}/test`.
@@ -101,6 +108,14 @@ fn allowed(method: &str, path: &str) -> bool {
 
         _ => false,
     }
+}
+
+fn single_slug_path(prefix: &str, p: &str) -> bool {
+    let segs: Vec<&str> = p.split('/').collect();
+    segs.len() == 2
+        && segs[0] == prefix
+        && !segs[1].is_empty()
+        && segs[1].chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// `external-llms/{id}` (PUT, DELETE) and `external-llms/{id}/test` (POST).
@@ -151,15 +166,23 @@ pub async fn proxy(
     };
 
     let (parts, body) = request.into_parts();
-    let url = format!("{}/api/v1/{}", base, tail);
+    let mut url = format!("{}/api/v1/{}", base.trim_end_matches('/'), tail);
+    if let Some(q) = parts.uri.query().filter(|q| !q.is_empty()) {
+        url.push('?');
+        url.push_str(q);
+    }
     tracing::debug!("provisioner proxy: {} {}", method_str, url);
 
     let mut builder = state
         .http_client
         .request(method.clone(), &url)
-        .timeout(std::time::Duration::from_secs(120));
+        .timeout(std::time::Duration::from_secs(120))
+        .header("x-knowledge-user-role", "admin");
     if let Some(key) = &state.config.provisioner_api_key {
         builder = builder.header("x-api-key", key);
+    }
+    if let Some(secret) = &state.config.proxy_secret {
+        builder = builder.header("x-knowledge-proxy-secret", secret);
     }
     if let Some(ct) = parts.headers.get("content-type") {
         builder = builder.header("content-type", ct.clone());
@@ -230,9 +253,13 @@ pub async fn status(State(state): State<Arc<GatewayState>>) -> Response {
     if let Some(base) = state.config.provisioner_url.as_deref() {
         let mut req = state
             .http_client
-            .get(format!("{}/api/v1/health", base.trim_end_matches('/')));
+            .get(format!("{}/api/v1/health", base.trim_end_matches('/')))
+            .header("x-knowledge-user-role", "admin");
         if let Some(key) = &state.config.provisioner_api_key {
             req = req.header("x-api-key", key);
+        }
+        if let Some(secret) = &state.config.proxy_secret {
+            req = req.header("x-knowledge-proxy-secret", secret);
         }
         match req.timeout(std::time::Duration::from_secs(5)).send().await {
             Ok(r) if r.status().is_success() => {

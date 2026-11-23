@@ -76,6 +76,18 @@ pub struct AppConfig {
     /// server-side on purpose: the browser authenticates to *us* with the admin
     /// key and never sees this.
     pub provisioner_api_key: Option<String>,
+    /// Base URL of stack-health-api (STACK_HEALTH_URL, default
+    /// http://stack-health-api:8083) for proxying host-privileged OVMS/model
+    /// controls into Cascade's Local Engine tab.
+    pub stack_health_url: Option<String>,
+    /// Proof-of-proxy shared secret (KNOWLEDGE_PROXY_SECRET) forwarded on
+    /// server-to-server admin requests to stack-health-api.
+    pub proxy_secret: Option<String>,
+    /// Optional Pollinations API key (POLLINATIONS_TOKEN) and image base URL
+    /// (POLLINATIONS_IMAGE_URL). When a token is set, gen.pollinations.ai/image
+    /// is used by default unless overridden.
+    pub pollinations_token: Option<String>,
+    pub pollinations_image_url: String,
     /// Bearer token sent to local static llama upstreams (LLAMA_API_KEY).
     /// Read once at startup; empty/unset means no header (today's behavior).
     pub llama_api_key: Option<String>,
@@ -317,15 +329,43 @@ impl AppConfig {
                 .ok()
                 .filter(|s| !s.is_empty())
                 .or_else(|| Some("http://netai-gpu-provisioner:8091".to_string())),
-            // KNOWLEDGE_API_KEY is the stack-wide service key the provisioner's
-            // `require_api_key` checks, so it is the natural default here; the
-            // dedicated variable exists so a deployment can hand the gateway a
-            // differently scoped credential.
-            provisioner_api_key: std::env::var("GPU_PROVISIONER_API_KEY")
+            // `GPU_PROVISIONER_ADMIN_KEY` is required by gpu-provisioner mutating
+            // routes; fall back to GPU_PROVISIONER_API_KEY / KNOWLEDGE_API_KEY
+            // for read-only deployments. Proxy secret + admin role header are also
+            // attached in `provisioner.rs`.
+            provisioner_api_key: std::env::var("GPU_PROVISIONER_ADMIN_KEY")
                 .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| std::env::var("GPU_PROVISIONER_API_KEY").ok())
                 .filter(|s| !s.is_empty())
                 .or_else(|| std::env::var("KNOWLEDGE_API_KEY").ok())
                 .filter(|s| !s.is_empty()),
+            stack_health_url: std::env::var("STACK_HEALTH_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| Some("http://stack-health-api:8083".to_string())),
+            proxy_secret: std::env::var("KNOWLEDGE_PROXY_SECRET")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            pollinations_token: std::env::var("POLLINATIONS_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            pollinations_image_url: std::env::var("POLLINATIONS_IMAGE_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if std::env::var("POLLINATIONS_TOKEN")
+                        .ok()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false)
+                    {
+                        "https://gen.pollinations.ai/image".to_string()
+                    } else {
+                        "https://image.pollinations.ai".to_string()
+                    }
+                }),
             llama_api_key: std::env::var("LLAMA_API_KEY").ok().filter(|s| !s.is_empty()),
             service_api_key: std::env::var("CASCADE_API_KEY").ok().filter(|s| !s.is_empty()),
             public_url: std::env::var("CASCADE_PUBLIC_URL").ok().filter(|s| !s.is_empty()),

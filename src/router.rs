@@ -109,6 +109,16 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
                 .put(crate::provisioner::proxy)
                 .delete(crate::provisioner::proxy),
         )
+        .route("/web/api/host-engine/status", get(crate::engine::status))
+        .route("/api/host-engine/status", get(crate::engine::status))
+        .route(
+            "/web/api/host-engine/*tail",
+            get(crate::engine::proxy).post(crate::engine::proxy),
+        )
+        .route(
+            "/api/host-engine/*tail",
+            get(crate::engine::proxy).post(crate::engine::proxy),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             handlers::require_admin,

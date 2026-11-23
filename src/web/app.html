@@ -221,6 +221,13 @@
     .gw-cards .stat .v { font-size: .95rem; margin-top: .1rem; }
     .gw-cards .stat .s { font-size: .66rem; }
     @media (min-width: 1600px) { .gw-cards { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
+    .model-sel-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: .75rem; }
+    .model-sel-card { background: var(--input-bg); border: 1px solid var(--card-border); border-radius: var(--radius); padding: .75rem; display: flex; flex-direction: column; gap: .45rem; }
+    .model-sel-card label { font-size: .75rem; text-transform: uppercase; letter-spacing: .05em; color: var(--text-faint); font-weight: 600; }
+    .model-sel-card select { width: 100%; }
+    .range-pills { display: flex; gap: .35rem; flex-wrap: wrap; align-items: center; }
+    .btn.sm.active { background: var(--accent-soft-bg); color: var(--accent); border-color: var(--accent); font-weight: 600; }
+    .rules-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: .75rem; }
     footer.page { text-align: center; padding: 1.5rem; color: var(--text-faint); font-size: .78rem; }
 
     @media (max-width: 900px) {
@@ -248,23 +255,24 @@
 
   <div class="shell">
     <nav class="side" aria-label="Sections">
-      <div class="grp">Operate</div>
-      <button class="tab active" data-view="overview"><span class="ic">◈</span>Overview</button>
-      <button class="tab" data-view="backends"><span class="ic">▤</span>Backends<span class="count" id="cnt-backends">–</span></button>
-      <button class="tab" data-view="fleet"><span class="ic">▣</span>GPU fleet<span class="count" id="cnt-fleet">–</span></button>
-      <div class="grp">Supply</div>
-      <button class="tab" data-view="providers"><span class="ic">◈</span>Providers<span class="count" id="cnt-providers">–</span></button>
-      <button class="tab" data-view="models"><span class="ic">◇</span>Models<span class="count" id="cnt-models">–</span></button>
-      <div class="grp">Connect</div>
-      <button class="tab" data-view="access"><span class="ic">↗</span>External access</button>
-      <div class="grp">Configure</div>
-      <button class="tab" data-view="routing"><span class="ic">⇄</span>Routing</button>
-      <button class="tab" data-view="diagnostics"><span class="ic">⚑</span>Diagnostics</button>
+      <div class="grp" data-i18n="cascade.nav.operate">Operate</div>
+      <button class="tab active" data-view="overview"><span class="ic">◈</span><span data-i18n="cascade.nav.overview">Overview</span></button>
+      <button class="tab" data-view="backends"><span class="ic">▤</span><span data-i18n="cascade.nav.backends">Backends</span><span class="count" id="cnt-backends">–</span></button>
+      <button class="tab" data-view="engine"><span class="ic">⚙</span><span data-i18n="cascade.nav.engine">Local engine</span></button>
+      <button class="tab" data-view="fleet"><span class="ic">▣</span><span data-i18n="cascade.nav.fleet">GPU fleet</span><span class="count" id="cnt-fleet">–</span></button>
+      <div class="grp" data-i18n="cascade.nav.supply">Supply</div>
+      <button class="tab" data-view="providers"><span class="ic">◈</span><span data-i18n="cascade.nav.providers">Providers</span><span class="count" id="cnt-providers">–</span></button>
+      <button class="tab" data-view="models"><span class="ic">◇</span><span data-i18n="cascade.nav.models">Models</span><span class="count" id="cnt-models">–</span></button>
+      <div class="grp" data-i18n="cascade.nav.connect">Connect</div>
+      <button class="tab" data-view="access"><span class="ic">↗</span><span data-i18n="cascade.nav.access">External access</span></button>
+      <div class="grp" data-i18n="cascade.nav.configure">Configure</div>
+      <button class="tab" data-view="routing"><span class="ic">⇄</span><span data-i18n="cascade.nav.routing">Routing</span></button>
+      <button class="tab" data-view="diagnostics"><span class="ic">⚑</span><span data-i18n="cascade.nav.diagnostics">Diagnostics</span></button>
       <div class="foot">
         <div id="foot-uptime">uptime –</div>
         <div id="foot-admin"></div>
         <div class="btn-row" style="margin-top:.5rem">
-          <button class="btn sm" id="btn-refresh-all">Refresh all</button>
+          <button class="btn sm" id="btn-refresh-all" data-i18n="cascade.btn.refreshAll">Refresh all</button>
         </div>
       </div>
     </nav>
@@ -384,46 +392,163 @@
 
       </section>
 
-      <!-- ============================== FLEET ============================= -->
-      <section class="view" id="view-fleet">
-        <h1>GPU fleet</h1>
-        <p class="sub">Provisioned and hosted-API nodes. These land in the <a href="#" data-goto="backends">registry</a> when they are ready and activated — the two views are one system, so they are managed together here.</p>
+      <!-- ============================ LOCAL ENGINE ========================= -->
+      <section class="view" id="view-engine">
+        <h1 data-i18n="cascade.engine.title">Local engine</h1>
+        <p class="sub" data-i18n="cascade.engine.sub">Live host inference engine telemetry (OVMS / vLLM / llama.cpp), local model slot selector, and backend configuration.</p>
 
         <div class="panel">
-          <h2>Provisioner</h2>
-          <div id="fl-provisioner"><div class="state loading">Checking provisioner…</div></div>
+          <h2>
+            <span data-i18n="cascade.engine.telemetry">Host engine &amp; loaded models</span>
+            <span class="spacer"></span>
+            <label class="small muted row" style="gap:.35rem;text-transform:none;letter-spacing:0">
+              <input type="checkbox" id="eng-autorefresh" checked>
+              <span data-i18n="cascade.engine.autorefresh">Auto-refresh 5s</span>
+            </label>
+            <button class="btn sm" id="eng-restart" style="display:none" data-i18n="cascade.engine.restart">Restart engine</button>
+            <button class="btn sm" id="eng-refresh" data-i18n="health.refresh">Refresh</button>
+          </h2>
+          <div id="eng-status"><div class="state loading">Loading engine telemetry…</div></div>
+          <div id="eng-err" class="state error" style="display:none;margin-top:.6rem"></div>
+          <div id="eng-models" style="margin-top:.8rem"></div>
         </div>
 
         <div class="panel">
-          <h2>Instances <span class="spacer"></span><span class="hint">any state that still bills is flagged</span></h2>
+          <h2>
+            <span data-i18n="cascade.engine.selector">Model selection</span>
+            <span class="spacer"></span>
+            <span class="badge idle" id="eng-sel-backend">—</span>
+          </h2>
+          <p class="small muted" style="margin-bottom:.7rem" id="eng-sel-note" data-i18n="registry.modelselection.note">Select which model to use for each role. Changes apply after a container restart.</p>
+          <div class="model-sel-grid" id="eng-sel-grid">
+            <div class="model-sel-card" data-role="main">
+              <label for="eng-sel-main" data-i18n="registry.modelselection.main">Main Model</label>
+              <select id="eng-sel-main"></select>
+              <button class="btn sm primary eng-apply-btn" data-role="main" data-i18n="registry.modelselection.apply">Apply</button>
+            </div>
+            <div class="model-sel-card" data-role="aux">
+              <label for="eng-sel-aux" data-i18n="registry.modelselection.aux">Aux Model</label>
+              <select id="eng-sel-aux"></select>
+              <button class="btn sm primary eng-apply-btn" data-role="aux" data-i18n="registry.modelselection.apply">Apply</button>
+            </div>
+            <div class="model-sel-card" data-role="embedding">
+              <label for="eng-sel-embedding" data-i18n="registry.modelselection.embedding">Embedding Model</label>
+              <select id="eng-sel-embedding"></select>
+              <button class="btn sm primary eng-apply-btn" data-role="embedding" data-i18n="registry.modelselection.apply">Apply</button>
+            </div>
+            <div class="model-sel-card" data-role="reranker">
+              <label for="eng-sel-reranker" data-i18n="registry.modelselection.reranker">Reranker Model</label>
+              <select id="eng-sel-reranker"></select>
+              <button class="btn sm primary eng-apply-btn" data-role="reranker" data-i18n="registry.modelselection.apply">Apply</button>
+            </div>
+          </div>
+          <p class="small faint" style="margin-top:.7rem" data-i18n="cascade.engine.downloadHint">Download or switch local candidate directories on the host using <code>scripts/setup-ovms-models.sh</code> or <code>scripts/download-models.sh</code>.</p>
+        </div>
+
+        <div class="panel">
+          <h2>
+            <span data-i18n="cascade.engine.settings">Backend configuration</span>
+            <span class="spacer"></span>
+            <button class="btn sm" id="eng-set-reload" data-i18n="health.refresh">Refresh</button>
+          </h2>
+          <div id="eng-settings"><div class="state loading">Loading engine settings…</div></div>
+          <div class="btn-row" style="margin-top:.8rem">
+            <button class="btn primary" id="eng-set-save" style="display:none" data-i18n="registry.modelselection.settings.save">Save Settings</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================== FLEET ============================= -->
+      <section class="view" id="view-fleet">
+        <h1 data-i18n="cascade.fleet.title">GPU fleet</h1>
+        <p class="sub" data-i18n="cascade.fleet.sub">Provisioned and hosted-API nodes. These land in the <a href="#" data-goto="backends">registry</a> when they are ready and activated — the two views are one system, so they are managed together here.</p>
+
+        <div class="panel">
+          <h2 data-i18n="cascade.fleet.provisioner">Provisioner</h2>
+          <div id="fl-provisioner"><div class="state loading">Checking provisioner…</div></div>
+        </div>
+
+        <div class="panel" id="fl-rent-panel">
+          <h2>
+            <span data-i18n="cascade.fleet.rentTitle">Rent cloud GPU / inference node</span>
+            <span class="spacer"></span>
+            <button class="btn sm" id="fl-rent-cheapest-extract" data-i18n="cascade.fleet.rentCheapestExtract">Provision cheapest extraction GPU</button>
+          </h2>
+          <div class="f-row">
+            <label class="f"><span data-i18n="gpu.nodes.catalogModel">Catalog model</span>
+              <select id="fl-rent-model"><option value="">— catalog —</option></select></label>
+            <label class="f"><span data-i18n="gpu.nodes.hfOverride">HF repo override</span>
+              <input type="text" id="fl-rent-hf" placeholder="org/model-GGUF:Q4_K_M" autocomplete="off"></label>
+            <label class="f"><span data-i18n="gpu.nodes.role">Role</span>
+              <select id="fl-rent-role">
+                <option value="main">main</option>
+                <option value="auxiliary">auxiliary</option>
+                <option value="ocr">ocr</option>
+              </select></label>
+            <label class="f"><span data-i18n="gpu.nodes.context">Context</span>
+              <input type="number" id="fl-rent-ctx" min="2048" step="1024" value="8192"></label>
+          </div>
+          <div class="f-row">
+            <label class="f"><span data-i18n="gpu.nodes.gpuFilter">GPU filter</span>
+              <input type="text" id="fl-rent-gpu" placeholder="RTX 4090, H100…"></label>
+            <label class="f"><span data-i18n="gpu.nodes.region">Region</span>
+              <input type="text" id="fl-rent-region" placeholder="eu-central"></label>
+            <label class="f"><span data-i18n="gpu.nodes.minVram">Min VRAM (GB)</span>
+              <input type="number" id="fl-rent-vram" min="4" placeholder="16"></label>
+            <label class="f"><span data-i18n="gpu.nodes.maxPrice">Max $/hr</span>
+              <input type="number" id="fl-rent-cost" min="0.01" step="0.05" placeholder="0.90"></label>
+          </div>
+          <div class="btn-row">
+            <button class="btn primary" id="fl-find-offers" data-i18n="gpu.btn.findOffers">Find inference offers</button>
+            <button class="btn" id="fl-find-extract" data-i18n="gpu.btn.findExtractOffers">Find extraction offers</button>
+            <span class="small faint" id="fl-rent-status"></span>
+          </div>
+          <div id="fl-offers-wrap" style="display:none;margin-top:.85rem"></div>
+        </div>
+
+        <div class="panel">
+          <h2><span data-i18n="cascade.fleet.instances">Instances</span> <span class="spacer"></span><span class="hint" data-i18n="cascade.fleet.instancesHint">any state that still bills is flagged</span></h2>
           <div id="fl-instances"><div class="state loading">Loading instances…</div></div>
         </div>
 
         <div class="panel">
-          <h2>Inference nodes <span class="spacer"></span>
-            <button class="btn sm" id="fl-reconcile">Reconcile into registry</button>
-            <a class="btn sm" href="/gpu-provisioner/" target="_blank" rel="noopener">Open full provisioner UI ↗</a>
+          <h2><span data-i18n="cascade.fleet.nodes">Inference nodes</span> <span class="spacer"></span>
+            <button class="btn sm" id="fl-reconcile" data-i18n="cascade.fleet.reconcile">Reconcile into registry</button>
           </h2>
           <div id="fl-nodes"><div class="state loading">Loading inference nodes…</div></div>
         </div>
 
         <div class="grid2">
           <div class="panel">
-            <h2>Budget</h2>
+            <h2 data-i18n="gpu.budget.title">Budget</h2>
             <div id="fl-budget"><div class="state loading">Loading budget…</div></div>
           </div>
           <div class="panel">
-            <h2>Cost — last 7 days</h2>
+            <h2>
+              <span data-i18n="cascade.fleet.costs">Spend</span>
+              <span class="spacer"></span>
+              <span class="range-pills" id="fl-costs-presets">
+                <button type="button" class="btn sm" data-days="7">7d</button>
+                <button type="button" class="btn sm active" data-days="14">14d</button>
+                <button type="button" class="btn sm" data-days="30">30d</button>
+                <button type="button" class="btn sm" data-days="90">90d</button>
+                <button type="button" class="btn sm" data-days="3650" data-i18n="gpu.costs.all">All</button>
+              </span>
+            </h2>
+            <div class="row" style="margin-bottom:.6rem;font-size:.78rem">
+              <label class="row" style="gap:.3rem"><span data-i18n="gpu.costs.since">From</span><input type="date" id="fl-costs-since"></label>
+              <label class="row" style="gap:.3rem"><span data-i18n="gpu.costs.until">To</span><input type="date" id="fl-costs-until"></label>
+              <button type="button" class="btn sm" id="fl-costs-apply" data-i18n="gpu.costs.apply">Apply</button>
+              <span class="small faint" id="fl-costs-range-label"></span>
+            </div>
             <div class="chartwrap" id="fl-cost-chart"></div>
             <div id="fl-cost-providers" style="margin-top:.7rem"></div>
           </div>
         </div>
 
-        <div class="grid2">
-          <div class="panel">
-            <h2>GPU admission rules</h2>
-            <div id="fl-rules"><div class="state loading">Loading rules…</div></div>
-          </div>
+        <div class="panel" id="fl-rules-panel">
+          <h2 data-i18n="cascade.fleet.rules">GPU admission rules</h2>
+          <div id="fl-rules"><div class="state loading">Loading rules…</div></div>
         </div>
 
       </section>
@@ -558,18 +683,13 @@
         </div>
 
         <div class="panel">
-          <h2>Personal API keys <span class="spacer"></span><span class="hint">metered per user · <code>/api/llm/v1</code> · <code>nbk_…</code></span></h2>
-          <p class="small muted" style="margin-bottom:.8rem">
-            Created through the billing service, scoped to the signed-in user's tenant and billed to that account.
-            The key is shown once. Every user can also manage their own keys in the
-            <a href="/billing/" target="_blank" rel="noopener">billing dashboard ↗</a>.
+          <h2><span data-i18n="cascade.access.personalKeys">Personal API keys</span> <span class="spacer"></span><span class="hint">metered per user · <code>/api/llm/v1</code> · <code>nbk_…</code></span></h2>
+          <p class="small muted" style="margin-bottom:.8rem" data-i18n="cascade.access.personalKeysDesc">
+            Personal API keys are scoped to each user account and metered through the Billing portal. Create, inspect and revoke personal keys directly in Billing &amp; Credits.
           </p>
-          <div class="f-row">
-            <label class="f"><span>Label</span><input type="text" id="ac-key-label" placeholder="e.g. Android app" autocomplete="off">
-              <span class="h">A name so you can tell keys apart later.</span></label>
+          <div class="btn-row">
+            <a class="btn primary" href="/billing/#keys" data-i18n="cascade.access.manageBilling">Manage personal keys in Billing ↗</a>
           </div>
-          <div class="btn-row"><button class="btn primary" id="ac-key-create">Create key</button><span class="small faint" id="ac-key-note"></span></div>
-          <div id="ac-keys" class="mt" style="margin-top:.9rem"><div class="state loading">Loading keys…</div></div>
         </div>
 
         <div class="panel">
@@ -885,7 +1005,13 @@ function fmtUptime(sec) {
   if (h) return `${h}h ${m}m`;
   return `${m}m ${sec % 60}s`;
 }
-function fmtMoney(v) { return v == null ? "—" : "$" + Number(v).toFixed(4).replace(/0+$/, "").replace(/\.$/, ""); }
+function fmtMoney(v, cur) {
+  if (v == null || !Number.isFinite(Number(v))) return "—";
+  const n = Number(v);
+  if (cur === undefined) return "$" + n.toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
+  const sym = cur === "EUR" ? "€" : cur === "USD" ? "$" : (cur ? cur + " " : "");
+  return sym + (n < 0.01 && n > 0 ? n.toFixed(4) : n.toFixed(2));
+}
 function fmtAge(iso) {
   if (!iso) return "—";
   const t = Date.parse(iso);
@@ -1029,9 +1155,31 @@ function showModal(title, text) {
 $("#modal-close").addEventListener("click", () => { const m = $("#modal"); if (m.close) m.close(); else m.removeAttribute("open"); });
 
 /* =========================================================================
+ * I18N (delegates to /theme/netai-lang.js + /multilang/{lang}.json)
+ * ========================================================================= */
+function t(key, fallback, vars) {
+  const got = (window.NetAILang && typeof window.NetAILang.t === "function") ? window.NetAILang.t(key) : null;
+  let s = (got && got !== key) ? String(got) : fallback;
+  if (vars) Object.keys(vars).forEach((k) => { s = s.split("{" + k + "}").join(String(vars[k])); });
+  return s;
+}
+function applyLocalI18n() {
+  if (window.NetAILang && typeof window.NetAILang.apply === "function") {
+    try { window.NetAILang.apply(); } catch {}
+  }
+  const title = t("cascade.title", "Cascade LLM — Gateway Console");
+  if (title) document.title = title;
+}
+window.addEventListener("netai-lang-ready", applyLocalI18n);
+window.addEventListener("netai-lang-changed", () => {
+  applyLocalI18n();
+  refreshView(activeView);
+});
+
+/* =========================================================================
  * NAVIGATION
  * ========================================================================= */
-const VIEWS = ["overview", "backends", "fleet", "providers", "models", "access", "routing", "diagnostics"];
+const VIEWS = ["overview", "backends", "engine", "fleet", "providers", "models", "access", "routing", "diagnostics"];
 let activeView = "overview";
 
 function showView(name) {
@@ -1040,8 +1188,10 @@ function showView(name) {
   VIEWS.forEach((v) => $("#view-" + v).classList.toggle("active", v === name));
   $$(".side button.tab").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
   if (location.hash.slice(1) !== name) history.replaceState(null, "", "#" + name);
+  armEnginePolling();
   refreshView(name);
 }
+window.addEventListener("hashchange", () => showView(location.hash.slice(1) || "overview"));
 $$(".side button.tab").forEach((b) => b.addEventListener("click", () => showView(b.dataset.view)));
 document.addEventListener("click", (e) => {
   const go = e.target.closest("[data-goto]");
@@ -1083,9 +1233,9 @@ function stamp() {
 
 async function refreshView(name) {
   const fn = ({
-    overview: refreshOverview, backends: refreshBackends, fleet: refreshFleet,
-    providers: refreshProviders, models: refreshModels, access: refreshAccess,
-    routing: refreshSettings, diagnostics: refreshDiagnostics,
+    overview: refreshOverview, backends: refreshBackends, engine: refreshEngine,
+    fleet: refreshFleet, providers: refreshProviders, models: refreshModels,
+    access: refreshAccess, routing: refreshSettings, diagnostics: refreshDiagnostics,
   })[name];
   if (!fn) return;
   try { await fn(); stamp(); }
@@ -1414,6 +1564,333 @@ async function updateImageStatus() {
 }
 
 /* =========================================================================
+ * LOCAL ENGINE (host-privileged passthrough via /web/api/host-engine/*)
+ * ========================================================================= */
+function hostEng(path, opts) { return api("/web/api/host-engine/" + path, opts); }
+
+let engineTimer = null;
+let engineInFlight = false;
+let engineContainerName = "";
+const engineAppliedModel = {};
+
+function engineNum(v) {
+  if (v === null || v === undefined || typeof v === "boolean") return null;
+  if (typeof v === "string" && v.trim() === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+function engineCount(v) { const n = engineNum(v); return n === null ? null : String(Math.round(n)); }
+function engineLatency(ms) { const n = engineNum(ms); return n === null ? "—" : (Math.round(n * 10) / 10) + " ms"; }
+function engineBytes(b) {
+  const n = engineNum(b);
+  if (n === null) return "—";
+  if (n >= 1e9) return (n / 1e9).toFixed(1) + " GB";
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + " MB";
+  return Math.round(n) + " B";
+}
+function enginePerc(v) {
+  const n = engineNum(v);
+  if (n === null) return null;
+  return String(Math.round(n >= 0 && n <= 1 ? n * 100 : n)) + "%";
+}
+function engineDigest(kind, extra) {
+  const e = extra && typeof extra === "object" ? extra : {};
+  const parts = [];
+  if (kind === "ovms") {
+    const llm = e.llm || {};
+    if (llm.main || llm.think) parts.push(String(llm.main || llm.think));
+    if (e.tokenizer && e.tokenizer.state) parts.push("tokenizer " + String(e.tokenizer.state));
+    const inf = e.inference || {};
+    const total = engineCount(inf.total_requests);
+    if (total !== null) parts.push(total + " " + t("registry.engine.requests", "requests"));
+  } else if (kind === "vllm") {
+    const kv = enginePerc(e.kv_cache_usage_perc);
+    if (kv !== null) parts.push("KV cache " + kv);
+    const mc = engineCount(e.kv_cache_max_concurrency);
+    if (mc !== null) parts.push("max-concurrency " + mc);
+  } else if (kind === "llamacpp") {
+    const busy = engineCount(e.slots_busy), total = engineCount(e.slots_total);
+    if (busy !== null || total !== null) parts.push("slots " + (busy ?? "?") + "/" + (total ?? "?"));
+    const fill = enginePerc(e.context_fill);
+    if (fill !== null) parts.push("ctx fill " + fill);
+  } else if (kind === "ollama") {
+    const loaded = engineCount(e.loaded), installed = engineCount(e.installed);
+    if (loaded !== null || installed !== null) parts.push((loaded ?? "?") + " loaded / " + (installed ?? "?") + " installed");
+  } else if (kind === "vmlx") {
+    const loaded = engineCount(e.loaded), reqs = engineCount(e.total_requests), mem = engineBytes(e.memory_bytes);
+    if (loaded !== null) parts.push(loaded + " loaded");
+    if (reqs !== null) parts.push(reqs + " requests");
+    if (mem !== "—") parts.push(mem);
+  }
+  return parts.join(" · ");
+}
+function engineModelDetails(m) {
+  const parts = [];
+  if (m.graph_file) parts.push("graph " + String(m.graph_file));
+  if (m.queue_max != null && m.queue_max !== "") parts.push("pool " + String(m.queue_max));
+  const cacheSz = engineNum(m.cache_size);
+  if (m.cache_dynamic) parts.push(t("registry.engine.cachedyn", "KV cache dynamic"));
+  else if (cacheSz !== null) parts.push("cache " + cacheSz + " GB");
+  const batch = engineCount(m.max_num_batched_tokens); if (batch !== null) parts.push("batch " + batch);
+  const mc = engineCount(m.max_concurrency); if (mc !== null) parts.push("max-conc " + mc);
+  const queued = engineCount(m.queued_requests); if (queued !== null) parts.push("queued " + queued);
+  const genTok = engineCount(m.generation_tokens); if (genTok !== null) parts.push("gen " + genTok);
+  const ctx = engineCount(m.context_tokens); if (ctx !== null) parts.push("ctx " + ctx);
+  const vram = engineNum(m.vram_bytes), sz = engineNum(m.size_bytes);
+  if (vram !== null) parts.push(engineBytes(vram) + " VRAM");
+  else if (sz !== null) parts.push(engineBytes(sz));
+  if (m.quantization) parts.push(String(m.quantization));
+  if (m.parameters) parts.push(String(m.parameters));
+  return parts.length ? parts.join(" · ") : "—";
+}
+
+async function loadEngineTelemetry() {
+  if (engineInFlight) return;
+  engineInFlight = true;
+  const statusBox = $("#eng-status"), errBox = $("#eng-err"), modelsBox = $("#eng-models");
+  try {
+    const data = await hostEng("engine", { timeout: 10000 });
+    const eng = data && data.engine;
+    const topErr = data && data.error ? String(data.error) : "";
+    if (!eng) {
+      clear(statusBox); clear(modelsBox);
+      errBox.style.display = "block";
+      errBox.textContent = topErr || t("registry.engine.none", "No engine telemetry available.");
+      $("#eng-restart").style.display = "none";
+      return;
+    }
+    engineContainerName = eng.container || "";
+    $("#eng-restart").style.display = engineContainerName ? "" : "none";
+    const digest = engineDigest(eng.kind, eng.extra);
+    clear(statusBox).append(el("dl", { class: "kv" }, [
+      el("dt", { text: "Engine" }), el("dd", { class: "row" }, [
+        el("strong", { text: eng.label || eng.kind || "—" }),
+        eng.kind ? badge(eng.kind, "info") : null,
+        badge(eng.available ? t("registry.engine.available", "available") : t("registry.engine.unavailable", "unavailable"), eng.available ? "ok" : "err"),
+      ]),
+      el("dt", { text: "Endpoint" }), el("dd", { class: "small mono", text: eng.endpoint || "—" }),
+      el("dt", { text: "Container" }), el("dd", { class: "small mono", text: eng.container || "—" }),
+      el("dt", { text: "Device" }), el("dd", { class: "small", text: eng.device || "—" }),
+      eng.version ? el("dt", { text: "Version" }) : null,
+      eng.version ? el("dd", { class: "small", text: eng.version }) : null,
+      digest ? el("dt", { text: "Telemetry" }) : null,
+      digest ? el("dd", { class: "small muted", text: digest }) : null,
+    ]));
+    if (eng.error || topErr) { errBox.style.display = "block"; errBox.textContent = String(eng.error || topErr); }
+    else errBox.style.display = "none";
+
+    const models = Array.isArray(data.models) ? data.models : [];
+    if (!models.length) { emptyState(modelsBox, t("registry.models.empty", "No models reported."), ""); return; }
+    const tbl = el("table", {}, [el("thead", {}, [el("tr", {}, [
+      el("th", { text: t("registry.th.model", "Model") }),
+      el("th", { text: t("registry.th.role", "Role") }),
+      el("th", { text: t("registry.th.state", "State") }),
+      el("th", { text: t("registry.th.device", "Device") }),
+      el("th", { text: t("registry.th.active", "Active") }),
+      el("th", { text: t("registry.th.totalreq", "Total requests") }),
+      el("th", { text: t("registry.th.avglatency", "Avg latency") }),
+      el("th", { text: t("registry.th.queue", "Queue") }),
+      el("th", { text: t("registry.th.details", "Details") }),
+    ])])]);
+    const tb = el("tbody");
+    models.forEach((m) => {
+      const loaded = m.state === "loaded";
+      tb.append(el("tr", {}, [
+        el("td", { class: "small mono", text: m.id || "—" }),
+        el("td", { class: "small", text: m.role || "—" }),
+        el("td", {}, [badge(loaded ? t("registry.state.loaded", "loaded") : t("registry.state.unloaded", "unloaded"), loaded ? "ok" : "idle")]),
+        el("td", { class: "small", text: m.device || "—" }),
+        el("td", { class: "num small", text: engineCount(m.active_requests) ?? "—" }),
+        el("td", { class: "num small", text: engineCount(m.total_requests) ?? "—" }),
+        el("td", { class: "num small", text: engineLatency(m.avg_latency_ms) }),
+        el("td", { class: "num small", text: engineCount(m.queue_depth) ?? "—" }),
+        el("td", { class: "small faint", text: engineModelDetails(m) }),
+      ]));
+    });
+    tbl.append(tb);
+    clear(modelsBox).append(el("div", { class: "tw" }, [tbl]));
+  } catch (e) {
+    errBox.style.display = "block";
+    errBox.textContent = e.message || String(e);
+    errorState(statusBox, e);
+  } finally {
+    engineInFlight = false;
+  }
+}
+
+function populateHostSelect(sel, list) {
+  if (!sel) return;
+  const curVal = sel.value;
+  sel.replaceChildren();
+  if (!list || !list.length) {
+    sel.append(el("option", { text: t("registry.modelselection.none", "— none available —"), attrs: { value: "", disabled: true, selected: true } }));
+    return;
+  }
+  list.forEach((m) => {
+    const val = m.profile || m.model_name;
+    let label = m.model_name || m.profile;
+    if (m.verified === false) label += " ⚠";
+    if (m.unsupported === true) label = (m.model_name || m.profile) + " ✕";
+    const attrs = { value: val };
+    if (m.unsupported === true) attrs.disabled = true;
+    const o = el("option", { text: label, attrs });
+    if (m.verified === false) o.title = t("registry.modelselection.unverified", "Unverified candidate");
+    if (m.unsupported === true) o.title = t("registry.modelselection.unsupported", "Unsupported by engine");
+    if (curVal && curVal === val) o.selected = true;
+    sel.append(o);
+  });
+}
+
+async function loadEngineCatalog() {
+  try {
+    const [catalog, active] = await Promise.all([
+      hostEng("models", { timeout: 10000 }),
+      hostEng("models/active", { timeout: 10000 }).catch(() => null),
+    ]);
+    const bd = $("#eng-sel-backend");
+    bd.textContent = catalog.backend || "unknown";
+    bd.className = "badge ok";
+    const selectable = catalog.selectable !== false;
+    $$(".eng-apply-btn").forEach((b) => { b.style.display = selectable ? "" : "none"; });
+    const note = $("#eng-sel-note");
+    if (!selectable) note.textContent = catalog.note || t("registry.modelselection.notselectable", "This backend does not expose a selectable model catalog.");
+
+    ["main", "aux", "embedding", "reranker"].forEach((role) => {
+      const sel = $("#eng-sel-" + role);
+      populateHostSelect(sel, catalog[role] || []);
+      const ar = active && active[role];
+      if (ar && sel) {
+        for (const o of sel.options) {
+          if (o.value === ar.profile || o.value === ar.model_name) o.selected = true;
+        }
+        const chosen = sel.selectedOptions && sel.selectedOptions[0];
+        engineAppliedModel[role] = (chosen && chosen.textContent) || ar.profile || "?";
+      }
+      const card = $(`.model-sel-card[data-role="${role}"]`);
+      if (card) {
+        const empty = !(catalog[role] || []).length;
+        const vllmNoAux = role === "aux" && String(catalog.backend || "").toLowerCase() === "vllm" && !(active && active.aux);
+        card.style.display = (empty || vllmNoAux) ? "none" : "";
+      }
+    });
+  } catch (e) {
+    const bd = $("#eng-sel-backend");
+    bd.textContent = t("registry.modelselection.unavailable", "unavailable");
+    bd.className = "badge err";
+    bd.title = e.message || String(e);
+  }
+}
+
+function coerceEngineSetting(raw) {
+  const v = String(raw).trim();
+  if (v === "") return null;
+  if (/^-?\d+$/.test(v)) return parseInt(v, 10);
+  if (/^-?\d*\.\d+$/.test(v)) return parseFloat(v);
+  return v;
+}
+
+async function loadEngineSettings() {
+  const host = $("#eng-settings"), saveBtn = $("#eng-set-save");
+  if (panelOf(host) && dirtyPanels.has(panelOf(host))) return;
+  try {
+    const data = await hostEng("models/settings", { timeout: 10000 });
+    const editable = data.editable !== false;
+    saveBtn.style.display = editable ? "" : "none";
+    const settings = data.settings || {};
+    const models = Object.keys(settings);
+    if (!models.length) { emptyState(host, t("registry.modelselection.settings.none", "No settings available."), ""); return; }
+    clear(host);
+    if (!editable) {
+      host.append(el("p", { class: "small muted", style: { marginBottom: ".7rem" }, text: t("registry.modelselection.settings.readonly", "Read-only for this engine — switch models above or re-run scripts/setup-ovms-models.sh.") }));
+    }
+    const wrap = el("div", { class: "grid2" });
+    models.forEach((m) => {
+      const fields = settings[m] || {};
+      const card = el("div", { class: "panel", style: { marginBottom: "0" } }, [el("h2", { text: m })]);
+      Object.keys(fields).forEach((k) => {
+        const inp = el("input", { attrs: { type: "text", id: "eng-set-" + m + "-" + k, "data-eng-model": m, "data-eng-key": k, value: fields[k] == null ? "" : String(fields[k]) } });
+        if (!editable) inp.disabled = true;
+        card.append(el("label", { class: "f", style: { marginBottom: ".5rem" } }, [el("span", { text: k }), inp]));
+      });
+      wrap.append(card);
+    });
+    host.append(wrap);
+  } catch (e) {
+    saveBtn.style.display = "none";
+    errorState(host, e);
+  }
+}
+
+async function applyHostModel(role, btn) {
+  const sel = $("#eng-sel-" + role);
+  const profile = sel ? sel.value : "";
+  if (!profile) return;
+  const chosenLabel = (sel.selectedOptions && sel.selectedOptions[0]) ? sel.selectedOptions[0].textContent : profile;
+  if (!confirm(`Switch ${role} model (${engineAppliedModel[role] || "?"} → ${chosenLabel})? The engine may reload and interrupt in-flight requests.`)) return;
+  btn.disabled = true; const prev = btn.textContent; btn.textContent = t("registry.modelselection.applying", "Applying…");
+  try {
+    const r = await hostEng("models/select", { method: "POST", body: { role, profile }, timeout: 30000 });
+    if (r.ok === false) throw new Error(r.error || "Switch failed");
+    engineAppliedModel[role] = chosenLabel;
+    toast("Model switched — reload/restart underway.");
+    await refreshEngine();
+  } catch (e) { toast("Model switch failed: " + e.message, "err", 7000); }
+  finally { btn.disabled = false; btn.textContent = prev; }
+}
+
+async function saveEngineSettings() {
+  const byModel = {};
+  $$("input[data-eng-model]").forEach((inp) => {
+    const m = inp.dataset.engModel, k = inp.dataset.engKey;
+    if (m && k) (byModel[m] = byModel[m] || {})[k] = coerceEngineSetting(inp.value);
+  });
+  if (!confirm(`Save backend settings for ${Object.keys(byModel).join(", ")}? Engine reload may cause a brief downtime.`)) return;
+  const btn = $("#eng-set-save"); btn.disabled = true;
+  try {
+    for (const model of Object.keys(byModel)) {
+      const r = await hostEng("models/settings", { method: "POST", body: { model, settings: byModel[model] }, timeout: 30000 });
+      if (r.ok === false) throw new Error(r.error || "Save failed");
+    }
+    clearDirty(panelOf(btn));
+    toast("Engine settings saved.");
+    await loadEngineSettings();
+  } catch (e) { toast("Save failed: " + e.message, "err", 7000); }
+  finally { btn.disabled = false; }
+}
+
+function armEnginePolling() {
+  if (engineTimer) { clearInterval(engineTimer); engineTimer = null; }
+  const cb = $("#eng-autorefresh");
+  if (activeView !== "engine" || !cb || !cb.checked || document.hidden) return;
+  engineTimer = setInterval(() => {
+    if (activeView === "engine" && !document.hidden && !isEditing()) loadEngineTelemetry();
+  }, 5000);
+}
+
+async function refreshEngine() {
+  await Promise.all([loadEngineTelemetry(), loadEngineCatalog(), loadEngineSettings()]);
+  armEnginePolling();
+}
+
+$("#eng-refresh").addEventListener("click", refreshEngine);
+$("#eng-set-reload").addEventListener("click", () => { clearDirty(panelOf($("#eng-settings"))); loadEngineSettings(); });
+$("#eng-autorefresh").addEventListener("change", armEnginePolling);
+$("#eng-set-save").addEventListener("click", saveEngineSettings);
+$$(".eng-apply-btn").forEach((b) => b.addEventListener("click", () => applyHostModel(b.dataset.role, b)));
+$("#eng-restart").addEventListener("click", async () => {
+  if (!engineContainerName) return;
+  if (!confirm(`Restart container ${engineContainerName}? All running requests on the local engine will fail during restart.`)) return;
+  const btn = $("#eng-restart"); btn.disabled = true;
+  try {
+    const r = await hostEng("containers/restart", { method: "POST", body: { container: engineContainerName }, timeout: 60000 });
+    if (r.ok === false) throw new Error(r.error || "Restart failed");
+    toast(`Container ${engineContainerName} restarted.`);
+    setTimeout(loadEngineTelemetry, 2000);
+  } catch (e) { toast("Restart failed: " + e.message, "err", 7000); }
+  finally { btn.disabled = false; }
+});
+
+/* =========================================================================
  * GPU FLEET (provisioner passthrough)
  * ========================================================================= */
 function prov(path, opts) { return api("/web/api/provisioner/" + path, opts); }
@@ -1459,9 +1936,153 @@ async function refreshFleet() {
   $("#fl-cloud-toggle").className = "btn sm" + (h.cloud_enabled ? " danger" : "");
 
   await Promise.all([
-    renderInstances(), renderFleetNodes(), renderBudget(), renderCosts(), renderProvProviders(), renderRules(),
+    loadFleetCatalog(), renderInstances(), renderFleetNodes(), renderBudget(), renderCosts(), renderProvProviders(), renderRules(),
   ]);
 }
+
+let fleetCatalog = [];
+let fleetCostFilter = { days: 14, since: "", until: "" };
+
+async function loadFleetCatalog() {
+  const sel = $("#fl-rent-model");
+  if (!sel || fleetCatalog.length) return;
+  try {
+    const d = await prov("model-catalog");
+    fleetCatalog = (d && d.models) || [];
+    sel.replaceChildren(el("option", { text: "— catalog —", attrs: { value: "" } }));
+    fleetCatalog.forEach((m) => {
+      sel.append(el("option", {
+        text: `${m.id} (${m.size_hint}${m.multimodal ? ", vision" : ""})`,
+        attrs: { value: m.id },
+      }));
+    });
+  } catch { /* provisioner catalog unavailable */ }
+}
+
+function rentFilters() {
+  const f = {};
+  const gpu = $("#fl-rent-gpu").value.trim();
+  const region = $("#fl-rent-region").value.trim();
+  const vram = parseInt($("#fl-rent-vram").value, 10);
+  const cost = parseFloat($("#fl-rent-cost").value);
+  if (gpu) f.gpu_type = gpu;
+  if (region) f.region = region;
+  if (vram >= 4) f.min_vram_gb = vram;
+  if (cost > 0) f.max_cost_per_hour = cost;
+  return f;
+}
+
+async function renderOfferTable(flavors, mode) {
+  const wrap = $("#fl-offers-wrap"), status = $("#fl-rent-status");
+  wrap.style.display = "block";
+  if (!flavors.length) {
+    status.textContent = "";
+    emptyState(wrap, "No matching GPU offers", "Widen your filters or check provider keys.");
+    return;
+  }
+  flavors.sort((a, b) => (a.price_per_hour || 0) - (b.price_per_hour || 0));
+  status.textContent = `${flavors.length} offer(s) (cheapest $${Number(flavors[0].price_per_hour).toFixed(4)}/hr)`;
+  const tbl = el("table", {}, [el("thead", {}, [el("tr", {}, [
+    el("th", { text: "Provider" }), el("th", { text: "GPU" }), el("th", { text: "VRAM" }),
+    el("th", { text: "Region" }), el("th", { text: "BW (GB/s)" }), el("th", { text: "$/hr" }), el("th", { text: "" }),
+  ])])]);
+  const tb = el("tbody");
+  flavors.slice(0, 30).forEach((f) => {
+    const gpuName = (f.constraints && f.constraints.gpu_name) || f.gpu_type;
+    const gpuLbl = f.gpu_count > 1 ? gpuName + " ×" + f.gpu_count : gpuName;
+    const btn = el("button", {
+      class: "btn sm primary",
+      text: mode === "node" ? "Rent & Activate" : "Rent extraction VM",
+      on: {
+        click: () => mode === "node"
+          ? rentNodeOffer(f.flavor_id, f.provider)
+          : provisionExtractionOffer(f.provider, f.gpu_type, f.price_per_hour),
+      },
+    });
+    tb.append(el("tr", {}, [
+      el("td", { class: "small", text: String(f.provider || "").replace("_", " ") }),
+      el("td", { class: "small", text: gpuLbl }),
+      el("td", { class: "num small", text: f.vram_gb ? f.vram_gb + " GB" : "?" }),
+      el("td", { class: "small", text: f.region || "?" }),
+      el("td", { class: "num small", text: f.bandwidth_gbps || "?" }),
+      el("td", { class: "num small", text: "$" + Number(f.price_per_hour).toFixed(4) }),
+      el("td", { class: "nowrap" }, [btn]),
+    ]));
+  });
+  tbl.append(tb);
+  clear(wrap).append(
+    el("div", { class: "tw" }, [tbl]),
+    el("div", { class: "btn-row", style: { marginTop: ".5rem" } }, [
+      el("button", { class: "btn sm", text: "Close offers", on: { click: () => { wrap.style.display = "none"; status.textContent = ""; } } }),
+    ]),
+  );
+}
+
+async function findOffers() {
+  const wrap = $("#fl-offers-wrap"), status = $("#fl-rent-status");
+  wrap.style.display = "block";
+  loading(wrap, "Searching inference offers");
+  try {
+    const qs = new URLSearchParams(rentFilters()).toString();
+    const d = await prov("flavors" + (qs ? "?" + qs : ""), { timeout: 30000 });
+    await renderOfferTable((d && d.flavors) || [], "node");
+  } catch (e) { status.textContent = ""; errorState(wrap, e); }
+}
+
+async function findExtractionOffers() {
+  const wrap = $("#fl-offers-wrap"), status = $("#fl-rent-status");
+  wrap.style.display = "block";
+  loading(wrap, "Searching eligible extraction offers");
+  try {
+    const d = await prov("flavors?include_ineligible=false", { timeout: 30000 });
+    const eligible = ((d && d.flavors) || []).filter((f) => f.eligible !== false);
+    await renderOfferTable(eligible, "extract");
+  } catch (e) { status.textContent = ""; errorState(wrap, e); }
+}
+
+async function rentNodeOffer(flavorId, provider) {
+  const modelId = $("#fl-rent-model").value;
+  const hf = $("#fl-rent-hf").value.trim();
+  if (!modelId && !hf) { toast("Pick a catalog model or enter an HF repo first.", "err"); return; }
+  const ctx = parseInt($("#fl-rent-ctx").value, 10);
+  const body = { provider, role: $("#fl-rent-role").value, flavor_id: flavorId, activate_on_ready: true, ...rentFilters() };
+  if (modelId) body.model_id = modelId; else body.hf_model = hf;
+  if (ctx >= 2048) body.context_size = ctx;
+  try {
+    await prov("inference-nodes", { method: "POST", body, timeout: 60000 });
+    toast("Node rental started.");
+    $("#fl-offers-wrap").style.display = "none";
+    $("#fl-rent-status").textContent = "";
+    await refreshFleet();
+  } catch (e) { toast("Rent failed: " + e.message, "err", 8000); }
+}
+
+async function provisionExtractionOffer(provider, gpuType, price) {
+  if (!confirm(`Provision extraction GPU (${gpuType || provider} @ $${Number(price).toFixed(4)}/hr)? Billing starts immediately.`)) return;
+  try {
+    await prov("instances", { method: "POST", body: { provider, gpu_type: gpuType, max_cost_per_hour: price }, timeout: 60000 });
+    toast("Extraction VM provisioning started.");
+    $("#fl-offers-wrap").style.display = "none";
+    await refreshFleet();
+  } catch (e) { toast("Provision failed: " + e.message, "err", 8000); }
+}
+
+$("#fl-rent-model").addEventListener("change", () => {
+  const id = $("#fl-rent-model").value;
+  $("#fl-rent-hf").value = "";
+  const m = fleetCatalog.find((x) => x.id === id);
+  if (m && m.context_size) $("#fl-rent-ctx").value = m.context_size;
+});
+$("#fl-find-offers").addEventListener("click", findOffers);
+$("#fl-find-extract").addEventListener("click", findExtractionOffers);
+$("#fl-rent-cheapest-extract").addEventListener("click", async () => {
+  if (!confirm("Provision cheapest extraction GPU based on current admission rules? Billing starts immediately.")) return;
+  try {
+    await prov("instances", { method: "POST", body: { provider: "vastai" }, timeout: 60000 });
+    toast("Cheapest extraction VM provisioning started.");
+    await refreshFleet();
+  } catch (e) { toast("Provision failed: " + e.message, "err", 8000); }
+});
 
 async function renderInstances() {
   const host = $("#fl-instances");
@@ -1589,22 +2210,53 @@ async function saveBudget() {
     weekly_cap_usd: parseFloat($("#bg-weekly").value || "0"),
     monthly_cap_usd: parseFloat($("#bg-monthly").value || "0"),
   };
-  try { await prov("budget", { method: "PUT", body }); toast("Budget saved."); await renderBudget(); }
-  catch (e) { toast("Could not save budget: " + e.message, "err"); }
+  try {
+    await prov("budget", { method: "POST", body });
+    clearDirty(panelOf($("#bg-enabled")));
+    toast("Budget saved.");
+    await renderBudget();
+  } catch (e) { toast("Could not save budget: " + e.message, "err"); }
 }
 
 async function renderCosts() {
-  const chartHost = $("#fl-cost-chart"), provHost = $("#fl-cost-providers");
+  const chartHost = $("#fl-cost-chart"), provHost = $("#fl-cost-providers"), lbl = $("#fl-costs-range-label");
   loading(chartHost, "Loading costs");
-  let d; try { d = await prov("costs"); } catch (e) { errorState(chartHost, e); return; }
-  const daily = (d.daily || []).slice(-7);
+  const qs = new URLSearchParams();
+  if (fleetCostFilter.since || fleetCostFilter.until) {
+    if (fleetCostFilter.since) qs.set("since", fleetCostFilter.since);
+    if (fleetCostFilter.until) qs.set("until", fleetCostFilter.until);
+  } else {
+    qs.set("days", String(fleetCostFilter.days || 14));
+  }
+  let d; try { d = await prov("costs?" + qs.toString()); } catch (e) { errorState(chartHost, e); return; }
+  const daily = d.daily || [];
   clear(chartHost).append(sparkline(daily.map((x) => ({ label: x.date, value: x.cost_usd || 0 }))));
+  const provTotals = d.provider_period || d.provider_monthly || {};
+  const totalPeriod = Object.values(provTotals).reduce((a, b) => a + b, 0);
+  if (lbl && d.period) lbl.textContent = `${d.period.since} → ${d.period.until} (${d.period.days}d)`;
   clear(provHost).append(
-    el("div", { class: "small muted", text: `${fmtInt(d.total_records)} cost records · total this period ${fmtMoney(Object.values(d.provider_monthly || {}).reduce((a, b) => a + b, 0))}` }),
+    el("div", { class: "small muted", text: `${fmtInt(d.total_records)} cost records · total this period ${fmtMoney(totalPeriod)}` }),
     el("div", { class: "pill-row", style: { marginTop: ".35rem" } },
-      Object.entries(d.provider_monthly || {}).map(([k, v]) => badge(k + " " + fmtMoney(v), "info"))),
+      Object.entries(provTotals).map(([k, v]) => badge(k + " " + fmtMoney(v), "info"))),
   );
 }
+
+$("#fl-costs-presets").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-days]");
+  if (!btn) return;
+  fleetCostFilter = { days: parseInt(btn.dataset.days, 10) || 14, since: "", until: "" };
+  $("#fl-costs-since").value = "";
+  $("#fl-costs-until").value = "";
+  $$("#fl-costs-presets button").forEach((b) => b.classList.toggle("active", b === btn));
+  renderCosts();
+});
+$("#fl-costs-apply").addEventListener("click", () => {
+  const since = $("#fl-costs-since").value, until = $("#fl-costs-until").value;
+  if (!since && !until) return;
+  fleetCostFilter = { days: fleetCostFilter.days, since, until };
+  $$("#fl-costs-presets button").forEach((b) => b.classList.remove("active"));
+  renderCosts();
+});
 
 async function renderProvProviders() {
   const host = $("#fl-providers");
@@ -1633,21 +2285,64 @@ async function renderProvProviders() {
 
 async function renderRules() {
   const host = $("#fl-rules");
+  if (panelOf(host) && dirtyPanels.has(panelOf(host))) return;
   loading(host, "Loading rules");
   let d; try { d = await prov("settings"); } catch (e) { errorState(host, e); return; }
   const s = d.settings || {};
-  const dl = el("dl", { class: "kv" }, [
-    el("dt", { text: "Min GPU series" }), el("dd", { text: "≥ " + (s.min_gpu_series ?? "?") }),
-    el("dt", { text: "Min bandwidth" }), el("dd", { text: (s.min_bandwidth_gbps ?? "?") + " GB/s" }),
-    el("dt", { text: "Min decode speed" }), el("dd", { text: (s.min_tokens_per_sec ?? "?") + " tok/s" }),
-    el("dt", { text: "Min VRAM" }), el("dd", { text: (s.min_vram_gb ?? "?") + " GiB" }),
-    el("dt", { text: "Allowed regions" }), el("dd", { text: (s.allowed_regions || []).join(", ") || "any" }),
-    el("dt", { text: "Blocked regions" }), el("dd", { text: (s.blocked_regions || []).join(", ") || "none" }),
-    el("dt", { text: "Blocked GPUs" }), el("dd", { class: "small", text: (s.blocked_gpu_patterns || []).join(", ") || "none" }),
-    el("dt", { text: "Unknown GPU" }), el("dd", { text: s.unknown_gpu_policy || "—" }),
+  const unkSel = el("select", { attrs: { id: "rl-unknown" } }, [
+    el("option", { text: "Reject unknown GPUs", attrs: { value: "reject" } }),
+    el("option", { text: "Allow unknown GPUs", attrs: { value: "allow" } }),
   ]);
-  clear(host).append(dl, el("div", { class: "small faint", style: { marginTop: ".6rem" },
-    text: "Editable in the provisioner UI (GPU rules panel). Read-only here so the two views cannot disagree." }));
+  unkSel.value = s.unknown_gpu_policy || "allow";
+  const srvSel = el("select", { attrs: { id: "rl-server-gpus" } }, [
+    el("option", { text: "Allow server GPUs", attrs: { value: "true" } }),
+    el("option", { text: "Consumer/workstation only", attrs: { value: "false" } }),
+  ]);
+  srvSel.value = String(!!s.allow_server_gpus);
+  clear(host).append(
+    el("div", { class: "rules-grid" }, [
+      el("label", { class: "f" }, [el("span", { text: "Min GPU series" }), el("input", { attrs: { type: "number", id: "rl-min-series", value: s.min_gpu_series ?? 0 } })]),
+      el("label", { class: "f" }, [el("span", { text: "Min bandwidth (GB/s)" }), el("input", { attrs: { type: "number", id: "rl-min-bw", value: s.min_bandwidth_gbps ?? 0 } })]),
+      el("label", { class: "f" }, [el("span", { text: "Min decode speed (tok/s)" }), el("input", { attrs: { type: "number", id: "rl-min-tps", value: s.min_tokens_per_sec ?? 0 } })]),
+      el("label", { class: "f" }, [el("span", { text: "Min VRAM (GiB)" }), el("input", { attrs: { type: "number", id: "rl-min-vram", value: s.min_vram_gb ?? 0 } })]),
+      el("label", { class: "f" }, [el("span", { text: "TPS efficiency" }), el("input", { attrs: { type: "number", step: "0.05", min: "0.05", max: "1", id: "rl-tps-eff", value: s.tps_efficiency ?? 0.5 } })]),
+      el("label", { class: "f" }, [el("span", { text: "Default model size (GB)" }), el("input", { attrs: { type: "number", step: "0.5", min: "0.5", id: "rl-default-model", value: s.default_model_size_gb ?? 2 } })]),
+      el("label", { class: "f" }, [el("span", { text: "Server GPUs" }), srvSel]),
+      el("label", { class: "f" }, [el("span", { text: "Unknown GPU policy" }), unkSel]),
+      el("label", { class: "f" }, [el("span", { text: "Allowed regions (CSV)" }), el("input", { attrs: { type: "text", id: "rl-allow-regions", value: (s.allowed_regions || []).join(", ") } })]),
+      el("label", { class: "f" }, [el("span", { text: "Blocked regions (CSV)" }), el("input", { attrs: { type: "text", id: "rl-block-regions", value: (s.blocked_regions || []).join(", ") } })]),
+      el("label", { class: "f" }, [el("span", { text: "Allowed GPU patterns (CSV)" }), el("input", { attrs: { type: "text", id: "rl-allow-patterns", value: (s.allowed_gpu_patterns || []).join(", ") } })]),
+      el("label", { class: "f" }, [el("span", { text: "Blocked GPU patterns (CSV)" }), el("input", { attrs: { type: "text", id: "rl-block-patterns", value: (s.blocked_gpu_patterns || []).join(", ") } })]),
+    ]),
+    el("div", { class: "btn-row", style: { marginTop: ".8rem" } }, [
+      el("button", { class: "btn primary", text: t("gpu.settings.save", "Save rules"), on: { click: saveRules } }),
+      el("button", { class: "btn", text: t("gpu.settings.reset", "Reload"), on: { click: () => { clearDirty(panelOf(host)); renderRules(); } } }),
+    ]),
+  );
+}
+
+async function saveRules() {
+  const splitList = (v) => String(v || "").split(",").map((x) => x.trim()).filter(Boolean);
+  const body = {
+    min_gpu_series: parseInt($("#rl-min-series").value, 10) || 0,
+    min_bandwidth_gbps: parseInt($("#rl-min-bw").value, 10) || 0,
+    min_tokens_per_sec: parseInt($("#rl-min-tps").value, 10) || 0,
+    min_vram_gb: parseInt($("#rl-min-vram").value, 10) || 0,
+    tps_efficiency: parseFloat($("#rl-tps-eff").value) || 0.5,
+    default_model_size_gb: parseFloat($("#rl-default-model").value) || 2,
+    allow_server_gpus: $("#rl-server-gpus").value === "true",
+    unknown_gpu_policy: $("#rl-unknown").value,
+    allowed_regions: splitList($("#rl-allow-regions").value),
+    blocked_regions: splitList($("#rl-block-regions").value),
+    allowed_gpu_patterns: splitList($("#rl-allow-patterns").value),
+    blocked_gpu_patterns: splitList($("#rl-block-patterns").value),
+  };
+  try {
+    await prov("settings", { method: "PUT", body });
+    clearDirty(panelOf($("#fl-rules")));
+    toast("GPU admission rules saved.");
+    await renderRules();
+  } catch (e) { toast("Could not save rules: " + e.message, "err", 7000); }
 }
 
 async function provAction(path, method, confirmMsg) {
@@ -1862,11 +2557,6 @@ function modelsForRole(models, role) {
 }
 const raProvider = () => $("#ra-provider").value;
 const raEntry = () => (raCatalog && raCatalog.providers || []).find((p) => p.id === raProvider()) || null;
-
-function fmtMoney(v, cur) {
-  const sym = cur === "EUR" ? "€" : cur === "USD" ? "$" : (cur ? cur + " " : "");
-  return sym + (v < 0.01 && v > 0 ? v.toFixed(4) : v.toFixed(2));
-}
 
 function fmtCtx(n) {
   if (!n) return "ctx ?";
@@ -2500,88 +3190,7 @@ async function refreshAccess() {
       ]),
     );
   }
-
-  loadAccessKeys();
 }
-
-async function loadAccessKeys() {
-  const host = $("#ac-keys");
-  if (!host) return;
-  loading(host, "Loading keys");
-  let d;
-  try { d = await api("/web/api/access/keys"); }
-  catch (e) {
-    errorState(host, e);
-    const hint = el("div", { class: "small muted", style: { marginTop: ".5rem" },
-      text: "The billing profile supplies personal keys. If it is disabled, enable it or use the service key above." });
-    host.append(hint);
-    return;
-  }
-  const keys = d.keys || [];
-  clear(host);
-  if (cache.newAccessKey) {
-    host.append(el("div", { class: "state", style: { borderColor: "var(--success)", marginBottom: ".7rem" } }, [
-      el("div", { class: "small", text: cache.newAccessKey.note || "Shown once — store it now." }),
-      el("div", { class: "row", style: { display: "flex", gap: ".6rem", alignItems: "center", flexWrap: "wrap", marginTop: ".4rem" } }, [
-        el("code", { class: "mono", text: cache.newAccessKey.key }),
-        copyButton(cache.newAccessKey.key, "Copy key"),
-        el("button", { class: "btn sm", text: "Dismiss", on: { click: () => { cache.newAccessKey = null; loadAccessKeys(); } } }),
-      ]),
-    ]));
-  }
-  if (!keys.length) {
-    host.append(el("div", { class: "empty" }, [
-      el("strong", { text: "No personal keys yet" }),
-      el("div", { text: "Create one above; it will be scoped to your account and metered like any other call." }),
-    ]));
-    return;
-  }
-  const t = el("table", {}, [
-    el("thead", {}, [el("tr", {}, [
-      el("th", { text: "Label" }), el("th", { text: "Prefix" }), el("th", { text: "Created" }),
-      el("th", { text: "Last used" }), el("th", { text: "State" }), el("th", { text: "" }),
-    ])]),
-  ]);
-  const tb = el("tbody");
-  keys.forEach((k) => {
-    const revoked = !!k.revoked_at;
-    tb.append(el("tr", {}, [
-      el("td", { text: k.label || "—" }),
-      el("td", { class: "mono small", text: k.prefix || "—" }),
-      el("td", { class: "small faint", text: (k.created_at || "").slice(0, 19).replace("T", " ") }),
-      el("td", { class: "small faint", text: k.last_used_at ? k.last_used_at.slice(0, 19).replace("T", " ") : "never" }),
-      el("td", {}, [revoked ? badge("revoked", "idle") : badge("active", "ok")]),
-      el("td", {}, [revoked ? null : el("button", {
-        class: "btn sm danger", text: "Revoke",
-        on: {
-          click: async () => {
-            if (!confirm("Revoke this key? Applications using it stop working immediately.")) return;
-            try { await api("/web/api/access/keys/" + encodeURIComponent(k.id), { method: "DELETE" }); toast("Key revoked."); loadAccessKeys(); }
-            catch (e) { toast("Revoke failed: " + e.message, "err"); }
-          },
-        },
-      })]),
-    ]));
-  });
-  t.append(tb);
-  host.append(el("div", { class: "tw" }, [t]));
-}
-
-$("#ac-key-create").addEventListener("click", async (e) => {
-  const btn = e.currentTarget, note = $("#ac-key-note");
-  btn.disabled = true; note.textContent = "Creating…";
-  try {
-    const r = await api("/web/api/access/keys", { method: "POST", body: { label: $("#ac-key-label").value.trim() } });
-    cache.newAccessKey = r;
-    $("#ac-key-label").value = "";
-    note.textContent = "Created — copy it now.";
-    await loadAccessKeys();
-    toast("API key created.");
-  } catch (err) {
-    note.textContent = err.message;
-    toast("Could not create key: " + err.message, "err", 7000);
-  } finally { btn.disabled = false; }
-});
 
 /* =========================================================================
  * DIAGNOSTICS
@@ -2666,19 +3275,24 @@ $("#btn-refresh-all").addEventListener("click", async (e) => {
   const btn = e.currentTarget; btn.disabled = true; btn.textContent = "Refreshing…";
   cache.upstreams = null;
   await Promise.all([refreshOverview(), refreshBackends(), refreshModels()]);
+  if (activeView === "engine") await refreshEngine().catch(() => {});
   if (activeView === "fleet") await refreshFleet().catch(() => {});
   if (activeView === "providers") await refreshProviders().catch(() => {});
   if (activeView === "access") await refreshAccess().catch(() => {});
-  btn.disabled = false; btn.textContent = "Refresh all";
+  btn.disabled = false; btn.textContent = t("cascade.btn.refreshAll", "Refresh all");
   toast("Refreshed.");
 });
 
 resetProviderForm();
+applyLocalI18n();
 showView(location.hash.slice(1) || "overview");
 // The overview header is cheap and always worth having, whatever section is open.
 refreshOverview().catch(() => {});
 startPolling();
-document.addEventListener("visibilitychange", () => { if (document.hidden) stopPolling(); else { startPolling(); refreshView(activeView); } });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { stopPolling(); if (engineTimer) { clearInterval(engineTimer); engineTimer = null; } }
+  else { startPolling(); armEnginePolling(); refreshView(activeView); }
+});
 attachModelPicker($("#ra-model"), $("#ra-model-q"), $("#ra-model-list"));
 attachModelPicker($("#pe-model"), $("#pe-model-q"), $("#pe-model-list"));
 </script>
