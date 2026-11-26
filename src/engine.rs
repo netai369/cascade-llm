@@ -93,8 +93,7 @@ pub async fn proxy(
             tracing::warn!("host-engine call {} failed: {}", url, e);
             return json(
                 serde_json::json!({
-                    "error": format!("stack-health-api unreachable: {}", e),
-                    "url": url,
+                    "error": "stack-health-api unreachable",
                 }),
                 StatusCode::BAD_GATEWAY,
             );
@@ -102,13 +101,16 @@ pub async fn proxy(
     };
 
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    let mut out = Response::new(Body::from(text));
+    let content_type = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static("application/json"));
+    let body_bytes = resp.bytes().await.unwrap_or_default();
+    let mut out = Response::new(Body::from(body_bytes));
     *out.status_mut() = status;
-    out.headers_mut().insert(
-        "content-type",
-        HeaderValue::from_static("application/json"),
-    );
+    out.headers_mut()
+        .insert(axum::http::header::CONTENT_TYPE, content_type);
     out
 }
 
@@ -143,10 +145,6 @@ fn json(body: serde_json::Value, status: StatusCode) -> Response {
         "content-type",
         HeaderValue::from_static("application/json"),
     );
-    out_with_json(resp)
-}
-
-fn out_with_json(resp: Response) -> Response {
     resp
 }
 

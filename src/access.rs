@@ -228,16 +228,18 @@ fn endpoint_catalog() -> Value {
     // only proxies the OpenAI subset, so Anthropic and rerank are service-only.
     json!([
         {"method": "POST", "path": "/v1/chat/completions", "family": "openai", "auth": ["service", "user"], "purpose": "Chat — the default entrypoint"},
-        {"method": "POST", "path": "/v1/completions", "family": "openai", "auth": ["service", "user"], "purpose": "Legacy text completions"},
         {"method": "GET",  "path": "/v1/models", "family": "openai", "auth": ["service", "user"], "purpose": "Model discovery"},
+        {"method": "GET",  "path": "/v1/models/:id", "family": "openai", "auth": ["service", "user"], "purpose": "Retrieve model details"},
         {"method": "POST", "path": "/v1/embeddings", "family": "openai", "auth": ["service", "user"], "purpose": "Embeddings (bge-m3)"},
         {"method": "POST", "path": "/v1/rerank", "family": "openai", "auth": ["service"], "purpose": "Cross-encoder rerank"},
         {"method": "POST", "path": "/v1/images/generations", "family": "openai", "auth": ["service", "user"], "purpose": "Image generation"},
+        {"method": "POST", "path": "/v1/video/generations", "family": "openai", "auth": ["service"], "purpose": "Video generation"},
         {"method": "POST", "path": "/v1/audio/speech", "family": "openai", "auth": ["service", "user"], "purpose": "Text-to-speech"},
         {"method": "POST", "path": "/v1/audio/transcriptions", "family": "openai", "auth": ["service", "user"], "purpose": "Speech-to-text"},
         {"method": "POST", "path": "/v1/audio/diarize", "family": "openai", "auth": ["service"], "purpose": "Speaker diarization"},
         {"method": "WS",   "path": "/v1/realtime", "family": "openai", "auth": ["service"], "purpose": "OpenAI-Realtime-compatible streaming STT"},
         {"method": "POST", "path": "/v1/rag/extract", "family": "rag", "auth": ["service"], "purpose": "Heavy RAG extraction job"},
+        {"method": "POST", "path": "/extraction/v1/chat/completions", "family": "extraction", "auth": ["service"], "purpose": "Structured document extraction completions"},
         {"method": "POST", "path": "/v1/messages", "family": "anthropic", "auth": ["service"], "purpose": "Anthropic Messages API"},
         {"method": "POST", "path": "/v1/messages/count_tokens", "family": "anthropic", "auth": ["service"], "purpose": "Anthropic token counting"},
     ])
@@ -336,7 +338,7 @@ pub async fn access_info(
                 "scope": "Tenant-scoped, metered per user. OpenAI-compatible chat, models, embeddings, images and audio.",
             },
             "endpoints": endpoint_catalog(),
-            "endpoints_note": "`service` = the /api2 base URL and reaches every row. `personal` = the /api/llm/v1 base URL with an nbk_ key; it goes through the metered billing gateway, which proxies only chat, completions, models, embeddings, images and audio. Anthropic Messages, rerank, diarize, realtime and RAG extraction are service-key only.",
+            "endpoints_note": "`service` = the /api2 base URL and reaches every row. `personal` = the /api/llm/v1 base URL with an nbk_ key; it goes through the metered billing gateway, which proxies only chat, models, embeddings, images and audio. Anthropic Messages, rerank, diarize, realtime, video, extraction and RAG extraction are service-key only.",
             "claude_code": {
                 "base_url": format!("{}/api2", base),
                 "env": [
@@ -529,5 +531,19 @@ mod tests {
         assert!(!is_valid_key_id("%2e%2e"));
         assert!(!is_valid_key_id("k_1/../../admin"));
         assert!(!is_valid_key_id("k_1?x=1"));
+    }
+
+    #[test]
+    fn endpoint_catalog_reflects_live_routes() {
+        let catalog = endpoint_catalog();
+        let entries = catalog.as_array().expect("catalog must be an array");
+        let paths: Vec<&str> = entries
+            .iter()
+            .filter_map(|e| e.get("path").and_then(|p| p.as_str()))
+            .collect();
+        assert!(!paths.contains(&"/v1/completions"));
+        assert!(paths.contains(&"/v1/models/:id"));
+        assert!(paths.contains(&"/v1/video/generations"));
+        assert!(paths.contains(&"/extraction/v1/chat/completions"));
     }
 }

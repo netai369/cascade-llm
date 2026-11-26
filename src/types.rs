@@ -411,7 +411,7 @@ fn set_capability(caps: &mut ModelCapabilities, token: &str) {
         "chat" | "text" => caps.chat = true,
         "streaming" | "stream" => caps.streaming = true,
         "tools" | "tool_use" | "tool-calling" | "function_calling" => caps.tools = true,
-        "vision" | "image" | "multimodal" => caps.vision = true,
+        "vision" | "multimodal" => caps.vision = true,
         "thinking" | "reasoning" => caps.thinking = true,
         "embeddings" | "embedding" => caps.embeddings = true,
         "rerank" | "reranking" => caps.rerank = true,
@@ -419,7 +419,7 @@ fn set_capability(caps: &mut ModelCapabilities, token: &str) {
         "tts" | "speech" | "text-to-speech" => caps.tts = true,
         "stt" | "transcription" | "speech-to-text" => caps.stt = true,
         "diarization" | "diarisation" | "speaker-diarization" => caps.diarization = true,
-        "image_generation" | "image-generation" => caps.image = true,
+        "image" | "image_generation" | "image-generation" => caps.image = true,
         _ => {}
     }
 }
@@ -639,9 +639,16 @@ impl CapabilityPolicy {
             || lower.contains("ocr")
         {
             ModelCapabilities { ocr: true, ..Default::default() }
-        } else if lower.contains("rerank") {
+        } else if role.eq_ignore_ascii_case("Rerank")
+            || role.eq_ignore_ascii_case("Reranker")
+            || lower.contains("rerank")
+        {
             ModelCapabilities { rerank: true, ..Default::default() }
-        } else if lower.contains("embed") || (lower.contains("bge") && !lower.contains("rerank")) {
+        } else if role.eq_ignore_ascii_case("Embeddings")
+            || role.eq_ignore_ascii_case("Embedding")
+            || lower.contains("embed")
+            || (lower.contains("bge") && !lower.contains("rerank"))
+        {
             ModelCapabilities { embeddings: true, ..Default::default() }
         } else if role.eq_ignore_ascii_case("Auxiliary") || lower.contains("aux") {
             self.aux.clone()
@@ -661,7 +668,6 @@ impl CapabilityPolicy {
             && !caps.image
         {
             caps.chat = true;
-            caps.streaming = true;
             if lower.ends_with("-think") || lower.contains("-think-") {
                 caps.thinking = true;
             }
@@ -734,6 +740,12 @@ pub fn apply_model_capabilities(
             }
             _ => {}
         }
+    }
+
+    // Re-apply operator overrides last so CASCADE_MODEL_CAPABILITIES wins over
+    // upstream-reported `capabilities` and `type` metadata.
+    if let Some(o) = policy.overrides.get(id) {
+        caps.overlay(o);
     }
 
     obj.insert("capabilities".to_string(), caps.as_json());
@@ -1059,5 +1071,66 @@ mod settings_and_provider_type_tests {
 
         let empty: ProviderUpdate = serde_json::from_value(json!({})).unwrap();
         assert_eq!(empty.provider_type, None);
+    }
+}
+
+#[cfg(test)]
+mod model_capabilities_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn image_token_sets_image_not_vision() {
+        let caps = ModelCapabilities::from_csv("image");
+        assert!(caps.image);
+        assert!(!caps.vision);
+
+        let vis = ModelCapabilities::from_csv("vision");
+        assert!(vis.vision);
+        assert!(!vis.image);
+    }
+
+    #[test]
+    fn for_model_recognizes_embeddings_and_rerank_roles_and_respects_streaming_policy() {
+        let policy = CapabilityPolicy {
+            main: ModelCapabilities::from_csv("chat,tools"),
+            ..Default::default()
+        };
+
+        let emb = policy.for_model("custom-model", "Embeddings");
+        assert!(emb.embeddings);
+        assert!(!emb.chat);
+
+        let rr = policy.for_model("custom-model", "Rerank");
+        assert!(rr.rerank);
+        assert!(!rr.chat);
+
+        let chat = policy.for_model("llama-3.3-70b", "Main");
+        assert!(chat.chat);
+        assert!(chat.tools);
+        assert!(!chat.streaming, "streaming must not be forced when policy omits it");
+    }
+
+    #[test]
+    fn apply_model_capabilities_operator_overrides_win_over_upstream_metadata() {
+        let mut policy = CapabilityPolicy::default();
+        policy.overrides.insert(
+            "custom-vlm".to_string(),
+            ModelCapabilitiesOverride {
+                vision: Some(false),
+                streaming: Some(false),
+                ..Default::default()
+            },
+        );
+        let mut val = json!({
+            "id": "custom-vlm",
+            "type": "vlm",
+            "capabilities": ["vision", "streaming", "image"]
+        });
+        apply_model_capabilities(&mut val, "custom-vlm", "Main", &policy);
+        assert_eq!(val["capabilities"]["vision"], false);
+        assert_eq!(val["capabilities"]["streaming"], false);
+        assert_eq!(val["capabilities"]["image"], true);
+        assert_eq!(val["type"], "image");
     }
 }

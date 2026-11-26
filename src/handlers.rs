@@ -140,40 +140,555 @@ pub async fn chat_completions(
     }
 }
 
-async fn fetch_models_from(client: &reqwest::Client, base_url: &str, model_type: &str) -> Vec<serde_json::Value> {
-    let base = base_url.trim_end_matches('/');
-    // vLLM and OVMS serve /v1/models; llama.cpp serves both /v1/models and
-    // /models. Fetching only /models got a 400 from OVMS ("Invalid request URL")
-    // and left the dashboard's Local Models table empty while it kept showing
-    // stale llama.cpp entries.
-    let mut models: Vec<serde_json::Value> = Vec::new();
-    for path in ["/v1/models", "/models"] {
-        let url = format!("{base}{path}");
-        match client.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                match resp.json::<serde_json::Value>().await {
-                    Ok(val) => {
-                        models = val.get("data")
-                            .and_then(|d| d.as_array())
-                            .cloned()
-                            .unwrap_or_default();
-                        if !models.is_empty() {
-                            break;
-                        }
-                    }
-                    Err(e) => { tracing::warn!("Failed to parse models from {}: {}", url, e); }
+#[derive(Clone)]
+enum ModelProbeAuth {
+    None,
+    Bearer(String),
+    Anthropic(String),
+    Gemini(String),
+}
+
+impl ModelProbeAuth {
+    fn from_bearer(token: Option<&str>) -> Self {
+        match token.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => Self::Bearer(t.to_string()),
+            None => Self::None,
+        }
+    }
+
+    fn apply(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match self {
+            Self::None => req,
+            Self::Bearer(t) => req.bearer_auth(t),
+            Self::Anthropic(t) => {
+                let req = req.header("anthropic-version", "2023-06-01");
+                if t.is_empty() {
+                    req
+                } else {
+                    req.header("x-api-key", t)
                 }
             }
-            Ok(resp) => { tracing::warn!("Models fetch from {} returned HTTP {}", url, resp.status()); }
-            Err(e) => { tracing::warn!("Failed to connect to {}: {}", url, e); }
+            Self::Gemini(t) => {
+                if t.is_empty() {
+                    req
+                } else {
+                    req.header("x-goog-api-key", t)
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ModelProbeCandidate {
+    url: String,
+    auth: ModelProbeAuth,
+}
+
+#[derive(Clone)]
+struct ModelProbeSpec {
+    role: &'static str,
+    discovered_via: String,
+    candidates: Vec<ModelProbeCandidate>,
+}
+
+fn static_models_base(url: &str, suffixes: &[&str]) -> String {
+    let mut b = url.trim().trim_end_matches('/').to_string();
+    for suffix in suffixes {
+        if b.len() >= suffix.len() && b[b.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
+            b.truncate(b.len() - suffix.len());
+            b = b.trim_end_matches('/').to_string();
+            break;
+        }
+    }
+    b
+}
+
+fn registry_role_to_cap_role(role: &str) -> &'static str {
+    match role {
+        "main" => "Main",
+        "auxiliary" => "Auxiliary",
+        "ocr" => "OCR",
+        "image" => "Image",
+        "embeddings" => "Embeddings",
+        "rerank" => "Rerank",
+        "speech" => "Speech",
+        "transcription" => "Transcription",
+        _ => "Main",
+    }
+}
+
+fn parse_models_payload(val: &serde_json::Value, model_type: &str) -> Vec<serde_json::Value> {
+    let mut models: Vec<serde_json::Value> = val
+        .get("data")
+        .and_then(|d| d.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if models.is_empty() {
+        if let Some(arr) = val.get("models").and_then(|m| m.as_array()) {
+            models = arr
+                .iter()
+                .filter_map(|item| {
+                    let id = item
+                        .get("id")
+                        .or_else(|| item.get("name"))
+                        .or_else(|| item.get("model"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.strip_prefix("models/").unwrap_or(s))?;
+                    Some(serde_json::json!({
+                        "id": id,
+                        "object": "model",
+                        "owned_by": "upstream",
+                    }))
+                })
+                .collect();
         }
     }
     for m in &mut models {
         if let Some(obj) = m.as_object_mut() {
-            obj.insert("model_type".to_string(), serde_json::Value::String(model_type.to_string()));
+            obj.insert(
+                "model_type".to_string(),
+                serde_json::Value::String(model_type.to_string()),
+            );
         }
     }
     models
+}
+
+async fn fetch_models_spec(
+    client: &reqwest::Client,
+    spec: ModelProbeSpec,
+) -> (ModelProbeSpec, Vec<serde_json::Value>) {
+    let timeout = Duration::from_secs(3);
+    let mut models = Vec::new();
+    for cand in &spec.candidates {
+        let req = cand
+            .auth
+            .apply(client.get(&cand.url).timeout(timeout));
+        match tokio::time::timeout(timeout, req.send()).await {
+            Ok(Ok(resp)) if resp.status().is_success() => {
+                match resp.json::<serde_json::Value>().await {
+                    Ok(val) => {
+                        models = parse_models_payload(&val, spec.role);
+                        if !models.is_empty() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to parse models from {}: {}", cand.url, e);
+                    }
+                }
+            }
+            Ok(Ok(resp)) => {
+                tracing::warn!("Models fetch from {} returned HTTP {}", cand.url, resp.status());
+            }
+            Ok(Err(e)) => {
+                tracing::warn!("Failed to connect to {}: {}", cand.url, e);
+            }
+            Err(_) => {
+                tracing::warn!("Timed out fetching models from {}", cand.url);
+            }
+        }
+    }
+    (spec, models)
+}
+
+fn provider_model_probe_candidates(p: &ProviderConfig) -> (String, Vec<ModelProbeCandidate>) {
+    let probe_base = resolve_provider_url(&p.base_url);
+    let probe_lower = probe_base.to_ascii_lowercase();
+    let key = p.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
+    let bearer = ModelProbeAuth::from_bearer(key);
+
+    let is_anthropic = p.provider_type == ProviderType::Anthropic
+        || probe_lower.contains("api.anthropic.com");
+    let is_gemini = p.provider_type == ProviderType::Gemini
+        || probe_lower.contains("generativelanguage.googleapis.com");
+
+    let mut candidates = Vec::new();
+    if is_anthropic {
+        candidates.push(ModelProbeCandidate {
+            url: anthropic_models_url(&probe_base),
+            auth: ModelProbeAuth::Anthropic(key.unwrap_or("").to_string()),
+        });
+    } else if is_gemini {
+        let g_auth = ModelProbeAuth::Gemini(key.unwrap_or("").to_string());
+        if probe_lower.ends_with("/openai") {
+            candidates.push(ModelProbeCandidate {
+                url: format!("{}/models", probe_base),
+                auth: bearer,
+            });
+        } else if probe_lower.ends_with("/v1beta") || probe_lower.ends_with("/v1") {
+            candidates.push(ModelProbeCandidate {
+                url: format!("{}/openai/models", probe_base),
+                auth: bearer,
+            });
+            candidates.push(ModelProbeCandidate {
+                url: format!("{}/models", probe_base),
+                auth: g_auth,
+            });
+        } else {
+            candidates.push(ModelProbeCandidate {
+                url: format!("{}/v1beta/openai/models", probe_base),
+                auth: bearer,
+            });
+            candidates.push(ModelProbeCandidate {
+                url: format!("{}/v1beta/models", probe_base),
+                auth: g_auth,
+            });
+        }
+    } else if probe_lower.ends_with("/v1") || probe_lower.ends_with("/openai") {
+        candidates.push(ModelProbeCandidate {
+            url: format!("{}/models", probe_base),
+            auth: bearer,
+        });
+    } else {
+        candidates.push(ModelProbeCandidate {
+            url: format!("{}/v1/models", probe_base),
+            auth: bearer.clone(),
+        });
+        candidates.push(ModelProbeCandidate {
+            url: format!("{}/models", probe_base),
+            auth: bearer.clone(),
+        });
+        if p.provider_type == ProviderType::Ollama {
+            candidates.push(ModelProbeCandidate {
+                url: format!("{}/api/tags", probe_base),
+                auth: bearer,
+            });
+        }
+    }
+    (probe_base, candidates)
+}
+
+fn openai_base_candidates(base: &str, auth: ModelProbeAuth) -> Vec<ModelProbeCandidate> {
+    vec![
+        ModelProbeCandidate {
+            url: format!("{}/v1/models", base),
+            auth: auth.clone(),
+        },
+        ModelProbeCandidate {
+            url: format!("{}/models", base),
+            auth,
+        },
+    ]
+}
+
+fn model_is_denied(policy: &CapabilityPolicy, id: &str) -> bool {
+    policy.deny.iter().any(|d| d.eq_ignore_ascii_case(id))
+}
+
+async fn collect_discovered_models(state: &Arc<GatewayState>) -> Vec<serde_json::Value> {
+    let policy = state.config.capability_policy();
+    let active_nodes: Vec<UpstreamNode> = {
+        let registry = state.registry.read().await;
+        registry.nodes().into_iter().filter(|n| n.active).cloned().collect()
+    };
+    let enabled_providers: Vec<ProviderConfig> = {
+        let rt = state.runtime.read().await;
+        rt.providers.iter().filter(|p| p.enabled).cloned().collect()
+    };
+
+    let large_base = static_models_base(
+        &state.config.large_text_url,
+        &["/v1/chat/completions", "/chat/completions", "/v1"],
+    );
+    let small_base = static_models_base(
+        &state.config.small_mllm_url,
+        &["/v1/chat/completions", "/chat/completions", "/v1"],
+    );
+    let ocr_base = static_models_base(
+        &state.config.ocr_server_url,
+        &["/v1/chat/completions", "/chat/completions", "/v1"],
+    );
+    let tts_base = static_models_base(&state.config.tts_url, &["/v1/audio", "/audio"]);
+    let stt_base = static_models_base(&state.config.stt_url, &["/v1/audio", "/audio"]);
+    let emb_base = static_models_base(
+        &state.config.embeddings_url,
+        &["/v1/embeddings", "/embeddings", "/v1"],
+    );
+    let rerank_base = static_models_base(
+        &state.config.rerank_url,
+        &["/v1/rerank", "/rerank", "/v1"],
+    );
+
+    // Build all probe targets first so registry nodes, providers, embeddings,
+    // rerank, and static upstreams execute in parallel via `join_all`.
+    let mut node_specs: Vec<(Option<String>, ModelProbeSpec)> = Vec::new();
+    let mut node_static_only: Vec<(String, &'static str, String)> = Vec::new();
+    for node in &active_nodes {
+        let has_provider_record = node.id.starts_with("provider-")
+            && enabled_providers
+                .iter()
+                .any(|p| format!("provider-{}", p.id) == node.id);
+        if has_provider_record {
+            continue;
+        }
+        let cap_role = registry_role_to_cap_role(&node.role);
+        let origin = crate::registry::origin_of(&node.endpoint_url);
+        if node.provider.as_deref() == Some("pollinations") {
+            if let Some(m) = node.model.as_deref().filter(|m| !m.trim().is_empty()) {
+                node_static_only.push((m.to_string(), cap_role, origin));
+            }
+            continue;
+        }
+        let candidates = if node.provider.as_deref() == Some("anthropic") {
+            vec![ModelProbeCandidate {
+                url: anthropic_models_url(&origin),
+                auth: ModelProbeAuth::Anthropic(
+                    node.bearer_token.as_deref().unwrap_or("").trim().to_string(),
+                ),
+            }]
+        } else {
+            openai_base_candidates(
+                &origin,
+                ModelProbeAuth::from_bearer(node.bearer_token.as_deref()),
+            )
+        };
+        node_specs.push((
+            node.model.clone().filter(|m| !m.trim().is_empty()),
+            ModelProbeSpec {
+                role: cap_role,
+                discovered_via: origin,
+                candidates,
+            },
+        ));
+    }
+
+    let mut provider_specs: Vec<(Vec<String>, ModelProbeSpec)> = Vec::new();
+    for p in &enabled_providers {
+        let cap_role = p
+            .use_as
+            .as_deref()
+            .and_then(crate::registry::canonical_role)
+            .map(registry_role_to_cap_role)
+            .unwrap_or("Main");
+        let (probe_base, candidates) = provider_model_probe_candidates(p);
+        provider_specs.push((
+            p.models.clone(),
+            ModelProbeSpec {
+                role: cap_role,
+                discovered_via: probe_base,
+                candidates,
+            },
+        ));
+    }
+
+    let mut static_specs: Vec<ModelProbeSpec> = Vec::new();
+    let llama_auth = ModelProbeAuth::from_bearer(state.config.llama_api_key.as_deref());
+    static_specs.push(ModelProbeSpec {
+        role: "Main",
+        discovered_via: large_base.clone(),
+        candidates: openai_base_candidates(&large_base, llama_auth.clone()),
+    });
+    static_specs.push(ModelProbeSpec {
+        role: "Auxiliary",
+        discovered_via: small_base.clone(),
+        candidates: openai_base_candidates(&small_base, llama_auth.clone()),
+    });
+    if state.config.ocr_discovery_enabled {
+        static_specs.push(ModelProbeSpec {
+            role: "OCR",
+            discovered_via: ocr_base.clone(),
+            candidates: openai_base_candidates(&ocr_base, llama_auth),
+        });
+    }
+    static_specs.push(ModelProbeSpec {
+        role: "Speech",
+        discovered_via: tts_base.clone(),
+        candidates: openai_base_candidates(
+            &tts_base,
+            ModelProbeAuth::from_bearer(state.config.tts_api_key.as_deref()),
+        ),
+    });
+    static_specs.push(ModelProbeSpec {
+        role: "Transcription",
+        discovered_via: stt_base.clone(),
+        candidates: openai_base_candidates(
+            &stt_base,
+            ModelProbeAuth::from_bearer(state.config.stt_api_key.as_deref()),
+        ),
+    });
+    static_specs.push(ModelProbeSpec {
+        role: "Embeddings",
+        discovered_via: emb_base.clone(),
+        candidates: openai_base_candidates(
+            &emb_base,
+            ModelProbeAuth::from_bearer(state.config.embeddings_api_key.as_deref()),
+        ),
+    });
+    if rerank_base != emb_base
+        || state.config.rerank_api_key != state.config.embeddings_api_key
+    {
+        static_specs.push(ModelProbeSpec {
+            role: "Rerank",
+            discovered_via: rerank_base.clone(),
+            candidates: openai_base_candidates(
+                &rerank_base,
+                ModelProbeAuth::from_bearer(state.config.rerank_api_key.as_deref()),
+            ),
+        });
+    }
+
+    let node_count = node_specs.len();
+    let provider_count = provider_specs.len();
+    let mut all_specs: Vec<ModelProbeSpec> = Vec::with_capacity(
+        node_count + provider_count + static_specs.len(),
+    );
+    all_specs.extend(node_specs.iter().map(|(_, s)| s.clone()));
+    all_specs.extend(provider_specs.iter().map(|(_, s)| s.clone()));
+    all_specs.extend(static_specs);
+
+    let results = futures_util::future::join_all(
+        all_specs
+            .into_iter()
+            .map(|spec| fetch_models_spec(&state.http_client, spec)),
+    )
+    .await;
+
+    // Unified model identity leads the list.
+    let hybrid_id = state.config.cascade_model_name.clone();
+    let hybrid = build_model_info(&hybrid_id);
+    let mut all_models = vec![serde_json::to_value(hybrid)
+        .map(|mut m| {
+            if let Some(obj) = m.as_object_mut() {
+                obj.insert("advertised_identity".into(), serde_json::json!(true));
+            }
+            apply_model_capabilities(&mut m, &hybrid_id, "Main", &policy);
+            m
+        })
+        .unwrap_or_default()];
+
+    let mut seen: std::collections::HashSet<String> = all_models
+        .iter()
+        .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+
+    let append = |models: Vec<serde_json::Value>,
+                  origin: &str,
+                  role: &str,
+                  seen: &mut std::collections::HashSet<String>,
+                  out: &mut Vec<serde_json::Value>| {
+        for mut m in models {
+            if let Some(obj) = m.as_object_mut() {
+                obj.insert("discovered_via".into(), serde_json::json!(origin));
+            }
+            let id = m.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            if id.is_empty() || !seen.insert(id.clone()) {
+                continue;
+            }
+            apply_model_capabilities(&mut m, &id, role, &policy);
+            out.push(m);
+        }
+    };
+
+    let push_static = |id: &str,
+                       role: &str,
+                       origin: &str,
+                       seen: &mut std::collections::HashSet<String>,
+                       out: &mut Vec<serde_json::Value>| {
+        if id.is_empty() || !seen.insert(id.to_string()) {
+            return;
+        }
+        let mut m = serde_json::to_value(build_model_info(id)).unwrap_or_default();
+        if let Some(obj) = m.as_object_mut() {
+            obj.insert("discovered_via".into(), serde_json::json!(origin));
+        }
+        apply_model_capabilities(&mut m, id, role, &policy);
+        out.push(m);
+    };
+
+    let mut iter = results.into_iter();
+    for (configured_model, _) in &node_specs {
+        if let Some((spec, models)) = iter.next() {
+            append(models, &spec.discovered_via, spec.role, &mut seen, &mut all_models);
+            if let Some(m) = configured_model {
+                push_static(m, spec.role, &spec.discovered_via, &mut seen, &mut all_models);
+            }
+        }
+    }
+    for (id, role, origin) in node_static_only {
+        push_static(&id, role, &origin, &mut seen, &mut all_models);
+    }
+
+    for (configured_models, _) in &provider_specs {
+        if let Some((spec, models)) = iter.next() {
+            append(models, &spec.discovered_via, spec.role, &mut seen, &mut all_models);
+            for m in configured_models {
+                push_static(m, spec.role, &spec.discovered_via, &mut seen, &mut all_models);
+            }
+        }
+    }
+
+    let mut ocr_found = false;
+    let mut tts_found = false;
+    let mut stt_found = false;
+    for (spec, models) in iter {
+        let non_empty = !models.is_empty();
+        match spec.role {
+            "OCR" => ocr_found |= non_empty,
+            "Speech" => tts_found |= non_empty,
+            "Transcription" => stt_found |= non_empty,
+            _ => {}
+        }
+        append(models, &spec.discovered_via, spec.role, &mut seen, &mut all_models);
+    }
+
+    // In NetAI Stack SE (`!standalone`), keep advertising configured static
+    // service fallback IDs even if those services are temporarily unreachable.
+    // In `standalone` mode, never invent hardcoded NetAI fallback names when
+    // nothing is configured/reachable.
+    if !state.config.standalone {
+        if !ocr_found {
+            let ocr_origin = if state.config.ocr_discovery_enabled {
+                ocr_base.as_str()
+            } else {
+                "configured (OCR_MODEL_NAME)"
+            };
+            push_static(
+                &state.config.ocr_model_name,
+                "OCR",
+                ocr_origin,
+                &mut seen,
+                &mut all_models,
+            );
+        }
+        if !tts_found {
+            push_static(
+                &state.config.tts_model_name,
+                "Speech",
+                &tts_base,
+                &mut seen,
+                &mut all_models,
+            );
+        }
+        if !stt_found {
+            push_static(
+                &state.config.stt_model_name,
+                "Transcription",
+                &stt_base,
+                &mut seen,
+                &mut all_models,
+            );
+        }
+        push_static(
+            &state.config.image_model_name,
+            "Image",
+            &state.config.image_generation_url,
+            &mut seen,
+            &mut all_models,
+        );
+    }
+
+    if !policy.deny.is_empty() {
+        all_models.retain(|m| {
+            m.get("id")
+                .and_then(|v| v.as_str())
+                .map(|id| !model_is_denied(&policy, id))
+                .unwrap_or(true)
+        });
+    }
+
+    all_models
 }
 
 /// Model-list shape for Anthropic clients (Claude Code uses this to populate
@@ -222,133 +737,7 @@ pub async fn list_models(
     if headers.contains_key("anthropic-version") {
         return json_response(anthropic_model_page(&state), StatusCode::OK);
     }
-    let policy = state.config.capability_policy();
-    let large_base = state.config.large_text_url.replace("/v1/chat/completions", "");
-    let small_base = state.config.small_mllm_url.replace("/v1/chat/completions", "");
-    let ocr_base = state.config.ocr_server_url.replace("/v1/chat/completions", "");
-    // TTS_URL / STT_URL point at the audio API (…/v1/audio); discovery lives
-    // one level up at …/v1/models.
-    let tts_base = state.config.tts_url.replace("/v1/audio", "");
-    let stt_base = state.config.stt_url.replace("/v1/audio", "");
-
-    // Each fetch reports where it found the model rather than pretending to know
-    // what it can do. Under OVMS one process serves the chat AND the embedding
-    // graphs, so the origin is not a capability claim; `apply_model_capabilities`
-    // adds that separately (and honors any upstream-supplied metadata).
-    let large_models = fetch_models_from(&state.http_client, &large_base, "Main").await;
-    let small_models = fetch_models_from(&state.http_client, &small_base, "Auxiliary").await;
-    let ocr_models = if state.config.ocr_discovery_enabled {
-        fetch_models_from(&state.http_client, &ocr_base, "OCR").await
-    } else {
-        Vec::new()
-    };
-    let tts_models = fetch_models_from(&state.http_client, &tts_base, "Speech").await;
-    let stt_models =
-        fetch_models_from(&state.http_client, &stt_base, "Transcription").await;
-
-    // Unified model identity: the cascade-hybrid model is what clients
-    // (LibreChat, Hermes, …) send, so it leads the list. It carries an explicit
-    // flag rather than relying on `owned_by`: the configured OCR fallback is
-    // built by the same helper and is also `netai-stack`, and the console used
-    // to label it "gateway identity — send this one".
-    let hybrid_id = state.config.cascade_model_name.clone();
-    let hybrid = build_model_info(&hybrid_id);
-    let mut all_models = vec![serde_json::to_value(hybrid)
-        .map(|mut m| {
-            if let Some(obj) = m.as_object_mut() {
-                obj.insert("advertised_identity".into(), serde_json::json!(true));
-            }
-            apply_model_capabilities(&mut m, &hybrid_id, "Main", &policy);
-            m
-        })
-        .unwrap_or_default()];
-
-    let mut seen: std::collections::HashSet<String> = all_models
-        .iter()
-        .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(str::to_string))
-        .collect();
-
-    let append = |models: Vec<serde_json::Value>, origin: &str, role: &str, seen: &mut std::collections::HashSet<String>, out: &mut Vec<serde_json::Value>| {
-        for mut m in models {
-            if let Some(obj) = m.as_object_mut() {
-                obj.insert("discovered_via".into(), serde_json::json!(origin));
-            }
-            let id = m.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-            // De-duplicate by id. The gateway identity wins the slot: it is the
-            // id that actually works upstream (gotcha 40/68), so a second entry
-            // with the same name — which the live OVMS setup produced — is noise
-            // in every consumer's model picker.
-            if id.is_empty() || !seen.insert(id.clone()) {
-                continue;
-            }
-            apply_model_capabilities(&mut m, &id, role, &policy);
-            out.push(m);
-        }
-    };
-
-    let push_static = |id: &str, role: &str, origin: &str, seen: &mut std::collections::HashSet<String>, out: &mut Vec<serde_json::Value>| {
-        if id.is_empty() || !seen.insert(id.to_string()) {
-            return;
-        }
-        let mut m = serde_json::to_value(build_model_info(id)).unwrap_or_default();
-        if let Some(obj) = m.as_object_mut() {
-            obj.insert("discovered_via".into(), serde_json::json!(origin));
-        }
-        apply_model_capabilities(&mut m, id, role, &policy);
-        out.push(m);
-    };
-
-    append(large_models, &large_base, "Main", &mut seen, &mut all_models);
-    append(small_models, &small_base, "Auxiliary", &mut seen, &mut all_models);
-
-    if ocr_models.is_empty() {
-        // The OCR service is optional/unreachable: still advertise the
-        // configured id so clients can see the endpoint exists. When OCR_URL is
-        // not configured at all, do not point `discovered_via` at the dead
-        // default host.
-        let ocr_origin = if state.config.ocr_discovery_enabled {
-            ocr_base.as_str()
-        } else {
-            "configured (OCR_MODEL_NAME)"
-        };
-        push_static(&state.config.ocr_model_name, "OCR", ocr_origin, &mut seen, &mut all_models);
-    } else {
-        append(ocr_models, &ocr_base, "OCR", &mut seen, &mut all_models);
-    }
-
-    if tts_models.is_empty() {
-        push_static(&state.config.tts_model_name, "Speech", &tts_base, &mut seen, &mut all_models);
-    } else {
-        append(tts_models, &tts_base, "Speech", &mut seen, &mut all_models);
-    }
-
-    if stt_models.is_empty() {
-        push_static(&state.config.stt_model_name, "Transcription", &stt_base, &mut seen, &mut all_models);
-    } else {
-        append(stt_models, &stt_base, "Transcription", &mut seen, &mut all_models);
-    }
-
-    // Image generation has no /v1/models upstream; it is a single configured
-    // backend, so advertise its model id directly.
-    push_static(
-        &state.config.image_model_name,
-        "Image",
-        &state.config.image_generation_url,
-        &mut seen,
-        &mut all_models,
-    );
-
-    // Operator deny list: remove ids that must never reach a client picker
-    // (e.g. a stale model left in an upstream's /v1/models).
-    if !policy.deny.is_empty() {
-        all_models.retain(|m| {
-            m.get("id")
-                .and_then(|v| v.as_str())
-                .map(|id| !policy.deny.iter().any(|d| d.eq_ignore_ascii_case(id)))
-                .unwrap_or(true)
-        });
-    }
-
+    let all_models = collect_discovered_models(&state).await;
     json_response(
         serde_json::json!({
             "data": all_models,
@@ -366,19 +755,23 @@ pub async fn get_model(State(state): State<Arc<GatewayState>>) -> Response {
 }
 
 /// `GET /v1/models/{id}`. Anthropic clients (and Claude Code's discovery)
-/// expect the Anthropic model shape; OpenAI clients keep the old object.
+/// expect the Anthropic model shape; OpenAI clients return discovered/allowed
+/// models or `404 Not Found` for unknown or denied IDs.
 pub async fn get_model_by_id(
     State(state): State<Arc<GatewayState>>,
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
 ) -> Response {
+    let policy = state.config.capability_policy();
     if headers.contains_key("anthropic-version") {
-        let page = anthropic_model_page(&state);
-        if let Some(found) = page["data"]
-            .as_array()
-            .and_then(|a| a.iter().find(|m| m["id"] == serde_json::json!(id)).cloned())
-        {
-            return json_response(found, StatusCode::OK);
+        if !model_is_denied(&policy, &id) {
+            let page = anthropic_model_page(&state);
+            if let Some(found) = page["data"]
+                .as_array()
+                .and_then(|a| a.iter().find(|m| m["id"] == serde_json::json!(id)).cloned())
+            {
+                return json_response(found, StatusCode::OK);
+            }
         }
         return json_response(
             serde_json::json!({
@@ -388,9 +781,37 @@ pub async fn get_model_by_id(
             StatusCode::NOT_FOUND,
         );
     }
-    let mut model = serde_json::to_value(build_model_info(&id)).unwrap_or_default();
-    apply_model_capabilities(&mut model, &id, "", &state.config.capability_policy());
-    json_response(model, StatusCode::OK)
+    if model_is_denied(&policy, &id) {
+        return json_response(
+            serde_json::json!({
+                "error": {
+                    "message": format!("The model '{}' does not exist", id),
+                    "type": "invalid_request_error",
+                    "param": "model",
+                    "code": "model_not_found"
+                }
+            }),
+            StatusCode::NOT_FOUND,
+        );
+    }
+    let models = collect_discovered_models(&state).await;
+    if let Some(found) = models
+        .into_iter()
+        .find(|m| m.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+    {
+        return json_response(found, StatusCode::OK);
+    }
+    json_response(
+        serde_json::json!({
+            "error": {
+                "message": format!("The model '{}' does not exist", id),
+                "type": "invalid_request_error",
+                "param": "model",
+                "code": "model_not_found"
+            }
+        }),
+        StatusCode::NOT_FOUND,
+    )
 }
 
 pub async fn active_models(State(state): State<Arc<GatewayState>>) -> Response {
@@ -399,51 +820,107 @@ pub async fn active_models(State(state): State<Arc<GatewayState>>) -> Response {
         registry.nodes().into_iter().cloned().collect()
     };
     let providers = state.runtime.read().await.providers.clone();
-    // Which model id does this role actually serve? A registered node declares
-    // its own; otherwise it is the configured default. This is what we look for
-    // in the upstream's `/v1/models` — see `fetch_reported_model`.
     let declared: std::collections::HashMap<&str, Option<String>> = {
         let registry = state.registry.read().await;
-        ["main", "auxiliary"]
+        crate::registry::ROLES
             .iter()
             .map(|r| (*r, registry.get_by_role_active(r).and_then(|n| n.model.clone())))
             .collect()
     };
+
     let main_preferred = declared
         .get("main")
         .cloned()
         .flatten()
-        .unwrap_or_else(|| state.config.main_model_name.clone());
+        .unwrap_or_else(|| {
+            if state.config.standalone {
+                String::new()
+            } else {
+                state.config.main_model_name.clone()
+            }
+        });
     let aux_preferred = declared
         .get("auxiliary")
         .cloned()
         .flatten()
-        .unwrap_or_else(|| state.config.small_model_name.clone());
-    let main = role_active_status(
+        .unwrap_or_else(|| {
+            if state.config.standalone {
+                String::new()
+            } else {
+                state.config.small_model_name.clone()
+            }
+        });
+
+    let mut extra_roles: Vec<&str> = Vec::new();
+    for &role in crate::registry::ROLES {
+        if role == "main" || role == "auxiliary" {
+            continue;
+        }
+        if nodes.iter().any(|n| n.role == role && n.active) {
+            extra_roles.push(role);
+        }
+    }
+
+    let main_fut = role_active_status(
         &state.http_client,
         &nodes,
         &providers,
         "main",
         &state.config.large_text_url,
-        &state.config.main_model_name,
+        if state.config.standalone { None } else { Some(state.config.main_model_name.as_str()) },
         &main_preferred,
-    )
-    .await;
-    let auxiliary = role_active_status(
+        state.config.llama_api_key.as_deref(),
+        state.config.standalone,
+    );
+    let aux_fut = role_active_status(
         &state.http_client,
         &nodes,
         &providers,
         "auxiliary",
         &state.config.small_mllm_url,
-        &state.config.small_model_name,
+        if state.config.standalone { None } else { Some(state.config.small_model_name.as_str()) },
         &aux_preferred,
-    )
-    .await;
+        state.config.llama_api_key.as_deref(),
+        state.config.standalone,
+    );
+    let extra_futs = futures_util::future::join_all(extra_roles.iter().map(|&role| {
+        let preferred = declared.get(role).cloned().flatten().unwrap_or_default();
+        let nodes = &nodes;
+        let providers = &providers;
+        let client = &state.http_client;
+        let standalone = state.config.standalone;
+        async move {
+            let status = role_active_status(
+                client,
+                nodes,
+                providers,
+                role,
+                "",
+                None,
+                &preferred,
+                None,
+                standalone,
+            )
+            .await;
+            (role, status)
+        }
+    }));
+
+    let (main, auxiliary, extra_results) = tokio::join!(main_fut, aux_fut, extra_futs);
+
+    let mut roles_map = serde_json::Map::new();
+    roles_map.insert("main".to_string(), main.clone());
+    roles_map.insert("auxiliary".to_string(), auxiliary.clone());
+    for (role, status) in extra_results {
+        roles_map.insert(role.to_string(), status);
+    }
+
     json_response(
         serde_json::json!({
             "cascade_model": state.config.cascade_model_name,
             "main": main,
             "auxiliary": auxiliary,
+            "roles": roles_map,
         }),
         StatusCode::OK,
     )
@@ -454,20 +931,69 @@ fn pretty_model_name(id: &str) -> String {
     id.strip_suffix(".gguf").unwrap_or(id).to_string()
 }
 
+fn extract_raw_model_ids(val: &serde_json::Value) -> Vec<String> {
+    let mut raw_ids: Vec<String> = val
+        .get("data")
+        .and_then(|d| d.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m.get("id").and_then(|i| i.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    if raw_ids.is_empty() {
+        raw_ids = val
+            .get("models")
+            .and_then(|m| m.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|m| {
+                        m.get("id")
+                            .or_else(|| m.get("name"))
+                            .or_else(|| m.get("model"))
+                            .and_then(|i| i.as_str())
+                            .map(|s| s.strip_prefix("models/").unwrap_or(s).to_string())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    raw_ids
+}
+
 async fn fetch_reported_model(
     client: &reqwest::Client,
     endpoint: &str,
     preferred: &str,
     bearer_token: Option<&str>,
+    is_anthropic: bool,
 ) -> Option<String> {
+    if endpoint.trim().is_empty() {
+        return None;
+    }
     let origin = crate::registry::origin_of(endpoint);
-    for path in ["/v1/models", "/models"] {
-        let url = format!("{}{}", origin, path);
-        let mut req = client.get(&url);
-        if let Some(tok) = bearer_token {
+    let timeout = Duration::from_secs(3);
+    let paths: &[&str] = if is_anthropic {
+        &["/v1/models"]
+    } else {
+        &["/v1/models", "/models"]
+    };
+    for path in paths {
+        let url = if is_anthropic {
+            anthropic_models_url(&origin)
+        } else {
+            format!("{}{}", origin, path)
+        };
+        let mut req = client.get(&url).timeout(timeout);
+        if is_anthropic {
+            req = req.header("anthropic-version", "2023-06-01");
+            if let Some(tok) = bearer_token.filter(|t| !t.is_empty()) {
+                req = req.header("x-api-key", tok);
+            }
+        } else if let Some(tok) = bearer_token.filter(|t| !t.is_empty()) {
             req = req.bearer_auth(tok);
         }
-        let Ok(resp) = req.send().await else {
+        let Ok(Ok(resp)) = tokio::time::timeout(timeout, req.send()).await else {
             continue;
         };
         if !resp.status().is_success() {
@@ -476,18 +1002,7 @@ async fn fetch_reported_model(
         let Ok(val) = resp.json::<serde_json::Value>().await else {
             continue;
         };
-        let raw_ids: Vec<String> = val
-            .get("data")
-            .and_then(|d| d.as_array())
-            .map(|a| a.iter().filter_map(|m| m.get("id").and_then(|i| i.as_str()).map(String::from)).collect())
-            .or_else(|| {
-                val.get("models").and_then(|m| m.as_array()).map(|a| {
-                    a.iter()
-                        .filter_map(|m| m.get("model").and_then(|i| i.as_str()).map(String::from))
-                        .collect()
-                })
-            })
-            .unwrap_or_default();
+        let raw_ids = extract_raw_model_ids(&val);
         if raw_ids.is_empty() {
             continue;
         }
@@ -507,35 +1022,58 @@ async fn fetch_reported_model(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn role_active_status(
     client: &reqwest::Client,
     nodes: &[UpstreamNode],
     providers: &[ProviderConfig],
     role: &str,
     fallback_endpoint: &str,
-    fallback_model: &str,
+    fallback_model: Option<&str>,
     preferred_model: &str,
+    fallback_bearer: Option<&str>,
+    standalone: bool,
 ) -> serde_json::Value {
     let node = nodes
         .iter()
-        .find(|n| n.role == role && n.active && n.healthy);
+        .find(|n| n.role == role && n.active && n.healthy)
+        .or_else(|| nodes.iter().find(|n| n.role == role && n.active));
     let endpoint = node
-        .map(|n| n.endpoint_url.clone())
-        .unwrap_or_else(|| fallback_endpoint.to_string());
+        .map(|n| Some(n.endpoint_url.clone()))
+        .unwrap_or_else(|| {
+            if standalone || fallback_endpoint.trim().is_empty() {
+                None
+            } else {
+                Some(fallback_endpoint.to_string())
+            }
+        });
     let provider = node.and_then(|node| {
         providers.iter().find(|p| {
-            p.use_as.as_deref() == Some(role) && node.label.as_deref() == Some(p.name.as_str())
+            format!("provider-{}", p.id) == node.id
+                || (p.use_as.as_deref() == Some(role)
+                    && node.label.as_deref() == Some(p.name.as_str()))
         })
     });
-    let bearer = node.and_then(|n| n.bearer_token.as_deref());
-    let reported = fetch_reported_model(client, &endpoint, preferred_model, bearer).await;
-    let fallback_choice = node
-        .and_then(|n| n.model.clone())
-        .map(|m| pretty_model_name(&m))
-        .unwrap_or_else(|| fallback_model.to_string());
+    let bearer = node
+        .and_then(|n| n.bearer_token.as_deref())
+        .filter(|t| !t.is_empty())
+        .or(fallback_bearer);
+    let is_anthropic = node.and_then(|n| n.provider.as_deref()) == Some("anthropic");
+    let skip_probe = node.and_then(|n| n.provider.as_deref()) == Some("pollinations");
+    let reported = if skip_probe {
+        None
+    } else if let Some(ep) = endpoint.as_deref() {
+        fetch_reported_model(client, ep, preferred_model, bearer, is_anthropic).await
+    } else {
+        None
+    };
+    let model_val = reported
+        .clone()
+        .or_else(|| node.and_then(|n| n.model.clone()))
+        .or_else(|| fallback_model.map(str::to_string));
     serde_json::json!({
         "role": role,
-        "model": reported.clone().unwrap_or(fallback_choice),
+        "model": model_val,
         "source": provider
             .map(|p| p.name.clone())
             .or_else(|| node.and_then(|n| n.label.clone()))
@@ -733,6 +1271,10 @@ const DOCS: &[(&str, &str)] = &[
     (
         "dynamic-upstreams.md",
         include_str!("../docs/dynamic-upstreams.md"),
+    ),
+    (
+        "anthropic-api.md",
+        include_str!("../docs/anthropic-api.md"),
     ),
 ];
 
@@ -2827,54 +3369,93 @@ pub async fn refresh_models_upstreams(
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
-    // Collect all nodes first (registry read lock)
     let nodes: Vec<UpstreamNode> = {
         let registry = state.registry.read().await;
         registry.nodes().into_iter().cloned().collect()
     };
 
-    let mut updated = 0;
-    let mut errors = Vec::new();
-
-    for node in nodes {
-        let base_url = crate::registry::origin_of(&node.endpoint_url);
-        let models_url = format!("{}/v1/models", base_url);
-        let mut req = client.get(&models_url);
-        if let Some(token) = &node.bearer_token {
-            if !token.is_empty() {
+    let fetch_futs = nodes.into_iter().map(|node| {
+        let client = client.clone();
+        async move {
+            if node.provider.as_deref() == Some("pollinations") {
+                return (node, Ok(Vec::new()));
+            }
+            let base_url = crate::registry::origin_of(&node.endpoint_url);
+            let is_anthropic = node.provider.as_deref() == Some("anthropic");
+            let url = if is_anthropic {
+                anthropic_models_url(&base_url)
+            } else {
+                format!("{}/v1/models", base_url)
+            };
+            let mut req = client.get(&url);
+            if is_anthropic {
+                req = req.header("anthropic-version", "2023-06-01");
+                if let Some(token) = node.bearer_token.as_deref().filter(|t| !t.is_empty()) {
+                    req = req.header("x-api-key", token);
+                }
+            } else if let Some(token) = node.bearer_token.as_deref().filter(|t| !t.is_empty()) {
                 req = req.bearer_auth(token);
             }
-        }
-        match req.send().await {
-            Ok(resp) if resp.status().is_success() => {
-                match resp.json::<serde_json::Value>().await {
+            let res = match req.send().await {
+                Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
                     Ok(val) => {
-                        if let Some(model_id) = val
-                            .get("data")
-                            .and_then(|d| d.as_array())
-                            .and_then(|a| a.first())
-                            .and_then(|m| m.get("id"))
-                            .and_then(|i| i.as_str())
-                        {
-                            let pretty_name = pretty_model_name(model_id);
-                            // Update the node in the registry
-                            state.registry.write().await.update_model(&node.role, &node.id, &pretty_name);
-                            updated += 1;
-                            info!("MODEL_REFRESH: role={} id={} model={}", node.role, node.id, pretty_name);
+                        let ids = extract_raw_model_ids(&val);
+                        if ids.is_empty() {
+                            Err(format!("{} ({}): no model id in response", node.id, node.role))
                         } else {
-                            errors.push(format!("{} ({}): no model id in response", node.id, node.role));
+                            Ok(ids)
                         }
                     }
-                    Err(e) => errors.push(format!("{} ({}): parse error: {}", node.id, node.role, e)),
+                    Err(e) => Err(format!("{} ({}): parse error: {}", node.id, node.role, e)),
+                },
+                Ok(resp) => Err(format!("{} ({}): HTTP {}", node.id, node.role, resp.status())),
+                Err(e) => Err(format!("{} ({}): connection error: {}", node.id, node.role, e)),
+            };
+            (node, res)
+        }
+    });
+
+    let results = futures_util::future::join_all(fetch_futs).await;
+
+    let mut updated = 0;
+    let mut errors = Vec::new();
+    for (node, res) in results {
+        match res {
+            Ok(ids) if ids.is_empty() => {}
+            Ok(ids) => {
+                let target_model: Option<String> = match node.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                    None => Some(ids[0].clone()),
+                    Some(existing) => {
+                        if ids.iter().any(|id| id == existing) {
+                            None
+                        } else {
+                            // Repair legacy stripped ids (e.g. `Llama-3.3-70B` -> `meta-llama/Llama-3.3-70B`)
+                            // while preserving distinct operator-chosen model ids.
+                            ids.iter()
+                                .find(|id| pretty_model_name(id) == existing)
+                                .cloned()
+                        }
+                    }
+                };
+                if let Some(new_model) = target_model {
+                    state
+                        .registry
+                        .write()
+                        .await
+                        .update_model(&node.role, &node.id, &new_model);
+                    updated += 1;
+                    info!(
+                        "MODEL_REFRESH: role={} id={} model={}",
+                        node.role, node.id, new_model
+                    );
                 }
             }
-            Ok(resp) => {
-                errors.push(format!("{} ({}): HTTP {}", node.id, node.role, resp.status()));
-            }
-            Err(e) => {
-                errors.push(format!("{} ({}): connection error: {}", node.id, node.role, e));
-            }
+            Err(err) => errors.push(err),
         }
+    }
+
+    if updated > 0 {
+        persist_upstream_registry(&state).await;
     }
 
     let registry = state.registry.read().await;
@@ -3078,6 +3659,12 @@ pub async fn set_routing_strategy(
     }
     match crate::registry::RoutingStrategy::parse(&body.strategy) {
         Some(s) => {
+            if let Err(e) = state.db.save_config("routing_strategy", &s.to_string()) {
+                return json_response(
+                    serde_json::json!({"error": format!("Failed to save routing strategy: {}", e)}),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                );
+            }
             state.registry.write().await.set_strategy(s);
             json_response(
                 serde_json::json!({"status": "ok", "strategy": s.to_string()}),
@@ -3674,5 +4261,298 @@ mod tests {
         let node = reg.get("provider-p_ant").unwrap();
         assert_eq!(node.endpoint_url, format!("{}/v1/messages", origin));
         assert_eq!(node.provider.as_deref(), Some("anthropic"));
+    }
+
+    #[tokio::test]
+    async fn list_models_queries_all_sources_with_auth_and_omits_standalone_fallbacks() {
+        use axum::routing::get;
+        use std::sync::Mutex;
+
+        async fn spawn_auth_models_stub(ids: Vec<&'static str>) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+            let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+            let cap = seen.clone();
+            let app = axum::Router::new().route(
+                "/v1/models",
+                get(move |headers: axum::http::HeaderMap| {
+                    let cap = cap.clone();
+                    let ids = ids.clone();
+                    async move {
+                        cap.lock().unwrap().push(
+                            headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string),
+                        );
+                        let data: Vec<serde_json::Value> = ids
+                            .iter()
+                            .map(|id| serde_json::json!({"id": id, "object": "model"}))
+                            .collect();
+                        axum::Json(serde_json::json!({"object": "list", "data": data}))
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            (origin, seen)
+        }
+
+        // 1. Standalone with nothing configured must omit NetAI fallback names.
+        let standalone_empty = test_state_with(|c| {
+            c.standalone = true;
+            c.large_text_url = "http://127.0.0.1:1/v1/chat/completions".into();
+            c.small_mllm_url = "http://127.0.0.1:1/v1/chat/completions".into();
+            c.tts_url = "http://127.0.0.1:1/v1/audio".into();
+            c.stt_url = "http://127.0.0.1:1/v1/audio".into();
+            c.embeddings_url = "http://127.0.0.1:1".into();
+            c.rerank_url = "http://127.0.0.1:1".into();
+        });
+        let resp = list_models(State(standalone_empty), axum::http::HeaderMap::new()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let ids: Vec<&str> = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        for netai_fallback in [
+            "Qwythos-9B-v2",
+            "LFM2.5-2.6B",
+            "PaddleOCR-VL-1.6",
+            "pocket-tts",
+            "parakeet-tdt-0.6b-v3",
+            "z-image-turbo",
+        ] {
+            assert!(
+                !ids.contains(&netai_fallback),
+                "standalone must not emit {netai_fallback}: {ids:?}"
+            );
+        }
+
+        // 2. Parallel discovery across node, provider, static LLAMA_API_KEY, embeddings, rerank.
+        let (node_url, node_auth) = spawn_auth_models_stub(vec!["node-model"]).await;
+        let (prov_url, prov_auth) = spawn_auth_models_stub(vec!["prov-model"]).await;
+        let (llama_url, llama_auth) = spawn_auth_models_stub(vec!["llama-static"]).await;
+        let (emb_url, emb_auth) = spawn_auth_models_stub(vec!["custom-emb"]).await;
+        let (rr_url, rr_auth) = spawn_auth_models_stub(vec!["custom-rr"]).await;
+
+        let state = test_state_with(|c| {
+            c.standalone = true;
+            c.large_text_url = format!("{}/v1/chat/completions", llama_url);
+            c.small_mllm_url = "http://127.0.0.1:1/v1/chat/completions".into();
+            c.tts_url = "http://127.0.0.1:1/v1/audio".into();
+            c.stt_url = "http://127.0.0.1:1/v1/audio".into();
+            c.llama_api_key = Some("llama-secret".into());
+            c.embeddings_url = emb_url.clone();
+            c.embeddings_api_key = Some("emb-secret".into());
+            c.rerank_url = rr_url.clone();
+            c.rerank_api_key = Some("rr-secret".into());
+            c.model_capabilities.deny = vec!["denied-model".into()];
+        });
+        state.registry.write().await.upsert(
+            "main",
+            RegisterUpstreamRequest {
+                endpoint_url: Some(format!("{}/v1/chat/completions", node_url)),
+                bearer_token: Some("node-secret".into()),
+                id: Some("n1".into()),
+                ..Default::default()
+            },
+        );
+        state.runtime.write().await.providers.push(ProviderConfig {
+            id: "p1".into(),
+            name: "Prov".into(),
+            provider_type: ProviderType::Custom,
+            base_url: prov_url.clone(),
+            api_key: Some("prov-secret".into()),
+            models: vec!["prov-model".into(), "denied-model".into()],
+            enabled: true,
+            priority: 10,
+            capabilities: Default::default(),
+            use_as: Some("auxiliary".into()),
+        });
+
+        let resp = list_models(State(state.clone()), axum::http::HeaderMap::new()).await;
+        let body: serde_json::Value = serde_json::from_slice(
+            &resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let data = body["data"].as_array().unwrap();
+        let find_id = |id: &str| data.iter().find(|m| m["id"] == id);
+        assert!(find_id("node-model").is_some());
+        assert!(find_id("prov-model").is_some());
+        assert!(find_id("llama-static").is_some());
+        assert_eq!(find_id("custom-emb").unwrap()["capabilities"]["embeddings"], true);
+        assert_eq!(find_id("custom-rr").unwrap()["capabilities"]["rerank"], true);
+        assert!(find_id("denied-model").is_none());
+
+        assert_eq!(node_auth.lock().unwrap().first().unwrap().as_deref(), Some("Bearer node-secret"));
+        assert_eq!(prov_auth.lock().unwrap().first().unwrap().as_deref(), Some("Bearer prov-secret"));
+        assert_eq!(llama_auth.lock().unwrap().first().unwrap().as_deref(), Some("Bearer llama-secret"));
+        assert_eq!(emb_auth.lock().unwrap().first().unwrap().as_deref(), Some("Bearer emb-secret"));
+        assert_eq!(rr_auth.lock().unwrap().first().unwrap().as_deref(), Some("Bearer rr-secret"));
+
+        // get_model_by_id returns 200 for discovered, 404 for denied or unknown.
+        let ok_res = get_model_by_id(
+            State(state.clone()),
+            Path("custom-emb".into()),
+            axum::http::HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(ok_res.status(), StatusCode::OK);
+
+        let denied_res = get_model_by_id(
+            State(state.clone()),
+            Path("denied-model".into()),
+            axum::http::HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(denied_res.status(), StatusCode::NOT_FOUND);
+
+        let missing_res = get_model_by_id(
+            State(state),
+            Path("does-not-exist".into()),
+            axum::http::HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(missing_res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn active_models_includes_all_canonical_roles_and_omits_standalone_fallbacks() {
+        let state = test_state_with(|c| {
+            c.standalone = true;
+            c.large_text_url = "http://127.0.0.1:1/v1/chat/completions".into();
+            c.small_mllm_url = "http://127.0.0.1:1/v1/chat/completions".into();
+        });
+        state.registry.write().await.upsert(
+            "embeddings",
+            RegisterUpstreamRequest {
+                endpoint_url: Some("http://127.0.0.1:1/v1/embeddings".into()),
+                id: Some("emb-1".into()),
+                model: Some("bge-m3".into()),
+                ..Default::default()
+            },
+        );
+        let resp = active_models(State(state)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(body["main"]["model"].is_null(), "standalone must not fall back to Qwythos-9B-v2");
+        assert!(body["auxiliary"]["model"].is_null(), "standalone must not fall back to LFM2.5-2.6B");
+        assert_eq!(body["roles"]["embeddings"]["model"], "bge-m3");
+        assert_eq!(body["roles"]["embeddings"]["active"], true);
+    }
+
+    #[tokio::test]
+    async fn refresh_models_upstreams_preserves_org_prefix_and_operator_model_and_persists() {
+        use axum::routing::get;
+
+        let app = axum::Router::new().route(
+            "/v1/models",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "object": "list",
+                    "data": [{"id": "meta-llama/Llama-3.3-70B-Instruct", "object": "model"}]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let state = test_state_with(|c| c.admin_key = Some("adm".into()));
+        let mut reg = state.registry.write().await;
+        reg.upsert(
+            "main",
+            RegisterUpstreamRequest {
+                endpoint_url: Some(format!("{}/v1/chat/completions", origin)),
+                id: Some("n-empty".into()),
+                ..Default::default()
+            },
+        );
+        reg.upsert(
+            "auxiliary",
+            RegisterUpstreamRequest {
+                endpoint_url: Some(format!("{}/v1/chat/completions", origin)),
+                id: Some("n-custom".into()),
+                model: Some("org/pinned-model".into()),
+                ..Default::default()
+            },
+        );
+        drop(reg);
+
+        let mut admin_h = axum::http::HeaderMap::new();
+        admin_h.insert("x-cascade-admin-key", "adm".parse().unwrap());
+        let resp = refresh_models_upstreams(State(state.clone()), admin_h).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(body["updated"], 1);
+
+        let reg = state.registry.read().await;
+        assert_eq!(
+            reg.get("n-empty").unwrap().model.as_deref(),
+            Some("meta-llama/Llama-3.3-70B-Instruct")
+        );
+        assert_eq!(
+            reg.get("n-custom").unwrap().model.as_deref(),
+            Some("org/pinned-model")
+        );
+        drop(reg);
+
+        let persisted = state.db.load_upstreams().unwrap();
+        let saved_empty = persisted
+            .iter()
+            .find(|(_, r)| r.id.as_deref() == Some("n-empty"))
+            .unwrap();
+        assert_eq!(
+            saved_empty.1.model.as_deref(),
+            Some("meta-llama/Llama-3.3-70B-Instruct")
+        );
+    }
+
+    #[tokio::test]
+    async fn docs_page_serves_anthropic_api_md_and_strategy_persists() {
+        let resp = docs_page(Path("anthropic-api.md".into())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/markdown; charset=utf-8")
+        );
+        let text = String::from_utf8(
+            resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        )
+        .unwrap();
+        assert!(text.contains("Anthropic-compatible Messages API"));
+
+        let missing = docs_page(Path("missing.md".into())).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let state = test_state_with(|c| c.admin_key = Some("adm".into()));
+        let mut admin_h = axum::http::HeaderMap::new();
+        admin_h.insert("x-cascade-admin-key", "adm".parse().unwrap());
+        let res = set_routing_strategy(
+            State(state.clone()),
+            admin_h,
+            Json(StrategyBody {
+                strategy: "least_latency".into(),
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            state.db.load_config("routing_strategy").unwrap().as_deref(),
+            Some("least_latency")
+        );
     }
 }
