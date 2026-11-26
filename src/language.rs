@@ -104,9 +104,9 @@ pub fn extract_text(messages: &[ChatMessage]) -> String {
             }
         }
     }
-    debug!(
-        "EXTRACT_TEXT: final_aggregated_length={}, text_preview={:?}",
-        text.len(),
+    debug!("EXTRACT_TEXT: final_aggregated_length={}", text.len());
+    tracing::trace!(
+        "EXTRACT_TEXT: text_preview={:?}",
         text.chars().take(200).collect::<String>()
     );
     text
@@ -424,5 +424,21 @@ mod tests {
         let sys = first_system(&payload).unwrap();
         assert!(sys.starts_with("Be concise."));
         assert!(sys.contains("<CASCADE_FALLBACK>"));
+    }
+
+    #[test]
+    fn extract_text_skips_system_and_collects_parts() {
+        let payload = request(json!([
+            { "role": "system", "content": "SECRET SYSTEM PROMPT" },
+            { "role": "user", "content": [
+                { "type": "text", "text": "Hello" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AA" } },
+                { "type": "text", "text": "world" }
+            ]}
+        ]));
+        let extracted = extract_text(&payload.messages);
+        assert!(!extracted.contains("SECRET SYSTEM PROMPT"));
+        assert!(extracted.contains("Hello"));
+        assert!(extracted.contains("world"));
     }
 }

@@ -280,6 +280,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/api/auth/status", get(handlers::auth_status))
         .route("/health", get(handlers::health_check))
         .route("/", get(handlers::dashboard))
+        .route("/web", get(handlers::dashboard))
         .route("/web/", get(handlers::dashboard))
         .route("/web/test-ping.wav", get(handlers::test_audio_wav))
         .route("/test-ping.wav", get(handlers::test_audio_wav))
@@ -426,4 +427,56 @@ async fn count_endpoint_hit(
         state.metrics.record_request(label);
     }
     next.run(req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{cascade_features::MetricsRegistry, config::AppConfig, db::Db};
+
+    async fn spawn_router_with_standalone_key() -> String {
+        let mut cfg = AppConfig::from_env();
+        cfg.standalone = true;
+        cfg.service_api_key = Some("sk-test-123".into());
+        let state = Arc::new(GatewayState::new(
+            cfg,
+            Arc::new(MetricsRegistry::init()),
+            Arc::new(Db::new_in_memory().unwrap()),
+        ));
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{}", addr)
+    }
+
+    #[tokio::test]
+    async fn web_without_trailing_slash_serves_dashboard() {
+        let base = spawn_router_with_standalone_key().await;
+        let client = reqwest::Client::new();
+        for path in ["/web", "/web/"] {
+            let resp = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK, "GET {path} should succeed");
+        }
+    }
+
+    #[tokio::test]
+    async fn extraction_completions_shares_inference_api_key_guard() {
+        let base = spawn_router_with_standalone_key().await;
+        let client = reqwest::Client::new();
+        for path in ["/extraction/v1/chat/completions", "/web/extraction/v1/chat/completions"] {
+            let resp = client
+                .post(format!("{base}{path}"))
+                .json(&serde_json::json!({
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED, "POST {path} must require API key");
+        }
+    }
 }

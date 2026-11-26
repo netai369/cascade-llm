@@ -109,7 +109,8 @@ pub fn resolve_host_gateway_url(url: &str, enabled: bool) -> String {
     if !enabled {
         return url.to_string();
     }
-    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+    let trimmed = url.trim();
+    let Ok(mut parsed) = reqwest::Url::parse(trimmed) else {
         return url.to_string();
     };
     let is_loopback_host = matches!(
@@ -125,7 +126,7 @@ pub fn resolve_host_gateway_url(url: &str, enabled: bool) -> String {
     // `Url::parse("http://localhost")` serializes with a trailing `/`; preserve
     // exact no-trailing-slash style when the input had no trailing slash and no path.
     let serialized = parsed.to_string();
-    if !url.ends_with('/') && parsed.path() == "/" && parsed.query().is_none() && parsed.fragment().is_none() {
+    if !trimmed.ends_with('/') && parsed.path() == "/" && parsed.query().is_none() && parsed.fragment().is_none() {
         serialized.trim_end_matches('/').to_string()
     } else {
         serialized
@@ -253,6 +254,8 @@ pub struct UpstreamNode {
     /// every successful proxied request — feeds `LeastLatency` routing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latency_ema_ms: Option<u64>,
+    #[serde(skip)]
+    pub latency_updated_at: Option<Instant>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -592,12 +595,25 @@ impl UpstreamRegistry {
         let host_gateway = std::env::var("CASCADE_HOST_GATEWAY")
             .is_ok_and(|v| v.eq_ignore_ascii_case("true"));
 
-        // Deduplicate explicit id across roles so moving a node/provider from
-        // one role to another never leaves a ghost duplicate in the old role.
+        // Deduplicate explicit id across roles by moving any existing entry
+        // into `role` before applying updates, so changing roles with
+        // `endpoint_url: None` preserves its existing `endpoint_url`.
         if let Some(ref req_id) = req.id {
+            let mut moved: Option<UpstreamNode> = None;
             for (r, nodes) in self.roles.iter_mut() {
                 if r != role {
-                    nodes.retain(|n| n.id != *req_id);
+                    if let Some(pos) = nodes.iter().position(|n| n.id == *req_id) {
+                        let mut node = nodes.remove(pos);
+                        node.role = role.to_string();
+                        moved = Some(node);
+                        break;
+                    }
+                }
+            }
+            if let Some(node) = moved {
+                let target_pool = self.roles.entry(role.to_string()).or_default();
+                if !target_pool.iter().any(|n| n.id == *req_id) {
+                    target_pool.push(node);
                 }
             }
         }
@@ -644,6 +660,7 @@ impl UpstreamRegistry {
                         node.consecutive_failures = 0;
                         node.last_latency_ms = None;
                         node.latency_ema_ms = None;
+                        node.latency_updated_at = None;
                     }
                     node.endpoint_url = url;
                 }
@@ -694,6 +711,7 @@ impl UpstreamRegistry {
                     last_health_check: None,
                     last_latency_ms: None,
                     latency_ema_ms: None,
+                    latency_updated_at: None,
                     label: req.label,
                     provider: req.provider,
                     cost_per_hour: req.cost_per_hour,
@@ -779,6 +797,58 @@ impl UpstreamRegistry {
     /// Returns all active + healthy nodes for `role`, ordered with the
     /// strategy's preferred node first followed by remaining peers for failover.
     pub fn pick_candidates(&self, role: &str) -> Vec<UpstreamNode> {
+        self.order_candidates(role, true)
+    }
+
+    fn pick_with_advance(&self, role: &str, advance: bool) -> Option<UpstreamNode> {
+        self.order_candidates(role, advance).into_iter().next()
+    }
+
+    fn next_role_counter(&self, role: &str, advance: bool) -> u64 {
+        match self.counters.get(role) {
+            Some(counter) if advance => {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            }
+            Some(counter) => counter.load(std::sync::atomic::Ordering::Relaxed),
+            None => 0,
+        }
+    }
+
+    fn weighted_pick_at(candidates: &[UpstreamNode], idx: u64) -> Option<UpstreamNode> {
+        if candidates.is_empty() {
+            return None;
+        }
+        let expanded: Vec<&UpstreamNode> = candidates
+            .iter()
+            .flat_map(|n| std::iter::repeat_n(n, n.weight.max(1) as usize))
+            .collect();
+        if expanded.is_empty() {
+            return None;
+        }
+        Some(expanded[(idx as usize) % expanded.len()].clone())
+    }
+
+    /// Time-decayed, weight-adjusted latency score (`None` when unmeasured or stale).
+    fn effective_latency_score(node: &UpstreamNode, now: Instant) -> Option<u64> {
+        const LATENCY_DECAY_HALF_LIFE_SECS: u64 = 60;
+        const LATENCY_EMA_STALE_SECS: u64 = 300;
+        let ema = node.latency_ema_ms?;
+        let age_secs = node
+            .latency_updated_at
+            .map(|ts| now.saturating_duration_since(ts).as_secs())
+            .unwrap_or(0);
+        if age_secs >= LATENCY_EMA_STALE_SECS {
+            return None;
+        }
+        let halvings = (age_secs / LATENCY_DECAY_HALF_LIFE_SECS).min(10);
+        let decayed = ema >> halvings;
+        let weight = u64::from(node.weight.max(1));
+        Some(decayed.saturating_mul(1000) / weight)
+    }
+
+    fn order_candidates(&self, role: &str, advance: bool) -> Vec<UpstreamNode> {
+        const LEAST_LATENCY_EXPLORE_EVERY: u64 = 16;
+
         let mut candidates: Vec<UpstreamNode> = self
             .roles
             .get(role)
@@ -793,17 +863,32 @@ impl UpstreamRegistry {
             return candidates;
         }
         candidates.sort_by(|a, b| a.id.cmp(&b.id));
+
         if self.strategy == RoutingStrategy::LeastLatency {
+            let now = Instant::now();
             let unmeasured: Vec<UpstreamNode> = candidates
                 .iter()
-                .filter(|n| n.latency_ema_ms.is_none())
+                .filter(|n| Self::effective_latency_score(n, now).is_none())
                 .cloned()
                 .collect();
+            candidates.sort_by(|a, b| {
+                let sa = Self::effective_latency_score(a, now).unwrap_or(u64::MAX);
+                let sb = Self::effective_latency_score(b, now).unwrap_or(u64::MAX);
+                sa.cmp(&sb)
+                    .then_with(|| b.weight.cmp(&a.weight))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let idx = self.next_role_counter(role, advance);
             let first = if !unmeasured.is_empty() {
-                self.weighted_round_robin(role, &unmeasured, true)
+                Self::weighted_pick_at(&unmeasured, idx)
+            } else if candidates.len() > 1
+                && (idx % LEAST_LATENCY_EXPLORE_EVERY) == (LEAST_LATENCY_EXPLORE_EVERY - 1)
+            {
+                // Periodic weighted exploration of non-primary peers so one
+                // slow measurement cannot permanently starve a peer.
+                Self::weighted_pick_at(&candidates[1..], idx / LEAST_LATENCY_EXPLORE_EVERY)
             } else {
-                candidates.sort_by_key(|n| n.latency_ema_ms.unwrap_or(u64::MAX));
-                return candidates;
+                None
             };
             if let Some(first_node) = first {
                 let mut ordered = vec![first_node.clone()];
@@ -814,8 +899,11 @@ impl UpstreamRegistry {
                 }
                 return ordered;
             }
+            return candidates;
         }
-        if let Some(first_node) = self.weighted_round_robin(role, &candidates, true) {
+
+        let idx = self.next_role_counter(role, advance);
+        if let Some(first_node) = Self::weighted_pick_at(&candidates, idx) {
             let mut ordered = vec![first_node.clone()];
             for c in candidates {
                 if c.id != first_node.id {
@@ -828,60 +916,6 @@ impl UpstreamRegistry {
         }
     }
 
-    fn pick_with_advance(&self, role: &str, advance: bool) -> Option<UpstreamNode> {
-        let mut candidates: Vec<UpstreamNode> = self
-            .roles
-            .get(role)
-            .map(|pool| {
-                pool.iter()
-                    .filter(|n| n.active && n.healthy)
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        if candidates.is_empty() {
-            return None;
-        }
-        candidates.sort_by(|a, b| a.id.cmp(&b.id));
-
-        match self.strategy {
-            RoutingStrategy::LeastLatency => {
-                let unmeasured: Vec<UpstreamNode> = candidates
-                    .iter()
-                    .filter(|n| n.latency_ema_ms.is_none())
-                    .cloned()
-                    .collect();
-                if !unmeasured.is_empty() {
-                    self.weighted_round_robin(role, &unmeasured, advance)
-                } else {
-                    candidates.sort_by_key(|n| n.latency_ema_ms.unwrap_or(u64::MAX));
-                    candidates.into_iter().next()
-                }
-            }
-            RoutingStrategy::RoundRobin => self.weighted_round_robin(role, &candidates, advance),
-        }
-    }
-
-    fn weighted_round_robin(
-        &self,
-        role: &str,
-        candidates: &[UpstreamNode],
-        advance: bool,
-    ) -> Option<UpstreamNode> {
-        let expanded: Vec<&UpstreamNode> = candidates
-            .iter()
-            .flat_map(|n| std::iter::repeat_n(n, n.weight as usize))
-            .collect();
-        let idx = match self.counters.get(role) {
-            Some(counter) if advance => {
-                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            }
-            Some(counter) => counter.load(std::sync::atomic::Ordering::Relaxed),
-            None => 0,
-        };
-        Some(expanded[(idx as usize) % expanded.len()].clone())
-    }
-
     /// Records the latency of a successful proxied request into the node's
     /// EMA (α = 1/8 — smooths outliers without full history).
     pub fn record_request_latency(&mut self, id: &str, latency_ms: u64) {
@@ -890,6 +924,7 @@ impl UpstreamRegistry {
                 Some(ema) => (ema.saturating_mul(7).saturating_add(latency_ms)) / 8,
                 None => latency_ms,
             });
+            node.latency_updated_at = Some(Instant::now());
         }
     }
 
@@ -1471,5 +1506,119 @@ mod tests {
             )
             .await
         );
+    }
+
+    #[test]
+    fn host_gateway_handles_bare_localhost_and_ipv6_loopback_without_double_v1() {
+        assert_eq!(
+            resolve_host_gateway_url("http://localhost/v1/chat/completions", true),
+            "http://host.docker.internal/v1/chat/completions"
+        );
+        assert_eq!(
+            resolve_host_gateway_url("http://localhost", true),
+            "http://host.docker.internal"
+        );
+        assert_eq!(
+            resolve_host_gateway_url("http://[::1]/v1", true),
+            "http://host.docker.internal/v1"
+        );
+        assert_eq!(
+            resolve_host_gateway_url("http://[::1]:8080/v1", true),
+            "http://host.docker.internal:8080/v1"
+        );
+        assert_eq!(
+            resolve_host_gateway_url("http://[::1]", true),
+            "http://host.docker.internal"
+        );
+
+        let bridged = resolve_host_gateway_url("http://localhost", true);
+        let once = normalize_endpoint_url("main", &bridged);
+        assert_eq!(once, "http://host.docker.internal/v1/chat/completions");
+        assert_eq!(normalize_endpoint_url("main", &once), once);
+    }
+
+    #[test]
+    fn upsert_without_endpoint_url_preserves_existing_url_even_across_roles() {
+        let mut reg = UpstreamRegistry::default();
+        let mut init = req("http://node:8080/v1");
+        init.id = Some("n1".into());
+        reg.upsert("main", init);
+
+        let same_role = reg.upsert(
+            "main",
+            RegisterUpstreamRequest {
+                id: Some("n1".into()),
+                endpoint_url: None,
+                weight: Some(4),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            same_role.node.endpoint_url,
+            "http://node:8080/v1/chat/completions"
+        );
+        assert_eq!(same_role.node.weight, 4);
+
+        let moved_role = reg.upsert(
+            "auxiliary",
+            RegisterUpstreamRequest {
+                id: Some("n1".into()),
+                endpoint_url: None,
+                ..Default::default()
+            },
+        );
+        assert_eq!(moved_role.node.role, "auxiliary");
+        assert_eq!(
+            moved_role.node.endpoint_url,
+            "http://node:8080/v1/chat/completions"
+        );
+        assert_eq!(reg.nodes().len(), 1);
+    }
+
+    #[test]
+    fn least_latency_explores_peers_decays_stale_ema_and_factors_weights() {
+        let mut reg = UpstreamRegistry::default();
+        reg.set_strategy(RoutingStrategy::LeastLatency);
+
+        let mut fast = req("http://fast:8080/v1/chat/completions");
+        fast.id = Some("a-fast".into());
+        fast.weight = Some(1);
+        reg.upsert("main", fast);
+        reg.record_request_latency("a-fast", 10);
+
+        let mut slow = req("http://slow:8080/v1/chat/completions");
+        slow.id = Some("b-slow".into());
+        slow.weight = Some(1);
+        reg.upsert("main", slow);
+        reg.record_request_latency("b-slow", 200);
+
+        // Periodic exploration prevents permanent starvation of b-slow.
+        let mut seen_slow = 0usize;
+        for _ in 0..32 {
+            if reg.pick("main").unwrap().id == "b-slow" {
+                seen_slow += 1;
+            }
+        }
+        assert!(seen_slow >= 1, "expected periodic exploration of slow peer");
+
+        // Stale EMA (>300s) triggers re-measurement immediately.
+        if let Some(pool) = reg.roles.get_mut("main") {
+            if let Some(n) = pool.iter_mut().find(|n| n.id == "b-slow") {
+                n.latency_updated_at = Some(Instant::now() - Duration::from_secs(301));
+            }
+        }
+        assert_eq!(reg.pick("main").unwrap().id, "b-slow");
+
+        // Weight-adjusted score: 15ms/weight=3 (score 5000) beats 10ms/weight=1 (score 10000).
+        if let Some(pool) = reg.roles.get_mut("main") {
+            if let Some(n) = pool.iter_mut().find(|n| n.id == "b-slow") {
+                n.weight = 3;
+                n.latency_ema_ms = Some(15);
+                n.latency_updated_at = Some(Instant::now());
+            }
+        }
+        // Reset counter away from exploration slot.
+        reg.counters.get("main").unwrap().store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(reg.pick("main").unwrap().id, "b-slow");
     }
 }
