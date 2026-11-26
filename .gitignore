@@ -2,7 +2,11 @@
 *.rs.bk
 *.pdb
 .env
+.env.*
+!.env.example
+cascade_config.yaml
+/data
+data/
 *.db
 *.db-wal
 *.db-shm
-/data

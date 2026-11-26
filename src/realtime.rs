@@ -127,18 +127,26 @@ fn upstream_base() -> String {
 struct ClientEvent<'a> {
     #[serde(rename = "type", borrow, default)]
     kind: Cow<'a, str>,
-    /// Top-level base64 PCM16 payload of `input_audio_buffer.append`.
+    /// Top-level base64 audio payload of `input_audio_buffer.append`.
     #[serde(borrow, default)]
     audio: Option<Cow<'a, str>>,
-    /// `session.update` payload; only the input format rate matters here.
+    /// `session.update` payload.
     #[serde(default)]
-    session: Option<SessionUpdate>,
+    session: Option<SessionMetadata>,
 }
 
 #[derive(Deserialize)]
-struct SessionUpdate {
+struct SessionMetadata {
+    #[serde(default)]
+    model: Option<String>,
     #[serde(default)]
     audio: Option<AudioSection>,
+    #[serde(default)]
+    input_audio_format: Option<String>,
+    #[serde(default)]
+    sample_rate: Option<u32>,
+    #[serde(default)]
+    input_audio_sample_rate: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -155,41 +163,96 @@ struct InputSection {
 
 #[derive(Deserialize)]
 struct FormatSection {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
     #[serde(default)]
     rate: Option<u32>,
+    #[serde(default)]
+    sample_rate: Option<u32>,
 }
 
 #[derive(Deserialize)]
-struct UpstreamEvent {
+struct UpstreamEvent<'a> {
+    #[serde(rename = "type", borrow, default)]
+    kind: Cow<'a, str>,
     #[serde(default)]
-    session: Option<UpstreamSession>,
-}
-
-#[derive(Deserialize)]
-struct UpstreamSession {
-    #[serde(default)]
-    model: Option<String>,
+    session: Option<SessionMetadata>,
 }
 
 /// Counts audio seconds and captures the upstream model name for one session.
 #[derive(Debug)]
 pub struct AudioMeter {
     rate: u32,
+    bytes_per_sample: u32,
     seconds: f64,
     model: Option<String>,
+    client_rate_locked: bool,
 }
 
 impl Default for AudioMeter {
     fn default() -> Self {
         Self {
             rate: DEFAULT_SAMPLE_RATE,
+            bytes_per_sample: 2,
             seconds: 0.0,
             model: None,
+            client_rate_locked: false,
         }
     }
 }
 
 impl AudioMeter {
+    fn apply_session_metadata(&mut self, session: &SessionMetadata, from_client: bool) {
+        if !from_client && self.client_rate_locked {
+            return;
+        }
+        let nested_fmt = session
+            .audio
+            .as_ref()
+            .and_then(|a| a.input.as_ref())
+            .and_then(|i| i.format.as_ref());
+        let fmt_name = nested_fmt
+            .and_then(|f| f.kind.as_deref())
+            .or(session.input_audio_format.as_deref())
+            .map(|s| s.trim().to_ascii_lowercase());
+        let explicit_rate = nested_fmt
+            .and_then(|f| f.rate.or(f.sample_rate))
+            .or(session.input_audio_sample_rate)
+            .or(session.sample_rate)
+            .filter(|r| *r > 0);
+
+        let mut updated = false;
+        match fmt_name.as_deref() {
+            Some("audio/pcmu" | "audio/pcma" | "g711_ulaw" | "g711_alaw") => {
+                self.bytes_per_sample = 1;
+                self.rate = explicit_rate.unwrap_or(8_000);
+                updated = true;
+            }
+            Some("pcm16") => {
+                self.bytes_per_sample = 2;
+                // OpenAI Realtime v1 beta `pcm16` defaults to 24 kHz when rate is omitted.
+                self.rate = explicit_rate.unwrap_or(24_000);
+                updated = true;
+            }
+            Some("audio/pcm") => {
+                self.bytes_per_sample = 2;
+                if let Some(r) = explicit_rate {
+                    self.rate = r;
+                    updated = true;
+                }
+            }
+            _ => {
+                if let Some(r) = explicit_rate {
+                    self.rate = r;
+                    updated = true;
+                }
+            }
+        }
+        if from_client && updated {
+            self.client_rate_locked = true;
+        }
+    }
+
     /// Observe one client text frame. Malformed or irrelevant frames are ignored.
     pub fn observe_client(&mut self, text: &str) {
         // Cheap pre-filter: only the two event types we meter are parsed.
@@ -201,14 +264,8 @@ impl AudioMeter {
         };
         match ev.kind.as_ref() {
             "session.update" => {
-                let rate = ev
-                    .session
-                    .and_then(|s| s.audio)
-                    .and_then(|a| a.input)
-                    .and_then(|i| i.format)
-                    .and_then(|f| f.rate);
-                if let Some(rate) = rate.filter(|r| *r > 0) {
-                    self.rate = rate;
+                if let Some(session) = ev.session.as_ref() {
+                    self.apply_session_metadata(session, true);
                 }
             }
             "input_audio_buffer.append" => {
@@ -219,21 +276,29 @@ impl AudioMeter {
                 else {
                     return;
                 };
-                // PCM16 mono: 2 bytes per sample.
-                self.seconds += bytes.len() as f64 / (2.0 * self.rate as f64);
+                self.seconds +=
+                    bytes.len() as f64 / (self.bytes_per_sample as f64 * self.rate as f64);
             }
             _ => {}
         }
     }
 
-    /// Observe one upstream text frame; only `session.created` is inspected.
+    /// Observe one upstream text frame (`session.created` / `session.updated`).
     pub fn observe_upstream(&mut self, text: &str) {
-        if self.model.is_some() || !text.contains("session.created") {
+        if !text.contains("session.created") && !text.contains("session.updated") {
             return;
         }
         if let Ok(ev) = serde_json::from_str::<UpstreamEvent>(text) {
-            if let Some(model) = ev.session.and_then(|s| s.model).filter(|m| !m.is_empty()) {
-                self.model = Some(model);
+            if !matches!(ev.kind.as_ref(), "" | "session.created" | "session.updated") {
+                return;
+            }
+            if let Some(session) = ev.session.as_ref() {
+                if self.model.is_none() {
+                    if let Some(model) = session.model.as_deref().filter(|m| !m.is_empty()) {
+                        self.model = Some(model.to_string());
+                    }
+                }
+                self.apply_session_metadata(session, false);
             }
         }
     }
@@ -447,11 +512,11 @@ async fn run_session(
         }
     }
 
-    // Best-effort close of both sides; either may already be gone.
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        let _ = tokio::join!(up_tx.close(), client_tx.close());
-    })
-    .await;
+    // Best-effort concurrent close of both sides; either may already be gone.
+    let _ = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(2), up_tx.close()),
+        tokio::time::timeout(Duration::from_secs(2), client_tx.close()),
+    );
 
     let mut ev = UsageEvent::from_headers(&headers, "realtime", "stt");
     ev.audio_seconds = meter.audio_seconds();
@@ -584,6 +649,25 @@ mod tests {
             extract_client_subprotocols(&h),
             vec!["realtime".to_string(), "openai-beta.realtime-v1".to_string()]
         );
+    }
+
+    #[test]
+    fn upstream_and_beta_audio_format_metadata_override_16k_default() {
+        let mut m = AudioMeter::default();
+        // OpenAI v1 beta `pcm16` defaults to 24 kHz (48_000 bytes/sec).
+        m.observe_upstream(
+            r#"{"type":"session.created","session":{"model":"gpt-4o-realtime","input_audio_format":"pcm16"}}"#,
+        );
+        m.observe_client(&append(48_000));
+        assert!((m.audio_seconds() - 1.0).abs() < 1e-9);
+
+        // Client switching to g711_ulaw (8 kHz, 1 byte/sample = 8_000 bytes/sec).
+        let mut m2 = AudioMeter::default();
+        m2.observe_client(
+            r#"{"type":"session.update","session":{"input_audio_format":"g711_ulaw"}}"#,
+        );
+        m2.observe_client(&append(8_000));
+        assert!((m2.audio_seconds() - 1.0).abs() < 1e-9);
     }
 }
 

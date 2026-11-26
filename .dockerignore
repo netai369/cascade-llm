@@ -1,6 +1,10 @@
 target
 .git
 .env
+.env.*
+!.env.example
+cascade_config.yaml
+data/
 *.db
 *.db-wal
 *.db-shm

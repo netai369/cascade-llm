@@ -1,5 +1,5 @@
 # Stage 1: Build
-FROM rust:latest AS builder
+FROM rust:1.91.1-bookworm AS builder
 
 WORKDIR /app
 
@@ -43,18 +43,24 @@ COPY . .
 #   sources after the copy makes the fingerprint newer than the artifact, so a
 #   changed source ALWAYS rebuilds.
 RUN find src -name '*.rs' -exec touch {} + \
- && cargo build --release
+ && cargo build --release \
+ && install -d -m 0755 -o 65532 -g 65532 /tmp/cascade-data
 
-# Stage 2: Runtime (Hardened, ultra-minimal Distroless + Busybox for healthcheck)
-FROM gcr.io/distroless/cc-debian12
+# Stage 2: Runtime (Hardened, non-root Distroless + pinned Busybox for Compose healthcheck)
+FROM gcr.io/distroless/cc-debian12:nonroot
 
-# Copy busybox for healthcheck tools (wget)
-COPY --from=busybox:stable-musl /bin/busybox /bin/busybox
+# Copy pinned busybox binary so docker-compose.yml's `/bin/busybox wget` healthcheck works without a root shell
+COPY --from=busybox:1.36.1-musl /bin/busybox /bin/busybox
+
+# Writable /data directory for SQLite persistence under non-root UID/GID 65532
+COPY --from=builder --chown=65532:65532 /tmp/cascade-data /data
 
 WORKDIR /app
 
 # Copy the compiled release binary
-COPY --from=builder /app/target/release/cascade-llm .
+COPY --from=builder --chown=65532:65532 /app/target/release/cascade-llm /app/cascade-llm
+
+USER 65532:65532
 
 # Expose the gateway port
 EXPOSE 3000
