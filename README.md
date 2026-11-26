@@ -1,421 +1,325 @@
 # Cascade LLM
 
 <p align="center">
-  <img src="docs/assets/hero.svg" alt="Cascade LLM: clients send OpenAI- and Anthropic-compatible requests to the gateway, which routes them to local engines and hosted APIs" width="100%">
+  <img src="docs/assets/hero.png" alt="Cascade LLM — Self-Hosted Multi-Modal AI Gateway in Rust: OpenAI, Anthropic, Voice & Realtime, and Embeddings & RAG routed across Local GPUs, Cloud APIs, Vision & OCR, and Audio & Image backends." width="100%">
 </p>
 
-**Cascade** is a self-hosted, OpenAI-compatible (and Anthropic-compatible) LLM gateway written in Rust.
-Point your existing SDKs at one endpoint, and Cascade routes each call to the right backend: a
-local vLLM, OpenVINO or llama.cpp server, a hosted API, or a free hosted tier. It ships as a single
-binary with a built-in SQLite store and a web console, and it meters every billable call.
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-2021-orange?logo=rust" alt="Rust">
+  <img src="https://img.shields.io/badge/License-MIT-teal" alt="MIT License">
+  <img src="https://img.shields.io/badge/APIs-OpenAI%20%2B%20Anthropic-2dd4bf" alt="OpenAI and Anthropic Compatible">
+  <img src="https://img.shields.io/badge/Storage-SQLite%20(Built--in)-38bdf8" alt="Built-in SQLite">
+</p>
+
+**Cascade LLM** is a self-hosted, multi-modal AI gateway written in Rust (`axum` + `tokio`). Point your OpenAI SDKs, Anthropic clients (including Claude Code), voice pipelines, and RAG agents at **one stable endpoint** — and Cascade routes, balances, health-checks, adapts, and meters every call across local inference servers (vLLM, OpenVINO Model Server, llama.cpp, Ollama, MLX) and hosted cloud providers.
+
+It ships as a **single standalone binary** with a **built-in Admin Web Console**, **Live Topology HUD**, **MD5 `.env` authentication**, and an **embedded SQLite store** — zero external runtime dependencies required.
+
+---
 
 ## Who is this for
 
-- **Any developer building an AI stack** who runs models locally and wants one stable URL for
-  chat, embeddings, audio, images and realtime voice, whatever engine serves them underneath.
-- **Teams mixing local and external providers** who want one place to register, weight, health-check,
-  enable and disable backends, and to see which node served which request.
-- **Platform and SaaS builders** who need per-tenant usage metering and a fair-share concurrency
-  limit so one noisy client cannot starve the others.
-- **Anyone who wants the gateway to stay on-premise.** Cascade has no required cloud dependency:
-  the only outbound calls are to the upstreams you configure.
+- **Developers running local or hybrid AI stacks** who want one unified endpoint for chat, Anthropic Messages, vision/OCR, embeddings, reranking, TTS/STT/diarization, realtime voice, and image/video generation.
+- **Teams mixing local GPUs and cloud APIs** who want runtime node pools, weighted round-robin or lowest-latency (EMA) selection, automatic health probing, circuit breakers, and zero-downtime hot swaps from a web UI.
+- **Cost-conscious & privacy-first deployments** that route simple prompts to fast small models, keep complex reasoning & tool calls on strong models, support strict local-only image policies (`CASCADE_IMAGE_MODE=local`), and optionally meter per-tenant usage.
+- **Platform builders** needing per-tenant fair-share concurrency limits (`429 Retry-After`) and webhook-based usage accounting.
 
-Cascade is a general-purpose gateway. It is also the central LLM entry point of the NetAI Stack SE
-self-hosted platform, but it runs standalone and has no NetAI-specific requirements.
+Cascade is completely standalone out of the box and also serves as the central LLM entrypoint in [NetAI Stack SE](https://github.com/netai369).
+
+---
+
+## Live Topology HUD & Admin Console
+
+Cascade includes a zero-CDN, single-page Admin Web Console served directly from the binary at **`/`** and **`/web/`** (dark & Nord light themes).
+
+<p align="center">
+  <img src="docs/assets/cascade_hud.jpg" alt="Cascade LLM Live Topology HUD showing real-time endpoint ingress, routing strategy, active backends, and interactive request flow pulses" width="100%">
+</p>
+
+- **Overview**: Atomic gateway snapshot with request counts per `/v1/*` endpoint (including idle `0` rows), request origins (`x-request-origin`), fallback reasons, and a built-in **Routing self-test**.
+- **HUD Topology**: Interactive live canvas visualizing every ingress endpoint, the Cascade routing core, and downstream targets (Main LLM, Aux VLM, Embeddings/Rerank, Audio Pipeline, Doc OCR, External Providers) — with drag-and-drop nodes, zoom/pan, live traffic pulses, and an integrated **Send Ping** bar for testing chat, Anthropic Messages, TTS (plays returned WAV audio in browser), STT/diarization (via built-in `test-ping.wav`), embeddings, reranking, and model discovery.
+- **Backends**: Dynamic upstream registry across all 10 roles — add nodes directly in the UI, toggle active/inactive, adjust weights, inspect latency EMA & health status, trigger immediate health probes, and refresh upstream model IDs.
+- **Providers**: Create, test (live chat probe before persisting), enable/disable, edit, and rotate API keys for gateway-managed OpenAI, Anthropic, Gemini, Ollama, and custom OpenAI-compatible providers, with gateway-native `/v1/models` discovery (`POST /web/api/providers/discover`).
+- **Models**: Live per-role active model view plus deduplicated `/v1/models` capability catalog.
+- **External Access**: Ready-to-copy base URLs for OpenAI SDKs, Anthropic SDKs / Claude Code environment snippets, full endpoint matrix, and masked/on-demand `CASCADE_API_KEY` reveal.
+- **Routing & Diagnostics**: Live-persisted routing thresholds, hybrid complexity tuning, Prometheus metric charts (`/web/metrics`), and built-in documentation viewer (`/web/docs/*`).
+- **Optional Stack Extensions**: **Local Engine** (host engine telemetry/slot switching via `STACK_HEALTH_URL`) and **GPU Fleet** (on-demand cloud GPU provisioning via `GPU_PROVISIONER_URL`) appear automatically when configured and stay hidden in standalone mode.
+
+---
+
+## Quick Start (Standalone)
+
+### Option A: Docker Compose (recommended)
+
+1. **Create your `.env` configuration:**
+
+   ```bash
+   cp .env.example .env
+   ```
+
+2. **Set an admin password MD5 hash in `.env`:**
+
+   ```bash
+   # Linux
+   printf '%s' 'your-strong-password' | md5sum | awk '{print $1}'
+
+   # macOS
+   md5 -q -s 'your-strong-password'
+   ```
+
+   Update `CASCADE_ADMIN_USER` and `CASCADE_ADMIN_PASSWORD_MD5` in `.env`, plus your local/cloud upstream URLs (`LARGE_TEXT_URL`, `SMALL_MLLM_URL`, etc.) or add backends through the Web UI after startup.
+
+3. **Build and start:**
+
+   ```bash
+   docker compose up -d --build
+   ```
+
+   Open **`http://localhost:3000/web/`** and sign in with your configured admin credentials. State persists in the `cascade-data` volume (`/data/cascade.db`).
+
+### Option B: Build & Run From Source
+
+Requires a recent stable Rust toolchain (`rustc` / `cargo`).
+
+```bash
+cp .env.example .env
+# Edit .env (set CASCADE_STANDALONE=true, CASCADE_ADMIN_PASSWORD_MD5, and upstream URLs)
+
+cargo build --release
+./target/release/cascade-llm
+```
+
+Cascade automatically loads `.env` (or the file pointed to by `CASCADE_ENV_FILE`) at startup — process environment variables always take precedence over `.env` values. When `/data` does not exist in standalone mode, SQLite defaults to `./cascade.db`.
+
+### First API Requests
+
+```bash
+# OpenAI Chat Completions
+curl http://localhost:3000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $CASCADE_API_KEY" \
+  -d '{"model":"cascade-hybrid-v1","messages":[{"role":"user","content":"Hello from Cascade!"}]}'
+
+# Anthropic Messages API
+curl http://localhost:3000/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "x-api-key: $CASCADE_API_KEY" \
+  -d '{"model":"cascade-hybrid-v1","max_tokens":256,"messages":[{"role":"user","content":"Hello!"}]}'
+```
+
+*(Omit the `Authorization` / `x-api-key` header if `CASCADE_API_KEY` is unset in `.env`.)*
+
+---
+
+## Standalone Mode & Security
+
+When `CASCADE_STANDALONE=true`:
+
+1. **Zero external sidecar noise**: `GPU_PROVISIONER_URL`, `STACK_HEALTH_URL`, `BILLING_URL`, and the NetAI multimodal capability probe default to disabled unless explicitly set, eliminating startup delays and 502/503 UI errors.
+2. **Self-contained Web Console**: Built-in dark and light CSS themes, inline Cascade SVG branding, and local state persistence (`./cascade.db` or `/data/cascade.db`) with zero external CDNs or reverse-proxy theme dependencies.
+3. **MD5 Admin Console Login (`CASCADE_ADMIN_USER` + `CASCADE_ADMIN_PASSWORD_MD5`)**:
+   - Presents a clean login overlay at `/` and `/web/`.
+   - Verifies credentials using constant-time comparison against the 32-char MD5 hex hash in `.env`, rate-limits failed attempts, and issues an `HttpOnly; SameSite=Lax` session cookie (`cascade_admin_session`) valid for `CASCADE_SESSION_TTL_SECS` (default `86400`s).
+   - Protects both mutating admin routes (`/web/api/upstreams/*`, `/web/api/providers*`, `/web/api/settings`, `/web/api/routing-strategy`) and console read endpoints (`/web/api/overview`, `/web/api/dashboard`, `/web/api/providers`, `/web/api/settings`, `/web/metrics`).
+   - Programmatic scripts can still authenticate with `x-cascade-admin-key: <CASCADE_ADMIN_KEY>`.
+4. **Optional Client API Key Enforcement (`CASCADE_API_KEY`)**:
+   - When set alongside `CASCADE_STANDALONE=true`, all `/v1/*`, `/models`, `/model`, and `/extraction/v1/*` endpoints require either `Authorization: Bearer <CASCADE_API_KEY>`, `x-api-key: <CASCADE_API_KEY>`, `?api_key=<CASCADE_API_KEY>` (for WebSocket `/v1/realtime`), or an authenticated admin browser session (so console self-tests continue working seamlessly).
+
+---
 
 ## Features
 
-### API compatibility
-- `POST /v1/chat/completions` (OpenAI Chat Completions, streaming via SSE)
-- `POST /v1/messages` and `POST /v1/messages/count_tokens` (Anthropic Messages API, including the SSE event protocol)
-- `GET /v1/models` (the models the gateway currently serves, with capability metadata)
-- `GET /v1/models` for Anthropic clients (Claude Code): the same page also carries `claude-*` aliases,
-  because Claude Code's discovery filter drops ids that do not start with `claude`/`anthropic` — without
-  them the client reports "0 Modelle gefunden". The aliases are pure identities; the Messages route
-  retargets them to the gateway model.
-- `POST /v1/embeddings`, `POST /v1/rerank` (pass-through to the embeddings service)
-- `POST /v1/audio/speech` (TTS), `POST /v1/audio/transcriptions` (STT), `POST /v1/audio/diarize`
-- `POST /v1/images/generations`, `POST /v1/video/generations`
-- `GET /v1/realtime` (OpenAI-Realtime-compatible WebSocket proxy to the STT realtime upstream)
+### Multi-Protocol API Compatibility
+- **`POST /v1/chat/completions`** — OpenAI Chat Completions with streaming SSE normalization (rewrites upstream model IDs cleanly and preserves `reasoning_content` & `tool_calls` deltas).
+- **`POST /v1/messages`** & **`POST /v1/messages/count_tokens`** — Full Anthropic Messages API translation (including tool use, system prompts, and Anthropic SSE streaming events).
+- **`GET /v1/models`** & **`GET /v1/models/:id`** — Unified model discovery with capability metadata (`chat`, `streaming`, `tools`, `vision`, `thinking`, `embeddings`, `rerank`, `ocr`, `tts`, `stt`, `diarization`, `image`) plus `claude-*` discovery aliases when `anthropic-version` header is present (enabling Claude Code model selection).
+- **`POST /v1/embeddings`** & **`POST /v1/rerank`** — Registry-first or pass-through proxies with model rewriting and usage metering.
+- **`POST /v1/audio/speech`**, **`POST /v1/audio/transcriptions`**, **`POST /v1/audio/diarize`** — Text-to-speech, speech-to-text, and speaker diarization.
+- **`GET /v1/realtime`** — OpenAI-Realtime-compatible WebSocket proxy to realtime STT backends.
+- **`POST /v1/images/generations`** & **`POST /v1/video/generations`** — Image and video generation with configurable local/free fallback policy (`CASCADE_IMAGE_MODE`).
+- **`POST /v1/rag/extract`** & **`POST /extraction/v1/chat/completions`** — Dedicated RAG worker pool (`rag_worker`) and knowledge extraction endpoints.
 
-### Routing and upstreams
-- **Capability metadata on discovery**: `/v1/models` carries a `capabilities` object per model
-  (`chat`, `streaming`, `tools`, `vision`, `thinking`, `embeddings`, `rerank`, `ocr`, `tts`, `stt`,
-  `diarization`, `image`). A client that asks what models exist and picks one trusts that list — without
-  the flags every model looks like "text, streaming". Configured with `CASCADE_MAIN_CAPABILITIES`,
-  `CASCADE_AUX_CAPABILITIES`, per-id overrides in `CASCADE_MODEL_CAPABILITIES` and an optional deny list
-  (`CASCADE_MODELS_DENY`). Every endpoint family stays advertised; the capabilities distinguish them,
-  nothing is hidden from discovery.
-- **Role-based dispatch**: `main`, `auxiliary`, `ocr`, `image` and `rag_worker` pools, each with its own
-  nodes and static fallback URLs from the environment.
-- **Dynamic upstream registry**: register, update, toggle and remove nodes at runtime through the admin
-  API, with no gateway restart. Re-registering the same URL or `id` updates the node in place.
-- **Selection strategies**: weighted round-robin (default) or least-latency, over active and healthy nodes.
-- **Health prober**: periodic health sweeps with configurable interval, timeout and failure threshold;
-  an immediate sweep can be triggered from the API.
-- **Circuit breaker** settings (`CIRCUIT_BREAKER_THRESHOLD`, `CIRCUIT_BREAKER_RESET_SECS`).
-- **Hosted adapters**: Pollinations nodes for image generation and text models; a free image fallback
-  selected by `CASCADE_IMAGE_MODE`.
-- **Routing transparency**: responses carry `x-cascade-route` (backend class) and `x-cascade-node`
-  (registry node id) headers.
-- **Per-request route decision** (`src/state.rs`, `inspect_route`), checked in this order:
-  1. Settings pin: `CASCADE_DEFAULT_ROUTE=inference|auxiliary` overrides the payload.
-  2. Explicit hint: header `x-cascade-route` (also `x-cascade-mode`, `x-router-mode`, `x-route-mode`,
-     `x-router`) or body key `route`/`mode`/`target`/`routing`. Accepted values include `inference`,
-     `inference-server`, `main`, `large`; `auxiliary`, `auxiliary-server`, `aux`, `small`, `compression`,
-     `summary`, `subagent`; `ocr`, `document`, `vision`; and `auto`, `auto-small`, `auto-large`,
-     `complexity`, `session-affinity`. Unknown values fall back to main.
-  3. **Condition B, agent compression**: system-message markers from agent compression hooks send the
-     request to the auxiliary model. `MARKER_MODE` selects `substring` (default) or `prefix` matching.
-  4. **Condition A, document/OCR**: uploaded documents, image attachments and explicit `document`/`ocr`
-     flags go to the `ocr` pool, but only while an active `ocr` node is registered. Otherwise the
-     multimodal main or auxiliary backend parses them.
-  5. **Condition C, hybrid**: with `CASCADE_HYBRID_AUTO=true` and no pinned default route, a short, plain,
-     single-turn, text-only, tool-less prompt goes to the auxiliary model (see the X-Tier section and
-     configuration reference for thresholds).
-  6. Default: main inference.
-- **Complexity routing on the `auto` path**: a keyword and length score is compared with
-  `ROUTER_THRESHOLD` (default `0.5`). Scores at or below it go to the small (auxiliary) model; higher
-  scores go to the large (main) model. Keywords are matched per language (en, de, fr, es, it, pl, hu).
-- **Tool-aware routing**: a request that declares `tools` or `functions` goes to the main model when
-  `ROUTE_TOOLS_TO_LARGE=true` (default). Session affinity keeps a conversation that already used tools on
-  the main model.
-- **Vision fallback**: when the main model is text-only (`LARGE_MODEL_MULTIMODAL=false`), image requests
-  go to the auxiliary multimodal model. If the variable is unset, the gateway probes
-  `MULTIMODAL_CAPABILITY_URL` at startup. The same applies to **audio** payloads.
-- **Audio bridge**: an `input_audio` part in a chat request is transcribed by the stack's own STT service
-  **before** routing, and the model receives the transcript as a text turn
-  (`[Audio-Transkript] …`). Without it the request either fails outright (text-only main model) or the
-  audio is silently dropped by the engine and the model claims it cannot hear anything. A failed
-  transcription becomes an explicit marker, never a silent drop.
-- **Auxiliary model retargeting**: when a request is routed to the auxiliary backend, the model id is
-  rewritten to the configured auxiliary model (`netai-aux`) — otherwise the backend would keep serving the
-  *main* graph. This is independent of the complexity router: it depends on *which* backend answers, not
-  on *why* the request went there.
-- **Confidence rerouting**: when the small model answers, its token logprobs are checked against
-  `CONFIDENCE_THRESHOLD` (default `0.7`). A low score, or a fallback tag in the small model's output,
-  reroutes the original request to the large model.
-- **Intent bypass**: planning, design, security and meta requests go directly to the large model.
-- **X-Tier header**: `x-tier: premium` sends the request to the large model, bypassing complexity
-  scoring. Any other value, including the default `standard`, uses normal complexity routing. See
-  [X-Tier](#x-tier-header) below.
+### Intelligent Routing, Multimodal Pipelines & Upstreams
+- **10 Dynamic Upstream Roles** (`main`, `auxiliary`, `ocr`, `extraction`, `rag_worker`, `embeddings`, `rerank`, `transcription`, `speech`, `image`) — registry nodes always take priority over static environment fallbacks, with automatic URL path normalization and role-aware health probing (`/health` for LLM/OCR/RAG nodes, `/v1/models` for audio/image/vector nodes).
+- **Two-Stage Vision Pre-Pass (`CASCADE_VISION_PREPASS=true`)**: When a request includes both images and tool definitions, the auxiliary multimodal model describes the image first (cached by image hash), then the main model answers with tools attached.
+- **Audio Bridge**: `input_audio` parts in chat completions are automatically transcribed by the STT backend *before* routing so text-only models can respond accurately.
+- **Per-Request Route Dispatch (`inspect_route`)**:
+  1. Settings pin (`CASCADE_DEFAULT_ROUTE=inference|auxiliary`)
+  2. Explicit header (`x-cascade-route`, `x-cascade-mode`, `x-router-mode`, `x-route-mode`, `x-router`) or body hint (`route`, `mode`, `target`, `routing`)
+  3. Agent compression hook markers (`MARKER_MODE=substring|prefix` → `auxiliary`)
+  4. Document/OCR attachments when an active `ocr` node is registered
+  5. Hybrid complexity & short-prompt routing (`CASCADE_HYBRID_AUTO`, `ROUTER_THRESHOLD`, `CASCADE_HYBRID_AUX_MAX_CHARS`), **Intent Bypass** (planning/design/security/meta → `main`), **Tool-Aware Routing** (`ROUTE_TOOLS_TO_LARGE`), **`X-Tier: premium`**, **Session Affinity**, and **Confidence Rerouting** (`CONFIDENCE_THRESHOLD` + `<CASCADE_FALLBACK>` detection)
+- **Engine Protections**: `CASCADE_MAX_OUTPUT_TOKENS` clamps oversized client `max_tokens` requests before engines reject them; client `Authorization` headers are stripped and never leaked upstream.
+- **Hosted Adapters**: Native Pollinations adapter for text and image generation (`provider: "pollinations"`), plus optional per-node `model` override.
 
-**Role table** (registry-first; the static URL is the fallback when no active node exists; full details in `docs/dynamic-upstreams.md`):
+### Metering, Fairness & Observability
+- **SQLite Usage Ledger**: Records every billable call (tokens, audio seconds, TTS characters, image count, latency) with attribution via `X-Billing-Tenant`, `X-Billing-User-Id`, `X-Billing-Source`, `X-Billing-Metered` headers, optional async webhook shipping (`CASCADE_USAGE_WEBHOOK_URL`), and admin summary at `GET /api/v1/admin/usage`.
+- **Per-Tenant Fair-Share Gate**: Optional per-tenant concurrency limits (`CASCADE_TENANT_MAX_CONCURRENCY`, `CASCADE_TENANT_CONCURRENCY_BY_PLAN`) with bounded queue wait and `429 Too Many Requests` + `Retry-After`.
+- **Health & Prometheus Metrics**: `GET /health` and `GET /web/metrics` (plus `/metrics`).
 
-| Role | Endpoint(s) | Upstream path | Static fallback |
-|---|---|---|---|
-| `main` | `/v1/chat/completions`, `/v1/messages` | `/chat/completions` | `LARGE_TEXT_URL` |
-| `auxiliary` | aux/compression routing | `/chat/completions` | `SMALL_MLLM_URL` |
-| `ocr` | vision / document parsing | `/chat/completions` | `OCR_URL` |
-| `extraction` | `/extraction/v1/chat/completions` | `/chat/completions` | extraction backends |
-| `rag_worker` | `/v1/rag/extract` | `/chat/completions` | 503 when absent |
-| `embeddings` | `/v1/embeddings` | `/embeddings` | `EMBEDDINGS_URL` |
-| `rerank` | `/v1/rerank` | `/rerank` | `RERANK_URL` |
-| `transcription` | `/v1/audio/transcriptions` | `/audio/transcriptions` | `STT_URL` |
-| `speech` | `/v1/audio/speech` | `/audio/speech` | `TTS_URL` |
-| `image` | `/v1/images/generations` | `/images/generations` | `IMAGE_GENERATION_URL` |
-
-### Metering and billing hooks
-- **One usage event per billable call**: chat, completions, embeddings, audio, images, video and realtime
-  voice sessions are recorded in the local SQLite ledger.
-- Attribution from request headers: `X-Billing-Tenant`, `X-Billing-User-Id`, `X-Billing-Source`,
-  `X-Billing-Metered`.
-- Events can be shipped to a webhook (`CASCADE_USAGE_WEBHOOK_URL`, optional `CASCADE_USAGE_WEBHOOK_KEY`);
-  metering can be turned off with `CASCADE_USAGE_ENABLED=false`, and retention is set with
-  `CASCADE_USAGE_RETENTION_DAYS`.
-- Admin usage report at `/api/v1/admin/usage`.
-
-### Multi-tenant fairness
-- **Per-tenant fair-share concurrency gate** on `/v1/chat/completions` and `/v1/messages`.
-  Off by default. Set `CASCADE_TENANT_MAX_CONCURRENCY`, optionally per plan with
-  `CASCADE_TENANT_CONCURRENCY_BY_PLAN`. Requests over the limit wait up to
-  `CASCADE_TENANT_QUEUE_WAIT_SECS`, then receive HTTP 429 with `Retry-After`.
-- Requests without a tenant header are not limited.
-
-### Media, audio and realtime
-- TTS, STT (with diarization), image and video generation, and embeddings/rerank proxies.
-- Realtime voice WebSocket proxy at `/v1/realtime`, so a voice client can switch between the STT service
-  and Cascade by changing only the URL.
-- Document extraction for RAG workers at `/v1/rag/extract`, routed to the `rag_worker` pool.
-
-### Admin console and admin API
-- Web console at `/web/`: **Overview**, **Backends** (pool and health prober), **GPU fleet**,
-  **Providers** (with **Register an API**), **Models**, **External access**, **Routing**, **Diagnostics**,
-  and a settings page with the reference docs at `/web/settings`.
-- **External access panel** (`/web/api/access`): the public base URL is derived from the request Caddy
-  forwarded (falling back to `CASCADE_PUBLIC_URL` / `DOMAIN`), both served API dialects are listed
-  (OpenAI-compatible and Anthropic Messages), the internal service key is shown masked and revealed on
-  demand, and personal `nbk_…` API keys are listed/created/revoked. Key CRUD is proxied to the billing
-  service, which owns the tenant-scoped key store, with the caller's `forward_auth` identity — a key
-  always belongs to the signed-in user and is metered against that user's tenant. No secret is ever
-  returned by a list response; a key is shown once at creation or on an explicit reveal.
-- Admin API for upstreams, nodes, providers, routing strategy and settings, guarded by the
-  `x-cascade-admin-key` header (`CASCADE_ADMIN_KEY`). When the key is unset, the admin routes are disabled.
-- Endpoint and API documentation: [`docs/dynamic-upstreams.md`](docs/dynamic-upstreams.md),
-  [`docs/anthropic-api.md`](docs/anthropic-api.md), [`docs/routing-settings.md`](docs/routing-settings.md).
-
-### Observability and health
-- `GET /health` (also `/web/api/health`) for liveness and upstream state.
-- Prometheus metrics at `/web/metrics`.
-- Dashboard and overview snapshots at `/web/api/dashboard` and `/web/api/overview`.
-- Structured logs through `tracing`.
+---
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     subgraph Clients
-        OAI[OpenAI SDK]
-        ANT[Anthropic SDK]
-        RT[Voice / realtime]
-        AG[Agents and apps]
+        OAI[OpenAI SDK / Web UI]
+        ANT[Anthropic SDK / Claude Code]
+        RT[Voice & Realtime WS]
+        AG[RAG & Agents]
     end
 
-    subgraph Cascade["Cascade gateway (single binary)"]
-        API[Axum HTTP API]
-        RTR[Router<br/>role dispatch]
-        REG[Upstream registry<br/>+ health prober]
-        FS[Fair-share gate]
-        MTR[Usage meter]
+    subgraph Cascade["Cascade LLM Gateway (Single Rust Binary)"]
+        AUTH[Standalone Auth<br/>MD5 Session · API Key]
+        API[Axum HTTP / WS API]
+        BRIDGE[Vision Pre-Pass<br/>& Audio Bridge]
+        FS[Fair-Share Gate]
+        RTR[Hybrid Router<br/>Role Dispatch]
+        REG[Upstream Registry<br/>+ Health Prober]
+        MTR[Usage Meter]
         DB[(SQLite)]
-        API --> FS --> RTR
-        RTR --> REG
+        AUTH --> API --> FS --> BRIDGE --> RTR --> REG
         API --> MTR --> DB
     end
 
     subgraph Upstreams
-        LOC[Local engines<br/>vLLM / OVMS / llama.cpp]
-        HOST[Hosted APIs]
-        POLL[Pollinations]
-        SVC[Audio, embeddings,<br/>rerank, RAG workers]
+        LOC[Local Engines<br/>vLLM · OVMS · llama.cpp · Ollama]
+        HOST[Hosted APIs<br/>OpenAI · Anthropic · OpenRouter]
+        MEDIA[Audio, Images, Embeddings, Rerank]
+        OCR[OCR & RAG Workers]
     end
 
-    OAI --> API
-    ANT --> API
-    RT --> API
-    AG --> API
+    OAI --> AUTH
+    ANT --> AUTH
+    RT --> AUTH
+    AG --> AUTH
     REG --> LOC
     REG --> HOST
-    REG --> POLL
-    RTR --> SVC
-    MTR -. optional webhook .-> BILL[(Billing / ledger)]
+    REG --> MEDIA
+    REG --> OCR
+    MTR -. optional webhook .-> BILL[(External Billing)]
 ```
 
-## Quick start
+---
 
-### Build and run from source
-
-Requires a recent stable Rust toolchain.
-
-```bash
-cargo build --release
-./target/release/cascade-llm
-```
-
-The gateway listens on `0.0.0.0:3000`. The console is at `http://localhost:3000/web/`.
-
-### Docker
-
-The repository's `Dockerfile` builds a release binary and runs it on a distroless base:
-
-```bash
-docker build -t cascade-llm .
-docker run -p 3000:3000 \
-  -e LARGE_TEXT_URL=http://host.docker.internal:8080/v1/chat/completions \
-  -e SMALL_MLLM_URL=http://host.docker.internal:8082/v1/chat/completions \
-  -v cascade-data:/data \
-  cascade-llm
-```
-
-The state database defaults to `/data/cascade.db` (`CASCADE_DB`), so mount a volume there to keep usage
-and registry data across restarts. The CI workflow in `.github/workflows/` publishes the image on pushes
-to `main` and on `v*` tags.
-
-The build caches the dependency graph in its own layer (a dummy source compiles axum, reqwest, tokio and
-the rest once), so a change in `src/` rebuilds only this crate — about 20 s instead of three minutes. The
-sources are `touch`ed after the copy: Cargo fingerprints by mtime, `COPY` preserves the host mtime, and
-without that touch the build would silently ship the previous binary.
-
-### Minimal configuration
-
-Every upstream has a default, and the defaults are Docker service names (for example
-`http://inference-server:8080/v1/chat/completions`). Set the ones that match your engines:
-
-```bash
-export LARGE_TEXT_URL=http://localhost:8080/v1/chat/completions   # main chat backend
-export SMALL_MLLM_URL=http://localhost:8082/v1/chat/completions   # auxiliary backend
-export CASCADE_ADMIN_KEY=change-me                                # enables the admin API
-./target/release/cascade-llm
-```
-
-For a larger setup, put upstream pools in a YAML file and point `CASCADE_CONFIG_FILE` at it. The file
-seeds the registry and settings at boot, and environment variables take precedence over file values.
-Nodes can also be added at runtime through the console or the admin API.
-
-### First request
-
-```bash
-# OpenAI-compatible
-curl http://localhost:3000/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model":"cascade-hybrid-v1","messages":[{"role":"user","content":"Hello"}]}'
-
-# Anthropic-compatible
-curl http://localhost:3000/v1/messages \
-  -H "Content-Type: application/json" \
-  -H "anthropic-version: 2023-06-01" \
-  -d '{"model":"cascade-hybrid-v1","max_tokens":256,"messages":[{"role":"user","content":"Hello"}]}'
-```
-
-The model name `cascade-hybrid-v1` is the default value of `CASCADE_MODEL_NAME`. Set it to any name you like.
-
-## API overview
+## API Overview
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/v1/chat/completions` | OpenAI Chat Completions (streaming supported) |
-| POST | `/v1/messages` | Anthropic Messages API |
-| POST | `/v1/messages/count_tokens` | Anthropic token counting |
-| GET | `/v1/models` | Models served by the gateway |
-| POST | `/v1/embeddings` | Embeddings pass-through |
-| POST | `/v1/rerank` | Reranking pass-through |
-| POST | `/v1/audio/speech` | Text-to-speech |
-| POST | `/v1/audio/transcriptions` | Speech-to-text |
-| POST | `/v1/audio/diarize` | Speaker diarization |
-| GET | `/v1/realtime` | Realtime voice WebSocket |
-| POST | `/v1/images/generations` | Image generation |
-| POST | `/v1/video/generations` | Video generation |
-| POST | `/v1/rag/extract` | Document extraction (`rag_worker` pool) |
-| GET | `/health` | Health check |
-| GET | `/web/` | Admin console |
-| PUT / DELETE | `/web/api/upstreams/{role}` | Register or remove upstream nodes (admin) |
-| GET | `/api/v1/admin/upstreams` | Pool status and telemetry |
-| POST | `/api/v1/admin/upstreams/probe` | Trigger an immediate health sweep |
-| POST | `/api/v1/inference-nodes/{id}/activate` · `/deactivate` | Toggle a node |
-| GET | `/api/v1/admin/usage` | Usage report (admin) |
-| GET / PUT | `/web/api/providers`, `/web/api/settings`, `/web/api/routing-strategy` | Providers, settings, routing strategy (admin for writes) |
-| GET | `/web/metrics` | Prometheus metrics |
+| `POST` | `/v1/chat/completions` | OpenAI Chat Completions (SSE streaming supported) |
+| `POST` | `/v1/messages` | Anthropic Messages API (SSE streaming supported) |
+| `POST` | `/v1/messages/count_tokens` | Anthropic approximate token counter |
+| `GET` | `/v1/models`, `/v1/models/:id` | Model & capability discovery (OpenAI + Anthropic aliases) |
+| `POST` | `/v1/embeddings` | Embeddings proxy |
+| `POST` | `/v1/rerank` | Cross-encoder rerank proxy |
+| `POST` | `/v1/audio/speech` | Text-to-speech (TTS) |
+| `POST` | `/v1/audio/transcriptions` | Speech-to-text (STT) |
+| `POST` | `/v1/audio/diarize` | Speaker diarization |
+| `GET` (WS) | `/v1/realtime` | Realtime STT WebSocket proxy |
+| `POST` | `/v1/images/generations` | Image generation |
+| `POST` | `/v1/video/generations` | Video generation |
+| `POST` | `/v1/rag/extract` | Document extraction (`rag_worker` pool) |
+| `POST` | `/extraction/v1/chat/completions` | Knowledge extraction completion pool |
+| `GET` | `/health` | Gateway & upstream health status |
+| `GET` | `/`, `/web/`, `/web/settings` | Admin Web Console & Live Topology HUD |
+| `GET` | `/web/api/auth/status` | Console auth & standalone state |
+| `POST` | `/web/api/auth/login`, `/logout` | MD5 password / admin-key session login & logout |
+| `PUT` / `DELETE` | `/web/api/upstreams/{role}` | Register or remove upstream nodes (admin) |
+| `GET` | `/api/v1/admin/upstreams` | Pool telemetry, latency EMA & role catalog (admin) |
+| `POST` | `/api/v1/admin/upstreams/probe` | Trigger immediate health sweep (admin) |
+| `POST` | `/api/v1/admin/upstreams/refresh-models` | Refresh `/v1/models` labels across nodes (admin) |
+| `POST` | `/api/v1/inference-nodes/{id}/activate` · `/deactivate` | Toggle node pool membership (admin) |
+| `GET` / `POST` / `PUT` / `DELETE` | `/web/api/providers`, `/web/api/providers/discover` | Manage & discover gateway providers (admin for writes/discover) |
+| `GET` / `PUT` | `/web/api/settings`, `/web/api/routing-strategy` | Live routing settings & selection strategy |
+| `GET` | `/api/v1/admin/usage` | Usage metering summary (admin) |
+| `GET` | `/web/metrics`, `/metrics` | Prometheus metrics |
 
-Each route is also served under `/api/...` and `/web/api/...` for backward compatibility. Admin
-routes take the `x-cascade-admin-key` header. Extraction, GPU provisioner and dashboard routes are
-listed in `src/router.rs`.
+Further API references: [`docs/dynamic-upstreams.md`](docs/dynamic-upstreams.md), [`docs/anthropic-api.md`](docs/anthropic-api.md), [`docs/routing-settings.md`](docs/routing-settings.md).
 
-## X-Tier header
+---
 
-`x-tier` is read on `/v1/chat/completions` and `/v1/messages` (`src/handlers.rs`, `src/anthropic.rs`).
+## Configuration Reference
 
-| Value | Effect |
+### Standalone & Authentication
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `CASCADE_ENV_FILE` | `.env` | Path to optional `.env` file loaded at boot (process env wins) |
+| `CASCADE_STANDALONE` | `false` | Disables NetAI-Stack sidecar defaults, enables standalone UI theme & auth guards |
+| `CASCADE_HOST` | `0.0.0.0` | Bind address |
+| `CASCADE_PORT` (or `PORT`) | `3000` | Listen port |
+| `CASCADE_ADMIN_USER` | `admin` | Username for MD5 login |
+| `CASCADE_ADMIN_PASSWORD_MD5` | unset | 32-char lowercase/uppercase MD5 hex digest for console login |
+| `CASCADE_SESSION_TTL_SECS` | `86400` | Admin session cookie lifetime (clamped `60`–`2592000`) |
+| `CASCADE_ADMIN_KEY` | unset | Header secret (`x-cascade-admin-key`) for programmatic admin API calls |
+| `CASCADE_API_KEY` | unset | Optional client bearer / `x-api-key` secret (enforced on `/v1/*` when `CASCADE_STANDALONE=true`) |
+| `CASCADE_PUBLIC_URL` | unset | Canonical external URL displayed in External Access |
+| `CASCADE_CONFIG_FILE` | unset | Optional declarative `cascade_config.yaml` seeding upstreams & settings |
+
+### Static Fallbacks & Model Identity
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LARGE_TEXT_URL` | `http://inference-server:8080/v1/chat/completions` | Main chat fallback |
+| `LARGE_MLLM_URL` | `http://inference-server:8080/v1/chat/completions` | Main multimodal fallback |
+| `SMALL_MLLM_URL` | `http://auxiliary-server:8080/v1/chat/completions` | Auxiliary fallback |
+| `OCR_URL` | `http://ocr-server:8082/v1/chat/completions` | OCR fallback |
+| `EMBEDDINGS_URL` / `RERANK_URL` | `http://embeddings:8801` | Embeddings & rerank fallbacks (with optional `EMBEDDINGS_API_KEY` / `RERANK_API_KEY`) |
+| `TTS_URL` / `STT_URL` | `http://speech-tts:8800/v1/audio` · `http://speech-stt:5092/v1/audio` | Audio fallbacks (with optional `POCKET_API_KEY` / `STT_API_KEY`) |
+| `STT_REALTIME_URL` | `ws://speech-stt:5093/v1/realtime` | Realtime STT WebSocket upstream |
+| `IMAGE_GENERATION_URL` / `VIDEO_GENERATION_URL` | `http://localhost:8080/v1/...` | Media generation fallbacks |
+| `LLAMA_API_KEY` | unset | Bearer token for static local upstreams |
+| `CASCADE_MODEL_NAME` | `cascade-hybrid-v1` | Unified model ID advertised on `/v1/models` |
+| `MAIN_MODEL_NAME` / `SMALL_MODEL_NAME` / `OCR_MODEL_NAME` | see `src/config.rs` | Per-role fallback model labels |
+
+### Routing, Vision, Media & Limits
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `CASCADE_ROUTING_STRATEGY` | `round_robin` | `round_robin` (weighted) or `least_latency` (EMA) |
+| `CASCADE_DEFAULT_ROUTE` | unset | Pin all chat calls to `inference` or `auxiliary` |
+| `CASCADE_HYBRID_AUTO` | `false` | Route short plain prompts to `auxiliary` automatically |
+| `CASCADE_HYBRID_AUX_MAX_CHARS` | `600` | Max user message length for simple-prompt routing (`0` disables) |
+| `ROUTER_THRESHOLD` | `0.5` | Complexity score threshold on the `auto` path |
+| `CONFIDENCE_THRESHOLD` | `0.7` | Logprob confidence threshold before rerouting to `main` |
+| `ROUTE_TOOLS_TO_LARGE` | `true` | Force tool-carrying requests to `main` |
+| `LARGE_MODEL_MULTIMODAL` | auto (`true` in standalone) | Whether `main` natively accepts images |
+| `CASCADE_VISION_PREPASS` | `true` | Two-stage vision pre-pass when images + tools are present |
+| `CASCADE_MAX_OUTPUT_TOKENS` | unset | Hard clamp ceiling for `max_tokens` |
+| `CASCADE_MAIN_CAPABILITIES` / `CASCADE_AUX_CAPABILITIES` | `chat,streaming,tools,vision` / `chat,streaming` | Capability flags on `/v1/models` |
+| `CASCADE_MODEL_CAPABILITIES` / `CASCADE_MODELS_DENY` | unset | Per-model JSON capability overrides & discovery deny list |
+| `CASCADE_IMAGE_MODE` | `local_free` | `local` (strict on-prem), `local_free`, or `free` |
+| `POLLINATIONS_TOKEN` / `POLLINATIONS_IMAGE_URL` | unset | Optional Pollinations auth token & endpoint |
+| `HEALTH_CHECK_INTERVAL_SECS` / `_TIMEOUT_SECS` / `_FAILURE_THRESHOLD` | `30` / `5` / `2` | Background health prober cadence |
+| `CASCADE_DB` | `/data/cascade.db` (`./cascade.db` standalone if no `/data`) | SQLite database path |
+| `CASCADE_USAGE_ENABLED` / `_RETENTION_DAYS` | `true` / `30` | SQLite usage ledger & retention |
+| `CASCADE_USAGE_WEBHOOK_URL` / `_KEY` | unset | Async billing webhook shipping |
+| `CASCADE_TENANT_MAX_CONCURRENCY` / `_BY_PLAN` / `_QUEUE_WAIT_SECS` | `0` (off) / unset / `30` | Per-tenant fair-share concurrency gate |
+
+### Optional NetAI Stack Integrations
+
+*(Disabled automatically when `CASCADE_STANDALONE=true` unless explicitly set.)*
+
+| Variable | Purpose |
 |---|---|
-| `premium` | Complexity scoring is skipped and the request goes to the large (main) model. |
-| `standard` (default) | Normal complexity routing. |
-| any other value | Treated the same as `standard`. |
+| `GPU_PROVISIONER_URL` / `GPU_PROVISIONER_ADMIN_KEY` | GPU Fleet passthrough (`/web/api/provisioner/*`) |
+| `STACK_HEALTH_URL` / `KNOWLEDGE_PROXY_SECRET` | Local Engine telemetry & model slot switching (`/web/api/host-engine/*`) |
+| `BILLING_URL` | External user-scoped `nbk_…` API key CRUD |
 
-The tier is applied only on the auto path, that is, when the route decision is `auto` (for example
-through an `auto`, `auto-small`, `auto-large`, `complexity` or `session-affinity` hint). Tool-carrying
-requests, intent bypass and an existing session-affinity route are resolved first and keep their target
-even when the tier is `premium`.
+---
 
-```bash
-curl http://localhost:3000/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -H "x-cascade-route: auto" \
-  -H "x-tier: premium" \
-  -d '{"model":"cascade-hybrid-v1","messages":[{"role":"user","content":"Hello"}]}'
-```
-
-## Configuration reference
-
-The most relevant variables. Full defaults are in `src/config.rs`.
-
-### Upstreams
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `LARGE_TEXT_URL` | `http://inference-server:8080/v1/chat/completions` | Main text backend |
-| `LARGE_MLLM_URL` | `http://inference-server:8080/v1/chat/completions` | Main multimodal backend |
-| `SMALL_MLLM_URL` | `http://auxiliary-server:8080/v1/chat/completions` | Auxiliary backend |
-| `OCR_URL` | `http://ocr-server:8082/v1/chat/completions` | OCR backend |
-| `INFERENCE_URL` | `http://netai-inference:8080` | Inference base URL |
-| `IMAGE_GENERATION_URL` | `http://localhost:8080/v1/images/generations` | Image fallback |
-| `VIDEO_GENERATION_URL` | `http://localhost:8080/v1/video/generations` | Video backend |
-| `TTS_URL` | `http://speech-tts:8800/v1/audio` | Text-to-speech |
-| `STT_URL` | `http://speech-stt:5092/v1/audio` | Speech-to-text |
-| `STT_REALTIME_URL` | `ws://speech-stt:5093/v1/realtime` | Realtime STT (WebSocket) |
-| `EMBEDDINGS_URL` / `RERANK_URL` | `http://embeddings:8801` | Embeddings and rerank |
-| `LLAMA_API_KEY` | none | Bearer token for static local upstreams |
-| `MODEL_NAME` labels | see `src/config.rs` | `MAIN_MODEL_NAME`, `SMALL_MODEL_NAME`, `OCR_MODEL_NAME` |
-| `CASCADE_MODEL_NAME` | `cascade-hybrid-v1` | Model name the gateway advertises |
-
-### Routing
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `CASCADE_ROUTING_STRATEGY` | `round_robin` | `round_robin` (weighted) or `least_latency` |
-| `CASCADE_DEFAULT_ROUTE` | none | Pin every request to `inference` or `auxiliary`. `ocr` is retired and ignored. |
-| `ROUTER_THRESHOLD` | `0.5` | Complexity score above which the `auto` path uses the large model |
-| `CONFIDENCE_THRESHOLD` | `0.7` | Minimum small-model token confidence before its answer is kept |
-| `ROUTE_TOOLS_TO_LARGE` | `true` | Send requests that declare tools to the main model |
-| `LARGE_MODEL_MULTIMODAL` | unset (auto-detect) | Whether the main model accepts images. If unset, probed via `MULTIMODAL_CAPABILITY_URL` (default `http://inference-server:18081/multimodal-capability`) |
-| `MARKER_MODE` | `substring` | Compression and document marker matching: `substring` or `prefix` |
-| `CASCADE_MODEL_NAME` | `cascade-hybrid-v1` | Unified model id the gateway advertises and accepts |
-| `CASCADE_HYBRID_AUTO` | `false` | Enable hybrid Condition C (short plain prompts to the auxiliary model) |
-| `CASCADE_HYBRID_AUX_MAX_CHARS` | `600` | Length budget for a prompt to count as simple (`0` disables the gate) |
-| `CASCADE_MAIN_CAPABILITIES` | `chat,streaming,tools,vision` | Capability flags advertised for the main model on `/v1/models` |
-| `CASCADE_AUX_CAPABILITIES` | `chat,streaming` | Capability flags advertised for the auxiliary model |
-| `CASCADE_MODEL_CAPABILITIES` | empty | Per-id JSON overrides, e.g. `{"netai-hybrid":{"vision":false}}` |
-| `CASCADE_MODELS_DENY` | empty | Comma list of model ids to omit from discovery (case-insensitive) |
-| `CASCADE_MAX_OUTPUT_TOKENS` | unset | Hard per-request output cap. Engines reject `max_tokens` at or above their own ceiling with a 400; clamping here keeps the request alive |
-| `CASCADE_PUBLIC_URL` | unset | Canonical public base URL shown in the console's External access panel (falls back to `DOMAIN`, then the forwarded Host) |
-| `CASCADE_API_KEY` | unset | Stack-wide service key; the console shows it masked and reveals it on demand. It is never routed upstream |
-| `BILLING_URL` | unset | Billing service origin that owns the tenant-scoped `nbk_…` key store the console's External access panel manages |
-| `CASCADE_IMAGE_MODE` | `local_free` | `local`, `local_free` or `free` |
-| `CASCADE_EXTRACTION_STRATEGY` | see `src/config.rs` | Extraction backends: `priority` or `round_robin` |
-| `CIRCUIT_BREAKER_THRESHOLD` / `CIRCUIT_BREAKER_RESET_SECS` | `5` / `60` | Static-upstream circuit breaker |
-| `HEALTH_CHECK_INTERVAL_SECS` / `_TIMEOUT_SECS` / `_FAILURE_THRESHOLD` | `30` / `5` / `2` | Health prober (interval min 5 s) |
-
-### Metering and fairness
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `CASCADE_DB` | `/data/cascade.db` | SQLite state file |
-| `CASCADE_USAGE_ENABLED` | `true` | Record usage events |
-| `CASCADE_USAGE_WEBHOOK_URL` / `CASCADE_USAGE_WEBHOOK_KEY` | none | Ship usage events to a billing service |
-| `CASCADE_USAGE_FLUSH_SECS` | `5` | Webhook flush interval |
-| `CASCADE_USAGE_RETENTION_DAYS` | `30` | Local ledger retention |
-| `CASCADE_TENANT_MAX_CONCURRENCY` | `0` (off) | Per-tenant concurrency limit |
-| `CASCADE_TENANT_CONCURRENCY_BY_PLAN` | none | Per-plan limits |
-| `CASCADE_TENANT_QUEUE_WAIT_SECS` | `30` | Queue wait before HTTP 429 |
-
-### Admin and configuration file
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `CASCADE_ADMIN_KEY` | unset (admin API disabled) | Key for `x-cascade-admin-key` |
-| `CASCADE_CONFIG_FILE` | none | Optional YAML file seeding upstreams and settings |
-| `CASCADE_HOST_GATEWAY` | `false` | Opt-in host-gateway handling for node URLs (see `src/registry.rs`) |
-| `GPU_PROVISIONER_URL` / `GPU_PROVISIONER_API_KEY` | see `src/config.rs` | GPU provisioner passthrough (`/web/api/provisioner/*`) |
-| `EXTRACT_CLOUD_URL` / `EXTRACT_CLOUD_API_KEY` / `EXTRACT_CLOUD_MODEL` | none | Cloud extraction backend |
-
-The listening port is fixed at 3000 in `src/main.rs`.
-
-## Integration with NetAI Stack SE
-
-In the NetAI Stack SE deployment, Cascade is the single LLM entry point: LibreChat, the agent, voice
-chat, dictation and LightRAG all send their model calls through it, and it meters them for the billing
-service. Nothing in Cascade depends on NetAI, so the same binary works as a standalone gateway in any
-other stack.
-
-## Development and testing
+## Development & Testing
 
 ```bash
-cargo build                 # debug build
-cargo test                  # unit tests and integration tests in tests/
-cargo clippy --all-targets  # lints
-cargo fmt --check           # formatting
+cargo build                        # debug build
+cargo test                         # unit + integration tests (no live LLM required)
+cargo clippy --all-targets         # lints
+cargo fmt --check                  # formatting
 ```
 
-Integration tests in `tests/` exercise the router, the upstream registry, the Anthropic layer, the
-console API, audio URL handling and fallback behaviour without a live model backend.
+---
 
 ## License
 
