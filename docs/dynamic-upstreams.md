@@ -1,8 +1,21 @@
 # Dynamic Upstreams & Node Management
 
-Real-time backend management without gateway restarts. All admin endpoints are
-guarded by the `x-cascade-admin-key` header (`CASCADE_ADMIN_KEY` env; if unset,
-the admin API is disabled).
+Real-time backend management without gateway restarts. Mutating admin endpoints
+accept either:
+
+- the `x-cascade-admin-key` header (`CASCADE_ADMIN_KEY`), or
+- an authenticated `HttpOnly; SameSite=Lax` admin session cookie
+  (`cascade_admin_session`) issued by `POST /web/api/auth/login` using
+  `CASCADE_ADMIN_USER` + `CASCADE_ADMIN_PASSWORD_MD5` (32-char MD5 hex) or
+  `admin_key` (with same-origin CSRF checks enforced on cookie-authenticated
+  mutations).
+
+Admin mutations fail closed (`403 Forbidden`) until at least one of
+`CASCADE_ADMIN_PASSWORD_MD5` or `CASCADE_ADMIN_KEY` is configured. When
+`CASCADE_STANDALONE=true` and admin auth is configured, console read routes
+(`/web/api/overview`, `/web/api/dashboard`, `/web/api/upstreams`,
+`/web/api/providers`, `/web/api/settings`, `/web/metrics`, etc.) also require a
+valid session cookie or `x-cascade-admin-key` (`401 Unauthorized` otherwise).
 
 ## Roles
 
@@ -131,9 +144,11 @@ A background prober checks every registered node every
 * Embeddings, rerank, transcription, speech and image nodes GET
   `<origin>/v1/models`. They never receive a chat-style probe, and a failing
   chat endpoint cannot demote them.
-* A 404 or 405 on the primary probe falls back to the other one. Any 2xx or
-  3xx response counts as alive; everything else, and connection errors, count as
-  failed. An explicit `health_url` on a node overrides the primary probe.
+* A 404 or 405 on the primary probe falls back to the other probe (and
+  404-only workers stay in the pool); 400/401/403 falls back to `/v1/models` and
+  requires a 2xx/3xx response. Any 2xx or 3xx response counts as alive; 5xx and
+  connection errors count as failed. An explicit `health_url` on a node
+  overrides the primary probe.
 
 After `HEALTH_CHECK_FAILURE_THRESHOLD` consecutive failures (default 2) a node is
 demoted and stops receiving traffic; a later successful probe promotes it again.
@@ -188,33 +203,40 @@ Adapter behaviour:
   bearer token is used as the Pollinations auth-tier token.
 
 The NetAI GPU provisioner manages both node types via
-`POST /api/v1/inference-nodes/pollinions` on its own API and re-registers
+`POST /api/v1/inference-nodes/pollinations` on its own API and re-registers
 them automatically after gateway restarts (reconcile self-heal).
 
 ## Web UI
 
-The console is one document served at `/`, `/web/` and (through Caddy's
-`/cascade/* → /web*` rewrite) at `/cascade/`. Sections:
+The console is one document served at `/`, `/web`, `/web/`, `/web/settings`, and
+(through Caddy's `/cascade/* → /web*` rewrite) at `/cascade/`. It contains 10
+sections (`Local engine` and `GPU fleet` are hidden automatically in standalone
+mode unless `STACK_HEALTH_URL` / `GPU_PROVISIONER_URL` are set):
 
 | Section | What it manages |
 |---|---|
 | **Overview** | one-shot header (health, registry, providers, fleet), traffic per backend, fallbacks per reason, and a routing self-test that reports the `x-cascade-route` a real request got |
-| **Backends** | the registry: per-node activate/deactivate, inline weight, edit, remove, probe-all, refresh-model-names, selection strategy, add-node form, static defaults, image-role probe |
-| **GPU fleet** | the provisioner: status, instances (flagging anything still billing), inference nodes with activate/deactivate/terminate/logs, budget, cost history, cloud providers, admission rules, hosted-API (Pollinations) registration |
-| **Providers** | external APIs: add / edit / enable / disable / test / remove, key state (never the key), and the registry node each one occupies |
-| **Models** | `/v1/models` discovery plus a live probe of what each role is actually serving |
-| **Routing** | router thresholds, default route, hybrid routing, marker mode, chat upstream overrides, TTS/STT endpoints |
-| **Diagnostics** | the documented direct bindings, extraction backends, parsed Prometheus counters, raw endpoint links |
+| **HUD Topology** | interactive live canvas of ingress endpoints, Cascade routing core, and downstream targets (drag/zoom/pan, traffic pulses) plus a **Send Ping** bar for chat, Anthropic Messages, TTS, STT/diarization (`test-ping.wav`), embeddings, reranking, and model discovery |
+| **Backends** | the registry: `Probe all now`, `Refresh model names`, selection strategy (`round_robin` / `least_latency`), `+ Add upstream node` form, per-node activate/deactivate, inline weight, edit, remove, static defaults, and image-role probe |
+| **Local engine** | *(optional stack extension via `STACK_HEALTH_URL`)* host engine telemetry, loaded models, per-role model slot selection, and backend configuration |
+| **GPU fleet** | *(optional stack extension via `GPU_PROVISIONER_URL`)* provisioner status, offer search & GPU renting, instances (flagging anything still billing), inference nodes with activate/deactivate/terminate/reconcile, budget, spend chart, and admission rules |
+| **Providers** | external APIs: `+ Add Gateway Provider` / edit / enable / disable / test / load models / remove, masked key state (never the key), and the registry node each provider occupies (plus Register an API / Cloud GPU providers when provisioner is enabled) |
+| **Models** | live active models per role (`GET /web/api/active-models`) plus `/v1/models` advertised capability catalog |
+| **External access** | derived public base URL, masked/on-demand `CASCADE_API_KEY` reveal, personal keys link (when `BILLING_URL` is set), OpenAI/Anthropic endpoint matrix, and Claude Code environment snippets |
+| **Routing** | complexity & confidence thresholds, route tools to main, default route pin, hybrid routing toggle, simple-prompt length budget (`0` disables), marker matching (`substring` / `prefix`), and built-in reference doc viewer (`/web/docs/*`) |
+| **Diagnostics** | direct bindings, extraction backends (`/extraction/v1` pool), parsed Prometheus counters (`/web/metrics`), and raw endpoint links |
 
 Admin endpoints are mirrored under both `/api/…` and `/web/api/…`;
 `/web/settings` serves the same document so existing bookmarks keep working.
+Built-in reference docs are served at `/web/docs/routing-settings.md`,
+`/web/docs/dynamic-upstreams.md`, and `/web/docs/anthropic-api.md`.
 Root-level paths the console needs (`/health`, `/extraction/v1/backends`) also
 have `/web/api/…` aliases, because the Caddy rewrite puts a request for them
 under `/web` where they would otherwise 404.
 
 `GET/POST/PUT/DELETE /web/api/provisioner/*` is an **allowlist**, not a proxy: only
 the documented read and lifecycle paths are forwarded to
-`$GPU_PROVISIONER_URL`, behind the admin key, with the provisioner's own API key
+`$GPU_PROVISIONER_URL`, behind admin authentication, with the provisioner's own API key
 attached server-side and never echoed.
 
 ## Declarative seed file (LiteLLM-inspired)
