@@ -532,6 +532,15 @@
     </nav>
 
     <main>
+      <div id="standalone-auth-banner" class="panel" hidden style="border-color:var(--running);background:var(--running-bg);padding:.75rem 1rem;margin-bottom:1rem">
+        <div class="row" style="justify-content:space-between;align-items:center;gap:.8rem">
+          <div>
+            <strong style="color:var(--running)">Admin authentication is not configured</strong>
+            <div class="small muted">Standalone mode is running without <code>CASCADE_ADMIN_PASSWORD_MD5</code> or <code>CASCADE_ADMIN_KEY</code>. Set one in <code>.env</code> and restart the gateway to protect routing, providers, and API keys.</div>
+          </div>
+          <button type="button" class="btn sm" id="standalone-auth-banner-dismiss">Dismiss</button>
+        </div>
+      </div>
       <!-- ============================ OVERVIEW ============================ -->
       <section class="view active" id="view-overview">
         <h1>Overview</h1>
@@ -1194,7 +1203,7 @@
         <div id="auth-err" class="state error" hidden style="margin-bottom:.7rem"></div>
         <button type="submit" class="btn primary" id="auth-submit" style="width:100%">Sign in</button>
       </form>
-      <p class="small faint" style="margin-top:.85rem">Configured via <code>CASCADE_ADMIN_USER</code> and <code>CASCADE_ADMIN_PASSWORD_MD5</code> in <code>.env</code>.</p>
+      <p class="small faint" style="margin-top:.85rem">Configured via <code>CASCADE_ADMIN_USER</code> / <code>CASCADE_ADMIN_PASSWORD_MD5</code> or <code>CASCADE_ADMIN_KEY</code> in <code>.env</code>.</p>
     </div>
   </div>
 
@@ -1377,10 +1386,88 @@ let authState = {
   auth_method: null,
 };
 let consoleStarted = false;
+let revealedServiceKey = null;
+let standaloneBannerDismissed = false;
 
 const isStandalone = () => Boolean(authState.standalone || cache.overview?.standalone);
+const isAdminAuthConfigured = () => Boolean(
+  authState.auth_configured ||
+  authState.admin_auth_configured ||
+  authState.login_enabled ||
+  authState.admin_key_configured ||
+  cache.overview?.admin_key_required
+);
 const hasProvisioner = () => cache.overview?.provisioner?.configured ?? !authState.standalone;
 const hasHostEngine = () => cache.overview?.host_engine?.configured ?? !authState.standalone;
+
+function safeHttpUrl(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    const u = new URL(trimmed);
+    return (u.protocol === "http:" || u.protocol === "https:") ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function updateStandaloneAuthBanner(ov) {
+  const banner = $("#standalone-auth-banner");
+  if (!banner) return;
+  const standalone = Boolean(authState.standalone || ov?.standalone || cache.overview?.standalone);
+  const configured = Boolean(
+    authState.auth_configured ||
+    authState.admin_auth_configured ||
+    authState.login_enabled ||
+    authState.admin_key_configured ||
+    ov?.admin_key_required ||
+    cache.overview?.admin_key_required
+  );
+  banner.hidden = !(standalone && !configured && !standaloneBannerDismissed);
+}
+
+$("#standalone-auth-banner-dismiss")?.addEventListener("click", () => {
+  standaloneBannerDismissed = true;
+  const banner = $("#standalone-auth-banner");
+  if (banner) banner.hidden = true;
+});
+
+function clearSensitiveState() {
+  revealedServiceKey = null;
+  cache.overview = null;
+  cache.upstreams = null;
+  cache.access = null;
+  cache.settings = null;
+  cache.hostModels = null;
+  providerCache = [];
+  editingProvider = null;
+  peModels = [];
+  raModels = [];
+  hudLastMetrics = null;
+  hudGpuData = null;
+  hudEngineData = null;
+  hudHostModels = null;
+  hudFleetTelemetry = null;
+  revokeHudAudio();
+  for (const id of [
+    "#ac-service", "#ac-base", "#ac-endpoints", "#ac-anthropic",
+    "#pv-list", "#bk-table", "#bk-summary", "#bk-defaults",
+    "#md-roles", "#md-table",
+  ]) {
+    const host = $(id);
+    if (host) {
+      host.replaceChildren();
+      delete host.dataset.ready;
+      delete host._sig;
+    }
+  }
+  for (const id of ["#auth-pass", "#auth-admin-key", "#pe-key", "#ra-key", "#bk-add-key"]) {
+    const input = $(id);
+    if (input) input.value = "";
+  }
+  if (typeof resetProviderForm === "function") resetProviderForm();
+}
 
 function applyStandaloneChrome(standalone) {
   if (!standalone) return;
@@ -1405,19 +1492,31 @@ function updateAuthBadge() {
 
 function openAuthGate(errMessage) {
   stopPolling();
+  stopHudPolling();
   if (engineTimer) { clearInterval(engineTimer); engineTimer = null; }
+  clearSensitiveState();
   const gate = $("#auth-gate");
   if (!gate) return;
+  const wasHidden = gate.hidden;
   const useMd5 = !!authState.login_enabled;
   $("#auth-user-wrap").hidden = !useMd5;
   $("#auth-pass-wrap").hidden = !useMd5;
   $("#auth-key-wrap").hidden = useMd5;
   const errEl = $("#auth-err");
-  if (errMessage) { errEl.textContent = errMessage; errEl.hidden = false; }
-  else { errEl.textContent = ""; errEl.hidden = true; }
+  if (errMessage) {
+    if (wasHidden || !errEl.textContent) {
+      errEl.textContent = errMessage;
+      errEl.hidden = false;
+    }
+  } else if (wasHidden) {
+    errEl.textContent = "";
+    errEl.hidden = true;
+  }
   gate.hidden = false;
-  const focusTarget = useMd5 ? ($("#auth-user").value ? $("#auth-pass") : $("#auth-user")) : $("#auth-admin-key");
-  setTimeout(() => focusTarget && focusTarget.focus(), 20);
+  if (wasHidden) {
+    const focusTarget = useMd5 ? ($("#auth-user").value ? $("#auth-pass") : $("#auth-user")) : $("#auth-admin-key");
+    setTimeout(() => focusTarget && focusTarget.focus(), 20);
+  }
 }
 
 function closeAuthGate() {
@@ -1430,6 +1529,7 @@ function closeAuthGate() {
 function applyOverviewVisibility(d) {
   if (!d) return;
   applyStandaloneChrome(!!d.standalone);
+  updateStandaloneAuthBanner(d);
   const showEngine = d.host_engine?.configured !== false;
   const showFleet = d.provisioner?.configured !== false;
   const engTab = $('.side button.tab[data-view="engine"]');
@@ -1476,10 +1576,14 @@ async function api(path, { method = "GET", body, headers = {}, timeout = 20000 }
   let json = null;
   try { json = text ? JSON.parse(text) : null; } catch { /* non-JSON (markdown, prometheus) */ }
   if (!resp.ok) {
-    if (resp.status === 401 && path !== "/web/api/auth/login" && (authState.login_enabled || (authState.standalone && authState.admin_key_configured))) {
+    const authRequired = isAdminAuthConfigured();
+    const isAdmin403 = resp.status === 403 && authRequired && (!json || json.error === "forbidden");
+    if ((resp.status === 401 || isAdmin403) && path !== "/web/api/auth/login" && authRequired) {
       authState.authenticated = false;
       updateAuthBadge();
-      openAuthGate("Session expired — please sign in again.");
+      openAuthGate(resp.status === 403
+        ? "Admin authentication required — please sign in."
+        : "Session expired — please sign in again.");
     }
     const err = new Error(extractError(json, text) || `HTTP ${resp.status}`);
     err.status = resp.status;
@@ -1495,6 +1599,7 @@ function extractError(json, text) {
     if (typeof json.error === "string") return json.error;
     if (json.error.message) return json.error.message;
   }
+  if (json.message) return typeof json.message === "string" ? json.message : JSON.stringify(json.message);
   if (json.detail) return typeof json.detail === "string" ? json.detail : JSON.stringify(json.detail);
   return JSON.stringify(json).slice(0, 300);
 }
@@ -1716,19 +1821,32 @@ document.addEventListener("click", (e) => {
  * ========================================================================= */
 const cache = {};
 let pollTimer = null;
+let pollGen = 0;
 let refreshing = false;
 
 const POLL_MS = 8000;
 function startPolling() {
   if (pollTimer) return;
+  if (!authState.authenticated && isAdminAuthConfigured()) return;
+  const gen = ++pollGen;
   const tick = async () => {
+    if (gen !== pollGen || document.hidden) { pollTimer = null; return; }
+    if (!authState.authenticated && isAdminAuthConfigured()) { pollTimer = null; return; }
     // Skip (don't queue) the refresh while the user is editing or a dialog is open.
-    if (!refreshing && !document.hidden && !isEditing()) { refreshing = true; try { await refreshView(activeView); } finally { refreshing = false; } }
-    pollTimer = setTimeout(tick, POLL_MS);
+    if (!refreshing && !isEditing()) { refreshing = true; try { await refreshView(activeView); } finally { refreshing = false; } }
+    if (gen === pollGen && !document.hidden && (authState.authenticated || !isAdminAuthConfigured())) {
+      pollTimer = setTimeout(tick, POLL_MS);
+    } else {
+      pollTimer = null;
+    }
   };
   pollTimer = setTimeout(tick, POLL_MS);
 }
-function stopPolling() { if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; } }
+function stopPolling() {
+  pollGen++;
+  if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+  if (typeof stopHudPolling === "function") stopHudPolling();
+}
 
 function stamp() {
   const t = new Date();
@@ -1870,15 +1988,15 @@ $("#rt-complex").addEventListener("click", () => { $("#rt-prompt").value = COMPL
  * HUD TOPOLOGY & LIVE DATA FLOW
  * ========================================================================= */
 const HUD_ENDPOINTS = [
-  { id: "chat", path: "/v1/chat/completions", label: "Chat Completions", method: "POST", cat: "llm", backend: "main" },
-  { id: "messages", path: "/v1/messages", label: "Anthropic Messages", method: "POST", cat: "llm", backend: "main" },
-  { id: "speech", path: "/v1/audio/speech", label: "Text-to-Speech", method: "POST", cat: "voice", backend: "voice" },
-  { id: "stt", path: "/v1/audio/transcriptions", label: "Transcriptions", method: "POST", cat: "voice", backend: "voice" },
-  { id: "diarize", path: "/v1/audio/diarize", label: "Diarization", method: "POST", cat: "voice", backend: "voice" },
-  { id: "embeddings", path: "/v1/embeddings", label: "Embeddings", method: "POST", cat: "rag", backend: "embeddings" },
-  { id: "rerank", path: "/v1/rerank", label: "Reranker", method: "POST", cat: "rag", backend: "embeddings" },
-  { id: "extract", path: "/extraction/v1", label: "Knowledge Extract", method: "POST", cat: "extract", backend: "ocr" },
-  { id: "models", path: "/v1/models", label: "Models Discovery", method: "GET", cat: "meta", backend: "main" },
+  { id: "chat", path: "/v1/chat/completions", backendKey: "inference (main LLM)", metricKeys: ["inference", "auxiliary", "small", "session_affinity", "/v1/chat/completions"], label: "Chat Completions", method: "POST", cat: "llm", backend: "main" },
+  { id: "messages", path: "/v1/messages", backendKey: "/v1/messages", label: "Anthropic Messages", method: "POST", cat: "llm", backend: "main" },
+  { id: "speech", path: "/v1/audio/speech", backendKey: "/v1/audio/speech", label: "Text-to-Speech", method: "POST", cat: "voice", backend: "voice" },
+  { id: "stt", path: "/v1/audio/transcriptions", backendKey: "/v1/audio/transcriptions", label: "Transcriptions", method: "POST", cat: "voice", backend: "voice" },
+  { id: "diarize", path: "/v1/audio/diarize", backendKey: "/v1/audio/diarize", label: "Diarization", method: "POST", cat: "voice", backend: "voice" },
+  { id: "embeddings", path: "/v1/embeddings", backendKey: "/v1/embeddings", label: "Embeddings", method: "POST", cat: "rag", backend: "embeddings" },
+  { id: "rerank", path: "/v1/rerank", backendKey: "/v1/rerank", label: "Reranker", method: "POST", cat: "rag", backend: "embeddings" },
+  { id: "extract", path: "/extraction/v1", backendKey: "extraction (/extraction/v1)", metricKeys: ["extraction", "/extraction/v1"], label: "Knowledge Extract", method: "POST", cat: "extract", backend: "ocr" },
+  { id: "models", path: "/v1/models", backendKey: "/v1/models", label: "Models Discovery", method: "GET", cat: "meta", backend: "main" },
 ];
 
 const HUD_TARGETS = [
@@ -1906,8 +2024,10 @@ let hudNodePositions = { endpoints: {}, center: {}, targets: {} };
 let hudCustomPositions = {};
 let hudFlashTimers = {};
 let hudPollTimer = null;
+let hudPollGen = 0;
 let hudPollingInFlight = false;
 let hudCurrentAudio = null;
+let hudCurrentAudioUrl = null;
 
 // Zoom, Pan & Node Drag state
 let hudZoom = 1.0;
@@ -1921,19 +2041,150 @@ let hudDragStartX = 0;
 let hudDragStartY = 0;
 let hudDidDrag = false;
 
-function armHudPolling() {
+function revokeHudAudio() {
+  if (hudCurrentAudio) {
+    try { hudCurrentAudio.pause(); } catch {}
+    try { hudCurrentAudio.removeAttribute("src"); hudCurrentAudio.load(); } catch {}
+    hudCurrentAudio = null;
+  }
+  if (hudCurrentAudioUrl) {
+    try { URL.revokeObjectURL(hudCurrentAudioUrl); } catch {}
+    hudCurrentAudioUrl = null;
+  }
+  const audioBox = $("#hud-live-audio");
+  if (audioBox) {
+    for (const a of audioBox.querySelectorAll("audio")) {
+      try { a.pause(); a.removeAttribute("src"); } catch {}
+    }
+    audioBox.replaceChildren();
+  }
+}
+
+function stopHudPolling() {
+  hudPollGen++;
   if (hudPollTimer) { clearTimeout(hudPollTimer); hudPollTimer = null; }
-  if (activeView !== "hud") return;
+}
+
+function armHudPolling() {
+  stopHudPolling();
+  if (activeView !== "hud" || document.hidden) return;
+  if (!authState.authenticated && isAdminAuthConfigured()) return;
+  const gen = hudPollGen;
   const ms = Math.max(1000, parseInt($("#hud-refresh-rate")?.value || "3000", 10));
   const tick = async () => {
-    if (activeView !== "hud") return;
-    if (!document.hidden && !hudPollingInFlight) {
+    if (gen !== hudPollGen || activeView !== "hud" || document.hidden) { hudPollTimer = null; return; }
+    if (!authState.authenticated && isAdminAuthConfigured()) { hudPollTimer = null; return; }
+    if (!hudPollingInFlight) {
       hudPollingInFlight = true;
       try { await refreshHud(); } catch (e) {} finally { hudPollingInFlight = false; }
     }
-    if (activeView === "hud") hudPollTimer = setTimeout(tick, Math.max(1000, parseInt($("#hud-refresh-rate")?.value || "3000", 10)));
+    if (gen === hudPollGen && activeView === "hud" && !document.hidden && (authState.authenticated || !isAdminAuthConfigured())) {
+      hudPollTimer = setTimeout(tick, Math.max(1000, parseInt($("#hud-refresh-rate")?.value || "3000", 10)));
+    } else {
+      hudPollTimer = null;
+    }
   };
   hudPollTimer = setTimeout(tick, ms);
+}
+
+function hudMetricMatch(key, prefix) {
+  return key === prefix || key.startsWith(prefix + " (") || key.startsWith(prefix + "/");
+}
+
+function hudEndpointRequests(ep, map) {
+  const m = map || {};
+  if (Array.isArray(ep.metricKeys) && ep.metricKeys.length) {
+    let total = 0;
+    for (const [k, raw] of Object.entries(m)) {
+      if (k === ep.path || k === ep.backendKey || ep.metricKeys.some((mk) => hudMetricMatch(k, mk))) {
+        total += Number(raw) || 0;
+      }
+    }
+    return total;
+  }
+  if (m[ep.path] != null) return Number(m[ep.path]) || 0;
+  if (ep.backendKey && m[ep.backendKey] != null) return Number(m[ep.backendKey]) || 0;
+  if (ep.backendKey) {
+    let total = 0;
+    for (const [k, raw] of Object.entries(m)) {
+      if (hudMetricMatch(k, ep.backendKey)) total += Number(raw) || 0;
+    }
+    return total;
+  }
+  return 0;
+}
+
+function hudTargetNodes(tgt) {
+  const nodes = cache.upstreams?.nodes || [];
+  if (tgt.id === "voice") return nodes.filter((n) => n.role === "speech" || n.role === "transcription");
+  if (tgt.id === "ocr") return nodes.filter((n) => n.role === "ocr" || n.role === "extraction");
+  if (tgt.id === "ext") {
+    return nodes.filter((n) => n.provider || String(n.id || "").startsWith("provider-") || String(n.id || "").startsWith("ext-api-"));
+  }
+  return nodes.filter((n) => n.role === tgt.role);
+}
+
+function hudTargetStatus(tgt) {
+  const defaults = cache.upstreams?.defaults || {};
+  const ov = cache.overview || {};
+  const defaultUrl = tgt.id === "main" ? (defaults.main || ov.large_text_url)
+    : tgt.id === "aux" ? (defaults.auxiliary || ov.small_mllm_url)
+    : tgt.id === "ocr" ? (defaults.ocr || ov.ocr_server_url)
+    : tgt.id === "embeddings" ? (defaults.embeddings || ov.embeddings_url)
+    : tgt.id === "voice" ? (defaults.speech || ov.tts_url || ov.stt_url)
+    : defaults[tgt.role];
+
+  if (tgt.isGpuNode) {
+    if (!hasHostEngine()) return { state: "healthy", label: "Gateway Core", endpointUrl: `Port :${ov.port || 3000}` };
+    const hasGpu = hudGpuData?.gpu?.mem_percent != null || hudGpuData?.gpu?.percent != null;
+    return { state: hasGpu ? "healthy" : "unknown", label: hasGpu ? "Healthy ✓" : "Telemetry pending", endpointUrl: "Host Engine" };
+  }
+  if (tgt.id === "fleet") {
+    if (!hasProvisioner()) return { state: "inactive", label: "Standalone (disabled)", endpointUrl: "—" };
+    const fNodes = hudFleetTelemetry?.nodes || [];
+    return {
+      state: fNodes.length > 0 ? "healthy" : "inactive",
+      label: fNodes.length > 0 ? `${fNodes.length} active` : "Standby",
+      endpointUrl: ov.provisioner?.reachable ? "Provisioner connected" : "Provisioner",
+    };
+  }
+
+  const matched = hudTargetNodes(tgt);
+  const activeNodes = matched.filter((n) => n.active !== false);
+  const healthyNodes = activeNodes.filter((n) => n.healthy !== false);
+  const primary = healthyNodes[0] || activeNodes[0] || matched[0] || null;
+  const endpointUrl = primary?.endpoint_url || defaultUrl || "Not configured";
+
+  if (activeNodes.length > 0) {
+    if (healthyNodes.length === activeNodes.length) {
+      return { state: "healthy", label: activeNodes.length > 1 ? `${healthyNodes.length}/${activeNodes.length} Healthy ✓` : "Healthy ✓", endpointUrl };
+    }
+    if (healthyNodes.length > 0) {
+      return { state: "degraded", label: `${healthyNodes.length}/${activeNodes.length} Healthy (degraded)`, endpointUrl };
+    }
+    return { state: "unhealthy", label: "Offline ✗", endpointUrl };
+  }
+  if (matched.length > 0) {
+    return { state: "inactive", label: "Disabled (out of pool)", endpointUrl };
+  }
+  if (tgt.id === "main") {
+    if (ov.inference_reachable === true) return { state: "healthy", label: "Healthy ✓ (static)", endpointUrl };
+    if (ov.inference_reachable === false) return { state: "unhealthy", label: "Offline ✗", endpointUrl };
+  }
+  if (tgt.id === "aux") {
+    if (ov.auxiliary_reachable === true) return { state: "healthy", label: "Healthy ✓ (static)", endpointUrl };
+    if (ov.auxiliary_reachable === false) return { state: "unhealthy", label: "Offline ✗", endpointUrl };
+  }
+  if (tgt.id === "ext") {
+    const enabledCount = ov.providers?.enabled ?? 0;
+    return {
+      state: enabledCount > 0 ? "unknown" : "inactive",
+      label: enabledCount > 0 ? `${enabledCount} provider(s), no pool node` : "None configured",
+      endpointUrl: "External providers",
+    };
+  }
+  if (defaultUrl) return { state: "unknown", label: "Static fallback (unprobed)", endpointUrl };
+  return { state: "inactive", label: "Not configured", endpointUrl };
 }
 
 function getBezierPoint(p0, p1, p2, p3, t) {
@@ -2077,7 +2328,7 @@ function initHudCanvas() {
 
     const tt = $("#hud-tooltip");
     if (node && tt) {
-      tt.innerHTML = renderHudTooltip(node);
+      tt.replaceChildren(renderHudTooltip(node));
       tt.style.left = Math.min(mx + 16, rect.width - 290) + "px";
       tt.style.top = Math.max(my - 24, 10) + "px";
       tt.style.opacity = "1";
@@ -2124,9 +2375,7 @@ function initHudCanvas() {
   $("#hud-live-close")?.addEventListener("click", () => {
     const box = $("#hud-live-output");
     if (box) box.hidden = true;
-    if (hudCurrentAudio) { try { hudCurrentAudio.pause(); } catch {} hudCurrentAudio = null; }
-    const audioBox = $("#hud-live-audio");
-    if (audioBox) audioBox.innerHTML = "";
+    revokeHudAudio();
   });
 
   $("#hud-btn-zoom-in")?.addEventListener("click", () => {
@@ -2268,60 +2517,91 @@ function findHudNodeAt(mx, my) {
   return null;
 }
 
+function hudTooltipRow(label, value, valClass = "tt-val") {
+  return el("div", { class: "tt-row" }, [
+    el("span", { text: label }),
+    el("span", { class: valClass, text: value }),
+  ]);
+}
+
 function renderHudTooltip(node) {
+  const frag = document.createDocumentFragment();
+  if (!node) return frag;
+
   if (node.kind === "endpoint") {
     const ep = node.data;
-    const reqs = cache.overview?.metrics?.requests_by_backend?.[ep.path] ||
-                 cache.overview?.metrics?.requests_by_backend?.[ep.backendKey] || 0;
-    return `<strong>${ep.label}</strong>
-      <div class="tt-row"><span>Method &amp; Path</span><span class="tt-val">${ep.method} ${ep.path}</span></div>
-      <div class="tt-row"><span>Category</span><span class="tt-val">${ep.cat.toUpperCase()}</span></div>
-      <div class="tt-row"><span>Total Ingress</span><span class="tt-val">${fmtInt(reqs)} reqs</span></div>
-      <div class="tt-row"><span>Target Route</span><span class="tt-val">${ep.backend}</span></div>
-      <div class="small faint" style="margin-top:.4rem">Klicken: Test-Request senden · Ziehen: Verschieben</div>`;
-  } else if (node.kind === "target") {
+    const reqs = hudEndpointRequests(ep, cache.overview?.metrics?.requests_by_backend);
+    frag.append(
+      el("strong", { text: ep.label }),
+      hudTooltipRow("Method & Path", `${ep.method} ${ep.path}`),
+      hudTooltipRow("Category", ep.cat.toUpperCase()),
+      hudTooltipRow("Total Ingress", `${fmtInt(reqs)} reqs`),
+      hudTooltipRow("Target Route", ep.backend),
+      el("div", { class: "small faint", style: { marginTop: ".4rem" }, text: "Klicken: Test-Request senden · Ziehen: Verschieben" }),
+    );
+    return frag;
+  }
+
+  if (node.kind === "target") {
     const tgt = node.data;
     if (tgt.isGpuNode) {
       const gpu = hudGpuData?.gpu || {};
-      return `<strong>${tgt.title}</strong>
-        <div class="tt-row"><span>Compute Load</span><span class="tt-val">${gpu.percent != null ? gpu.percent.toFixed(1) + "%" : "—"}</span></div>
-        <div class="tt-row"><span>VRAM Allocation</span><span class="tt-val">${gpu.used_mb ? (gpu.used_mb/1024).toFixed(1) + " / " + (gpu.total_mb/1024).toFixed(1) + " GB" : "—"}</span></div>
-        <div class="tt-row"><span>Memory Guard</span><span class="tt-val">${gpu.mem_percent ? gpu.mem_percent.toFixed(1) + "% (Limit 85%)" : "—"}</span></div>
-        <div class="tt-row"><span>Board Power</span><span class="tt-val">${gpu.power_w != null ? gpu.power_w + " W" : "—"}</span></div>
-        <div class="small faint" style="margin-top:.4rem">Ziehen zum Verschieben</div>`;
+      frag.append(
+        el("strong", { text: tgt.title }),
+        hudTooltipRow("Compute Load", gpu.percent != null ? gpu.percent.toFixed(1) + "%" : "—"),
+        hudTooltipRow("VRAM Allocation", gpu.used_mb ? (gpu.used_mb / 1024).toFixed(1) + " / " + (gpu.total_mb / 1024).toFixed(1) + " GB" : "—"),
+        hudTooltipRow("Memory Guard", gpu.mem_percent ? gpu.mem_percent.toFixed(1) + "% (Limit 85%)" : "—"),
+        hudTooltipRow("Board Power", gpu.power_w != null ? gpu.power_w + " W" : "—"),
+        el("div", { class: "small faint", style: { marginTop: ".4rem" }, text: "Ziehen zum Verschieben" }),
+      );
+      return frag;
     }
     if (tgt.id === "fleet") {
       const nodes = hudFleetTelemetry?.nodes || [];
-      return `<strong>${tgt.title}</strong>
-        <div class="tt-row"><span>Active Rented GPUs</span><span class="tt-val">${nodes.length}</span></div>
-        ${nodes.map((n) => `<div class="tt-row"><span>${n.gpu_name || n.provider}</span><span class="tt-val">${n.gpu_percent != null ? "GPU " + n.gpu_percent.toFixed(0) + "%" : (n.vram_percent != null ? "KV " + n.vram_percent + "%" : "active")}</span></div>`).join("")}
-        <div class="small faint" style="margin-top:.4rem">Ziehen zum Verschieben</div>`;
+      frag.append(
+        el("strong", { text: tgt.title }),
+        hudTooltipRow("Active Rented GPUs", String(nodes.length)),
+        ...nodes.map((n) => hudTooltipRow(
+          n.gpu_name || n.provider || "GPU",
+          n.gpu_percent != null ? "GPU " + n.gpu_percent.toFixed(0) + "%" : (n.vram_percent != null ? "KV " + n.vram_percent + "%" : "active"),
+        )),
+        el("div", { class: "small faint", style: { marginTop: ".4rem" }, text: "Ziehen zum Verschieben" }),
+      );
+      return frag;
     }
-    const upstreams = cache.upstreams?.backends || [];
-    const nodeMatch = upstreams.find((u) => u.role === tgt.role);
+    const status = hudTargetStatus(tgt);
     const activeSpec = tgt.id === "main"
       ? (hudHostModels?.main || []).find((m) => m.active)
       : tgt.id === "aux"
       ? (hudHostModels?.aux || []).find((m) => m.active)
       : null;
-    return `<strong>${tgt.title}</strong>
-      <div class="tt-row"><span>Role</span><span class="tt-val">${tgt.role}</span></div>
-      <div class="tt-row"><span>Model Spec</span><span class="tt-val">${activeSpec?.model_name || tgt.sub}</span></div>
-      ${activeSpec?.profile ? `<div class="tt-row"><span>Profile</span><span class="tt-val mono small">${activeSpec.profile}</span></div>` : ""}
-      ${activeSpec?.device ? `<div class="tt-row"><span>Device</span><span class="tt-val">${activeSpec.device}</span></div>` : ""}
-      <div class="tt-row"><span>Health</span><span class="tt-val">${nodeMatch?.healthy !== false ? "Healthy ✓" : "Offline ✗"}</span></div>
-      <div class="tt-row"><span>Endpoint URL</span><span class="tt-val mono small">${nodeMatch?.endpoint || "Internal local / shim"}</span></div>
-      <div class="small faint" style="margin-top:.4rem">Ziehen zum Verschieben</div>`;
-  } else if (node.kind === "center") {
-    const ov = cache.overview || {};
-    return `<strong>Cascade LLM Gateway (:3000)</strong>
-      <div class="tt-row"><span>Active Strategy</span><span class="tt-val">${(ov.routing?.strategy || "round_robin").toUpperCase()}</span></div>
-      <div class="tt-row"><span>Routed Total</span><span class="tt-val">${fmtInt(ov.metrics?.requests_total || 0)} requests</span></div>
-      <div class="tt-row"><span>Active Upstreams</span><span class="tt-val">${ov.registry?.serving ?? 0} nodes</span></div>
-      <div class="tt-row"><span>Uptime</span><span class="tt-val">${fmtUptime(ov.uptime_seconds)}</span></div>
-      <div class="small faint" style="margin-top:.4rem">Ziehen zum Verschieben</div>`;
+    frag.append(
+      el("strong", { text: tgt.title }),
+      hudTooltipRow("Role", tgt.role),
+      hudTooltipRow("Model Spec", activeSpec?.model_name || tgt.sub),
+      activeSpec?.profile ? hudTooltipRow("Profile", activeSpec.profile, "tt-val mono small") : null,
+      activeSpec?.device ? hudTooltipRow("Device", activeSpec.device) : null,
+      hudTooltipRow("Health", status.label),
+      hudTooltipRow("Endpoint URL", status.endpointUrl, "tt-val mono small"),
+      el("div", { class: "small faint", style: { marginTop: ".4rem" }, text: "Ziehen zum Verschieben" }),
+    );
+    return frag;
   }
-  return "";
+
+  if (node.kind === "center") {
+    const ov = cache.overview || {};
+    frag.append(
+      el("strong", { text: `Cascade LLM Gateway (:${ov.port || 3000})` }),
+      hudTooltipRow("Active Strategy", (ov.routing?.strategy || "round_robin").toUpperCase()),
+      hudTooltipRow("Routed Total", `${fmtInt(ov.metrics?.requests_total || 0)} requests`),
+      hudTooltipRow("Active Upstreams", `${ov.registry?.serving ?? 0} nodes`),
+      hudTooltipRow("Uptime", fmtUptime(ov.uptime_seconds)),
+      el("div", { class: "small faint", style: { marginTop: ".4rem" }, text: "Ziehen zum Verschieben" }),
+    );
+    return frag;
+  }
+
+  return frag;
 }
 
 /* --- Real Request Execution ---------------------------------------------- */
@@ -2333,8 +2613,7 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
   const audioBox = $("#hud-live-audio");
 
   if (box) box.hidden = false;
-  if (audioBox) audioBox.innerHTML = "";
-  if (hudCurrentAudio) { try { hudCurrentAudio.pause(); } catch {} hudCurrentAudio = null; }
+  revokeHudAudio();
 
   let routeHint = "";
   if (targetId === "main") routeHint = "inference-server";
@@ -2354,12 +2633,16 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
 
   const pulse = createHudPulse(ep.id, tgt.id);
 
+  const HUD_PING_TIMEOUT_MS = 15000;
+  const ctrl = new AbortController();
+  const abortTimer = setTimeout(() => ctrl.abort(), HUD_PING_TIMEOUT_MS);
   const t0 = performance.now();
   let resp, json, text, latencyMs = 0;
 
   try {
     let headers = { "Content-Type": "application/json" };
     if (routeHint && (ep.id === "chat" || ep.id === "messages")) headers["x-cascade-route"] = routeHint;
+    if (revealedServiceKey) headers["x-api-key"] = revealedServiceKey;
 
     let targetUrl = ep.path;
     let fetchMethod = "POST";
@@ -2367,21 +2650,30 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
     let isAudio = false;
     let routeLabelFallback = tgt.title;
 
-    if (ep.id === "speech") {
+    if (ep.id === "messages") {
+      targetUrl = "/v1/messages";
+      const model = (cache.overview && cache.overview.cascade_model) || "claude-netai-hybrid";
+      fetchBody = JSON.stringify({
+        model,
+        max_tokens: 64,
+        messages: [{ role: "user", content: prompt }],
+      });
+      routeLabelFallback = "Anthropic Messages (/v1/messages)";
+    } else if (ep.id === "speech") {
       targetUrl = "/v1/audio/speech";
       const ttsInput = (prompt === "Say only ping" ? "Ping, OmniVoice ist bereit." : prompt);
       fetchBody = JSON.stringify({ model: "omnivoice", input: ttsInput, response_format: "wav" });
       isAudio = true;
       routeLabelFallback = "OmniVoice (TTS)";
     } else if (ep.id === "stt" || ep.id === "diarize") {
-      const wavResp = await fetch(API.u("/web/test-ping.wav"), { credentials: "same-origin" });
+      const wavResp = await fetch(API.u("/web/test-ping.wav"), { credentials: "same-origin", signal: ctrl.signal });
       if (!wavResp.ok) throw new Error("test-ping.wav konnte nicht geladen werden");
       const wavBlob = await wavResp.blob();
       const fd = new FormData();
       fd.append("file", wavBlob, "test-ping.wav");
       fd.append("model", "parakeet-tdt-0.6b-v3");
       targetUrl = ep.id === "stt" ? "/v1/audio/transcriptions" : "/v1/audio/diarize";
-      headers = {}; // let browser set multipart/form-data boundary
+      headers = revealedServiceKey ? { "x-api-key": revealedServiceKey } : {}; // let browser set multipart/form-data boundary
       fetchBody = fd;
       routeLabelFallback = ep.id === "stt" ? "Parakeet TDT (STT)" : "Parakeet TDT (Diarize)";
     } else if (ep.id === "embeddings") {
@@ -2406,9 +2698,10 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
       fetchBody = JSON.stringify({ model, messages: [{ role: "user", content: prompt }], max_tokens: 24, temperature: 0 });
     }
 
-    resp = await fetch(API.u(targetUrl), {
+    resp = await fetch(gw(targetUrl), {
       method: fetchMethod,
       credentials: "same-origin",
+      signal: ctrl.signal,
       headers,
       body: fetchBody || undefined
     });
@@ -2419,17 +2712,18 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
     if (resp.ok && isAudio) {
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
+      hudCurrentAudioUrl = url;
       const audio = new Audio(url);
       hudCurrentAudio = audio;
       audio.play().catch(() => {});
 
       if (audioBox) {
-        const ctrl = document.createElement("audio");
-        ctrl.controls = true;
-        ctrl.src = url;
-        ctrl.style.height = "26px";
-        ctrl.style.verticalAlign = "middle";
-        audioBox.appendChild(ctrl);
+        const ctrlEl = document.createElement("audio");
+        ctrlEl.controls = true;
+        ctrlEl.src = url;
+        ctrlEl.style.height = "26px";
+        ctrlEl.style.verticalAlign = "middle";
+        audioBox.appendChild(ctrlEl);
       }
       if (statusEl) {
         clear(statusEl).append(
@@ -2454,6 +2748,12 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
       let answer = "";
       if (json?.choices?.[0]?.message?.content) {
         answer = json.choices[0].message.content.trim();
+      } else if (Array.isArray(json?.content)) {
+        answer = json.content
+          .map((b) => (b && typeof b.text === "string" ? b.text : (b && b.type === "tool_use" ? `[tool_use: ${b.name || "tool"}]` : "")))
+          .filter(Boolean)
+          .join(" ")
+          .trim() || "OK";
       } else if (typeof json?.text === "string") {
         answer = json.text.trim();
       } else if (Array.isArray(json?.speakers)) {
@@ -2484,7 +2784,7 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
       finishHudPulseWithResponse(pulse, tgt.id, ep.id, true);
       toast(`Anfrage erfolgreich (${latencyMs} ms): "${answer}"`, "ok", 3500);
     } else {
-      const errDetail = json?.error?.message || json?.error || (text ? text.slice(0, 100) : `HTTP ${resp.status}`);
+      const errDetail = extractError(json, text) || `HTTP ${resp.status}`;
       if (statusEl) {
         clear(statusEl).append(
           el("strong", { style: { color: "var(--error)" }, text: `🔴 HTTP ${resp.status}` }),
@@ -2498,16 +2798,19 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
     }
   } catch (err) {
     latencyMs = Math.round(performance.now() - t0);
+    const msg = err && err.name === "AbortError" ? `timed out after ${HUD_PING_TIMEOUT_MS} ms` : (err?.message || String(err));
     if (statusEl) {
       clear(statusEl).append(
         el("strong", { style: { color: "var(--error)" }, text: "🔴 Netzwerkfehler" }),
         ` (${latencyMs} ms): `,
-        el("code", { text: err.message }),
+        el("code", { text: msg }),
       );
     }
     if (metaEl) metaEl.textContent = new Date().toLocaleTimeString();
     finishHudPulseWithResponse(pulse, tgt.id, ep.id, false);
-    toast(`Netzwerkfehler: ${err.message}`, "err", 5000);
+    toast(`Netzwerkfehler: ${msg}`, "err", 5000);
+  } finally {
+    clearTimeout(abortTimer);
   }
 }
 
@@ -2555,7 +2858,7 @@ function startHudAnimationLoop() {
   if (hudAnimationId) return;
 
   function frame() {
-    if (activeView === "hud") {
+    if (activeView === "hud" && $("#auth-gate")?.hidden !== false && !document.hidden) {
       drawHudCanvas();
     }
     hudAnimationId = requestAnimationFrame(frame);
@@ -3086,9 +3389,16 @@ function renderHudTargets(ctx, isLight) {
     }
 
     // Status indicator dot
+    const tgtStatus = hudTargetStatus(tgt);
+    const dotColor = isFlashing ? "#ffffff"
+      : tgt.isGpuNode && tgtStatus.state === "healthy" ? (isLight ? "#0284c7" : "#00e5ff")
+      : tgtStatus.state === "healthy" ? (isLight ? "#059669" : "#10b981")
+      : tgtStatus.state === "degraded" ? (isLight ? "#d97706" : "#f59e0b")
+      : tgtStatus.state === "unhealthy" ? (isLight ? "#dc2626" : "#ef4444")
+      : (isLight ? "#64748b" : "#94a3b8");
     ctx.beginPath();
     ctx.arc(x + pos.w - 11, y + 13, 3.2, 0, Math.PI * 2);
-    ctx.fillStyle = isFlashing ? "#ffffff" : tgt.isGpuNode ? (isLight ? "#0284c7" : "#00e5ff") : (isLight ? "#059669" : "#10b981");
+    ctx.fillStyle = dotColor;
     ctx.fill();
 
     // Title
@@ -3180,6 +3490,10 @@ async function refreshHud() {
   const calls = [api("/web/api/overview")];
   const engineOn = hasHostEngine();
   const provOn = hasProvisioner();
+  const canQueryUpstreams = authState.authenticated || !isAdminAuthConfigured();
+  if (canQueryUpstreams) {
+    calls.push(api("/web/api/v1/admin/upstreams"));
+  }
   if (engineOn) {
     calls.push(
       api("/web/api/host-engine/hud"),
@@ -3193,6 +3507,7 @@ async function refreshHud() {
   const settled = await Promise.allSettled(calls);
   let idx = 0;
   const ovR = settled[idx++];
+  const upR = canQueryUpstreams ? settled[idx++] : null;
   const gpuR = engineOn ? settled[idx++] : null;
   const engR = engineOn ? settled[idx++] : null;
   const modelsR = engineOn ? settled[idx++] : null;
@@ -3201,6 +3516,9 @@ async function refreshHud() {
   if (ovR && ovR.status === "fulfilled") {
     ov = cache.overview = ovR.value;
     applyOverviewVisibility(ov);
+  }
+  if (upR && upR.status === "fulfilled") {
+    cache.upstreams = upR.value;
   }
   const gpu = gpuR && gpuR.status === "fulfilled" ? (hudGpuData = gpuR.value) : (hudGpuData || {});
   if (engR && engR.status === "fulfilled") hudEngineData = engR.value;
@@ -3243,7 +3561,8 @@ async function refreshHud() {
 
   const totalReqs = ov.metrics?.requests_total ?? 0;
   $("#hud-stat-ingress").textContent = fmtInt(totalReqs);
-  $("#hud-stat-ingress-sub").textContent = `${endpointRows(ov.metrics?.requests_by_backend || {}).filter((r) => r.value > 0).length} of 9 endpoints active`;
+  const activeEpCount = HUD_ENDPOINTS.filter((ep) => hudEndpointRequests(ep, ov.metrics?.requests_by_backend) > 0).length;
+  $("#hud-stat-ingress-sub").textContent = `${activeEpCount} of ${HUD_ENDPOINTS.length} endpoints active`;
 
   const strat = ov.routing?.strategy || "round_robin";
   $("#hud-stat-strategy").textContent = strat.toUpperCase();
@@ -3277,10 +3596,24 @@ async function refreshHud() {
   if (hudLastMetrics && ov.metrics?.requests_by_backend) {
     const cur = ov.metrics.requests_by_backend;
     const old = hudLastMetrics;
+    const deltaFor = (prefix) => {
+      let curSum = 0, oldSum = 0;
+      for (const [k, v] of Object.entries(cur)) if (hudMetricMatch(k, prefix)) curSum += Number(v) || 0;
+      for (const [k, v] of Object.entries(old)) if (hudMetricMatch(k, prefix)) oldSum += Number(v) || 0;
+      return Math.max(0, curSum - oldSum);
+    };
+    const msgDelta = deltaFor("/v1/messages");
+    const infDelta = deltaFor("inference") + deltaFor("session_affinity") + deltaFor("/v1/chat/completions");
+    const auxDelta = deltaFor("auxiliary") + deltaFor("small");
 
     HUD_ENDPOINTS.forEach((ep) => {
-      const curVal = cur[ep.path] || cur[ep.backendKey] || 0;
-      const oldVal = old[ep.path] || old[ep.backendKey] || 0;
+      if (ep.id === "chat") {
+        if (infDelta > msgDelta) triggerHudPulse("chat", "main");
+        if (auxDelta > 0) triggerHudPulse("chat", "aux");
+        return;
+      }
+      const curVal = hudEndpointRequests(ep, cur);
+      const oldVal = hudEndpointRequests(ep, old);
       if (curVal > oldVal) {
         triggerHudPulse(ep.id, ep.backend);
       }
@@ -3512,8 +3845,13 @@ $("#img-run").addEventListener("click", async (e) => {
       out.append(img, el("div", { class: "small faint", style: { marginTop: ".3rem" },
         text: `${ms} ms · ${Math.round(b64.length * 0.75 / 1024)} KB base64` }));
     } else if (url) {
-      const img = el("img", { attrs: { alt: prompt, src: url, style: "max-width:320px;border-radius:8px;border:1px solid var(--card-border)" } });
-      out.append(img, el("div", { class: "small faint", text: `${ms} ms · ${url}` }));
+      const safeUrl = safeHttpUrl(url) || (typeof url === "string" && /^data:image\/[a-z0-9.+-]+;base64,/i.test(url.trim()) ? url.trim() : null);
+      if (safeUrl) {
+        const img = el("img", { attrs: { alt: prompt, src: safeUrl, style: "max-width:320px;border-radius:8px;border:1px solid var(--card-border)" } });
+        out.append(img, el("div", { class: "small faint", text: `${ms} ms · ${safeUrl}` }));
+      } else {
+        out.append(el("div", { class: "state error", text: "Upstream returned an unsafe image URL." }));
+      }
     } else {
       out.append(el("div", { class: "state error", text: "Upstream returned neither b64_json nor url: " + text.slice(0, 200) }));
     }
@@ -4728,9 +5066,13 @@ function raSyncForm() {
   $("#ra-url-hint").textContent = custom
     ? "Any OpenAI-compatible server. A pasted /chat/completions suffix is removed."
     : (entry && entry.base_url ? "Fixed by the catalog for this provider." : "");
-  const docs = entry && entry.docs_url;
+  const docs = safeHttpUrl(entry && entry.docs_url);
   $("#ra-docs-wrap").style.display = docs ? "" : "none";
-  if (docs) { const a = $("#ra-docs"); a.href = docs; a.textContent = docs; }
+  const docsLink = $("#ra-docs");
+  if (docsLink) {
+    if (docs) { docsLink.href = docs; docsLink.textContent = docs; }
+    else { docsLink.removeAttribute("href"); docsLink.textContent = "—"; }
+  }
   const kb = $("#ra-key-badge"), kh = $("#ra-key-hint"), ki = $("#ra-key");
   if (kb && kh && ki) {
     if (entry && entry.has_key) {
@@ -5068,11 +5410,11 @@ $("#md-refresh").addEventListener("click", refreshModels);
 /* =========================================================================
  * ROUTING SETTINGS
  * ========================================================================= */
-async function refreshSettings() {
+async function refreshSettings({ preserveNote = false } = {}) {
   let s;
   try { s = cache.settings = await api("/web/api/settings"); }
   catch (e) { errorState($("#st-note"), e); return; }
-  $("#st-note").textContent = "";
+  if (!preserveNote) $("#st-note").textContent = "";
   const r = s.routing || {};
   setField($("#st-router"), r.router_threshold ?? 0.5);
   setField($("#st-confidence"), r.confidence_threshold ?? 0.7);
@@ -5085,23 +5427,50 @@ async function refreshSettings() {
 
 async function saveRouting() {
   const note = $("#st-note");
-  const body = {
-    routing: {
-      router_threshold: parseFloat($("#st-router").value),
-      confidence_threshold: parseFloat($("#st-confidence").value),
-      route_tools_to_large: $("#st-tools").value === "true",
-      default_route: $("#st-default").value || null,
-      hybrid_auto: $("#st-hybrid").value === "true",
-      hybrid_aux_max_chars: parseInt($("#st-hybrid-chars").value || "0", 10),
-      marker_mode: $("#st-marker").value,
-    },
+  const routerThreshold = Number.parseFloat($("#st-router").value);
+  const confidenceThreshold = Number.parseFloat($("#st-confidence").value);
+  const hybridRaw = $("#st-hybrid-chars").value.trim();
+  const hybridMaxChars = hybridRaw === "" ? 0 : Number.parseInt(hybridRaw, 10);
+  if (!Number.isFinite(routerThreshold) || routerThreshold < 0 || routerThreshold > 1) {
+    note.textContent = "Validation failed: Complexity threshold must be between 0 and 1.";
+    toast(note.textContent, "err", 6000);
+    return;
+  }
+  if (!Number.isFinite(confidenceThreshold) || confidenceThreshold < 0 || confidenceThreshold > 1) {
+    note.textContent = "Validation failed: Confidence threshold must be between 0 and 1.";
+    toast(note.textContent, "err", 6000);
+    return;
+  }
+  if (!Number.isFinite(hybridMaxChars) || hybridMaxChars < 0 || hybridMaxChars > 100000) {
+    note.textContent = "Validation failed: Simple-prompt length budget must be between 0 and 100000.";
+    toast(note.textContent, "err", 6000);
+    return;
+  }
+  const routing = {
+    router_threshold: routerThreshold,
+    confidence_threshold: confidenceThreshold,
+    route_tools_to_large: $("#st-tools").value === "true",
+    default_route: $("#st-default").value || null,
+    hybrid_auto: $("#st-hybrid").value === "true",
+    hybrid_aux_max_chars: hybridMaxChars,
+    marker_mode: $("#st-marker").value,
   };
+  const body = { routing };
+  const prevAudio = cache.settings?.audio ? { ...cache.settings.audio } : undefined;
   const btn = $("#st-save"); btn.disabled = true; note.textContent = "Saving…";
   try {
-    await api("/web/api/settings", { method: "PUT", body });
+    const saved = await api("/web/api/settings", { method: "PUT", body });
+    const nextSettings = {
+      ...(cache.settings || {}),
+      ...(saved && typeof saved === "object" && saved.routing ? saved : {}),
+      routing: (saved && saved.routing) || routing,
+    };
+    if (prevAudio && !nextSettings.audio) nextSettings.audio = prevAudio;
+    cache.settings = nextSettings;
+    clearDirty(panelOf(btn));
     note.textContent = "Applied " + new Date().toLocaleTimeString();
     toast("Routing settings applied.");
-    await refreshSettings();
+    await refreshSettings({ preserveNote: true }).catch(() => {});
   } catch (e) { note.textContent = "Save failed: " + e.message; toast("Save failed: " + e.message, "err", 8000); }
   finally { btn.disabled = false; }
 }
@@ -5186,21 +5555,29 @@ async function refreshAccess() {
   }
 
   const keySet = !!d.service.key_set;
+  if (!keySet) revealedServiceKey = null;
+  const shownKey = keySet ? (revealedServiceKey || d.service.key_masked || "set") : "not configured";
   clear(svc).append(
     el("div", { class: "row", style: { display: "flex", alignItems: "center", gap: ".6rem", flexWrap: "wrap" } }, [
       el("span", { class: "small muted", style: { minWidth: "9rem" }, text: "Key" }),
-      el("code", { class: "mono", id: "ac-service-key", text: keySet ? (d.service.key_masked || "set") : "not configured" }),
-      keySet ? copyButton(d.service.key_masked || "", "Copy masked") : null,
-      keySet ? el("button", { class: "btn sm", text: "Reveal", on: {
+      el("code", { class: "mono", id: "ac-service-key", text: shownKey }),
+      keySet && revealedServiceKey ? copyButton(revealedServiceKey, "Copy key") : (keySet ? copyButton(d.service.key_masked || "", "Copy masked") : null),
+      keySet && revealedServiceKey ? el("button", { class: "btn sm", text: "Hide", on: {
+        click: () => { revealedServiceKey = null; refreshAccess(); },
+      } }) : null,
+      keySet && !revealedServiceKey ? el("button", { class: "btn sm", text: "Reveal", on: {
         click: async (ev) => {
           const btn = ev.currentTarget;
+          btn.disabled = true;
           try {
             const r = await api("/web/api/access/service-key");
-            const code = $("#ac-service-key");
-            if (code) code.textContent = r.key;
-            btn.replaceWith(copyButton(r.key, "Copy key"));
+            revealedServiceKey = r.key;
+            await refreshAccess();
             toast("Service key revealed — handle it as a root credential.");
-          } catch (e) { toast("Reveal failed: " + e.message, "err"); }
+          } catch (e) {
+            btn.disabled = false;
+            toast("Reveal failed: " + e.message, "err");
+          }
         },
       } }) : null,
     ]),
@@ -5401,9 +5778,10 @@ $("#auth-form").addEventListener("submit", async (e) => {
 $("#btn-logout").addEventListener("click", async () => {
   try { await api("/web/api/auth/logout", { method: "POST" }); } catch {}
   stopPolling();
+  stopHudPolling();
   if (engineTimer) { clearInterval(engineTimer); engineTimer = null; }
   consoleStarted = false;
-  cache.overview = null; cache.upstreams = null; cache.access = null;
+  clearSensitiveState();
   authState.authenticated = false;
   authState.username = null;
   authState.auth_method = null;
@@ -5428,11 +5806,12 @@ async function bootConsole() {
   try {
     authState = await api("/web/api/auth/status");
   } catch {
-    authState = { standalone: false, login_enabled: false, admin_key_configured: false, authenticated: true };
+    authState = { standalone: false, login_enabled: false, admin_key_configured: false, auth_configured: false, authenticated: true };
   }
   applyStandaloneChrome(!!authState.standalone);
+  updateStandaloneAuthBanner();
   updateAuthBadge();
-  const mustLogin = (authState.login_enabled || (authState.standalone && authState.admin_key_configured))
+  const mustLogin = (authState.login_enabled || (authState.standalone && isAdminAuthConfigured()))
     && !authState.authenticated;
   if (mustLogin) {
     openAuthGate();
@@ -5442,9 +5821,15 @@ async function bootConsole() {
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) { stopPolling(); if (engineTimer) { clearInterval(engineTimer); engineTimer = null; } }
-  else if (authState.authenticated || !(authState.login_enabled || (authState.standalone && authState.admin_key_configured))) {
-    startPolling(); armEnginePolling(); refreshView(activeView);
+  if (document.hidden) {
+    stopPolling();
+    stopHudPolling();
+    if (engineTimer) { clearInterval(engineTimer); engineTimer = null; }
+  } else if (consoleStarted && (authState.authenticated || !isAdminAuthConfigured()) && $("#auth-gate")?.hidden !== false) {
+    startPolling();
+    armEnginePolling();
+    armHudPolling();
+    refreshView(activeView);
   }
 });
 attachModelPicker($("#ra-model"), $("#ra-model-q"), $("#ra-model-list"));
