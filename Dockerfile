@@ -44,7 +44,7 @@ COPY . .
 #   changed source ALWAYS rebuilds.
 RUN find src -name '*.rs' -exec touch {} + \
  && cargo build --release \
- && install -d -m 0755 -o 65532 -g 65532 /tmp/cascade-data
+ && install -d -m 0755 -o 1000 -g 1000 /tmp/cascade-data
 
 # Stage 2: Runtime (Hardened, non-root Distroless + pinned Busybox for Compose healthcheck)
 FROM gcr.io/distroless/cc-debian12:nonroot
@@ -52,15 +52,15 @@ FROM gcr.io/distroless/cc-debian12:nonroot
 # Copy pinned busybox binary so docker-compose.yml's `/bin/busybox wget` healthcheck works without a root shell
 COPY --from=busybox:1.36.1-musl /bin/busybox /bin/busybox
 
-# Writable /data directory for SQLite persistence under non-root UID/GID 65532
-COPY --from=builder --chown=65532:65532 /tmp/cascade-data /data
+# Writable /data directory for SQLite persistence under non-root UID/GID 1000 (matches NetAI stack default owner)
+COPY --from=builder --chown=1000:1000 /tmp/cascade-data /data
 
 WORKDIR /app
 
 # Copy the compiled release binary
-COPY --from=builder --chown=65532:65532 /app/target/release/cascade-llm /app/cascade-llm
+COPY --from=builder --chown=1000:1000 /app/target/release/cascade-llm /app/cascade-llm
 
-USER 65532:65532
+USER 1000:1000
 
 # Expose the gateway port
 EXPOSE 3000
