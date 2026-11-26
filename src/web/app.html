@@ -544,7 +544,7 @@
       <!-- ============================ OVERVIEW ============================ -->
       <section class="view active" id="view-overview">
         <h1>Overview</h1>
-        <p class="sub">Everything the gateway knows right now: which backends serve which role, where traffic actually went, and what is billing.</p>
+        <p class="sub" id="ov-sub">Everything the gateway knows right now: which backends serve which role, where traffic actually went, and what is billing.</p>
 
         <div class="panel">
           <h2>Gateway <span class="spacer"></span><span class="hint" id="ov-prov-note"></span></h2>
@@ -569,10 +569,9 @@
 
         <div class="panel">
           <h2>Routing self-test <span class="spacer"></span><span class="hint">sends one real request and reports which backend answered</span></h2>
-          <p class="small muted" style="margin-bottom:.7rem">
+          <p class="small muted" id="rt-desc" style="margin-bottom:.7rem">
             The hybrid router only proves itself against a live model. This issues the request through the
-            gateway and reports the <code>x-cascade-route</code> the router decided on — the same signal
-            <code>tests/test_cascade_routes.py</code> asserts on.
+            gateway and reports the <code>x-cascade-route</code> header the router decided on.
           </p>
           <div class="f-row">
             <label class="f"><span>Prompt</span><input type="text" id="rt-prompt" value="Say OK"></label>
@@ -619,14 +618,14 @@
           <label class="row small muted">
             <span>Route</span>
             <select id="hud-sim-route" style="min-width:170px">
-              <option value="chat-main">Chat → netai-hybrid (Main LLM)</option>
-              <option value="chat-aux">Chat/Vision → netai-aux (Aux VLM)</option>
+              <option value="chat-main">Chat → Main LLM</option>
+              <option value="chat-aux">Chat/Vision → Auxiliary LLM</option>
               <option value="messages-main">Anthropic /v1/messages → Main</option>
-              <option value="speech-voice">Text-to-Speech → OmniVoice</option>
-              <option value="stt-voice">Transcriptions (STT) → Parakeet TDT</option>
-              <option value="diarize-voice">Diarization → Parakeet TDT</option>
-              <option value="embeddings-embeddings">Embeddings → bge-m3 (CPU)</option>
-              <option value="rerank-embeddings">Reranker → bge-reranker (CPU)</option>
+              <option value="speech-voice">Text-to-Speech → Speech</option>
+              <option value="stt-voice">Transcriptions (STT) → Transcription</option>
+              <option value="diarize-voice">Diarization → Transcription</option>
+              <option value="embeddings-embeddings">Embeddings → Embeddings</option>
+              <option value="rerank-embeddings">Reranker → Rerank</option>
               <option value="extract-ocr">Knowledge Extract → Extraction Pool</option>
               <option value="models-main">Models Discovery → /v1/models</option>
             </select>
@@ -638,7 +637,7 @@
             <span id="hud-zoom-val" style="min-width:38px;text-align:center;font-family:var(--font-mono);font-size:.76rem">100%</span>
             <button class="btn sm" id="hud-btn-zoom-out" title="Zoom out" style="padding:.2rem .45rem;font-weight:bold">−</button>
           </span>
-          <button class="btn sm" id="hud-btn-recenter" title="Layout, Zoom &amp; Position zurücksetzen">⊙ Reset</button>
+          <button class="btn sm" id="hud-btn-recenter" title="Reset layout, zoom &amp; position">⊙ Reset</button>
         </div>
 
         <div id="hud-live-output" hidden>
@@ -646,7 +645,7 @@
           <span class="row" style="gap:.6rem;margin-left:auto">
             <span id="hud-live-audio"></span>
             <span id="hud-live-meta" class="faint"></span>
-            <button class="btn sm" id="hud-live-close" title="Schließen" style="padding:.1rem .4rem;line-height:1.1">✕</button>
+            <button class="btn sm" id="hud-live-close" title="Close" style="padding:.1rem .4rem;line-height:1.1">✕</button>
           </span>
         </div>
 
@@ -659,7 +658,7 @@
           <div class="hud-card">
             <div class="hk">Ingress Volume</div>
             <div class="hv" id="hud-stat-ingress">—</div>
-            <div class="hs" id="hud-stat-ingress-sub">9 active endpoints</div>
+            <div class="hs" id="hud-stat-ingress-sub">—</div>
           </div>
           <div class="hud-card">
             <div class="hk">Cascade Core Strategy</div>
@@ -667,9 +666,9 @@
             <div class="hs" id="hud-stat-strategy-sub">Port :3000 · Hybrid gateway</div>
           </div>
           <div class="hud-card">
-            <div class="hk">Local Intel Arc GPU</div>
+            <div class="hk">Gateway Runtime</div>
             <div class="hv" id="hud-stat-gpu">—</div>
-            <div class="hs" id="hud-stat-gpu-sub">Arc Pro B50 (Xe2) · VRAM</div>
+            <div class="hs" id="hud-stat-gpu-sub">Cascade Core</div>
           </div>
           <div class="hud-card">
             <div class="hk">Upstream Backends</div>
@@ -1061,7 +1060,7 @@
         <p class="sub">Where to point an app, which endpoints it can call, and the credentials that reach them. The base URL is taken from this request (or <code>CASCADE_PUBLIC_URL</code> / <code>DOMAIN</code>), so an engine or hostname change cannot leave a stale address here.</p>
 
         <div class="panel">
-          <h2>Base URL <span class="spacer"></span><span class="hint">works from any network that can reach Caddy</span></h2>
+          <h2>Base URL <span class="spacer"></span><span class="hint" id="ac-base-hint">works from any network that can reach Caddy</span></h2>
           <div id="ac-base" class="state loading">Loading…</div>
         </div>
 
@@ -1437,9 +1436,12 @@ function clearSensitiveState() {
   revealedServiceKey = null;
   cache.overview = null;
   cache.upstreams = null;
+  upstreamsInFlight = null;
   cache.access = null;
   cache.settings = null;
   cache.hostModels = null;
+  cache.activeModels = null;
+  cache.models = null;
   providerCache = [];
   editingProvider = null;
   peModels = [];
@@ -1477,6 +1479,10 @@ function applyStandaloneChrome(standalone) {
   if (sub) sub.textContent = "Standalone AI Gateway";
   const foot = $("#page-footer");
   if (foot) foot.textContent = "Cascade LLM Gateway — Standalone";
+  const ovSub = $("#ov-sub");
+  if (ovSub) ovSub.textContent = "Everything the gateway knows right now: which backends serve which role and where traffic actually went.";
+  const acBaseHint = $("#ac-base-hint");
+  if (acBaseHint) acBaseHint.textContent = "origin derived from this request (or CASCADE_PUBLIC_URL)";
 }
 
 function updateAuthBadge() {
@@ -1537,8 +1543,8 @@ function applyOverviewVisibility(d) {
   if (engTab) engTab.style.display = showEngine ? "" : "none";
   if (flTab) flTab.style.display = showFleet ? "" : "none";
   const raPanel = $("#ra-panel"), flProv = $("#fl-prov-panel"), dxBind = $("#dx-bindings-panel");
-  if (raPanel) raPanel.style.display = showFleet ? "" : "none";
-  if (flProv) flProv.style.display = showFleet ? "" : "none";
+  if (raPanel) raPanel.style.display = (showFleet && !d.standalone) ? "" : "none";
+  if (flProv) flProv.style.display = (showFleet && !d.standalone) ? "" : "none";
   if (dxBind) dxBind.style.display = d.standalone ? "none" : "";
   const pvSub = $("#pv-sub");
   if (pvSub && !showFleet) {
@@ -1663,7 +1669,7 @@ const ENDPOINT_ROWS = [
   { id: "inference", path: "/v1/chat/completions", group: "inference (main LLM)" },
   { id: "auxiliary", path: "/v1/chat/completions", group: "auxiliary (aux LLM)" },
   { id: "session_affinity", path: "/v1/chat/completions", group: "session_affinity (cached target)" },
-  { id: "ocr", path: "/ocr/v1/chat/completions", group: "ocr (OCR node)" },
+  { id: "ocr", path: "/v1/chat/completions", group: "ocr (OCR node)" },
   { id: "image", path: "/v1/images/generations", group: "image (image backend)" },
   { id: "rag_worker", path: "/v1/rag/extract", group: "rag_worker (/v1/rag/extract)" },
   { id: "extraction", path: "/extraction/v1/chat/completions", group: "extraction (/extraction/v1)" },
@@ -1820,6 +1826,15 @@ document.addEventListener("click", (e) => {
  * updated" stamp so a frozen console is distinguishable from a quiet one.
  * ========================================================================= */
 const cache = {};
+let upstreamsInFlight = null;
+async function fetchUpstreams({ force = false } = {}) {
+  if (!force && cache.upstreams) return cache.upstreams;
+  if (upstreamsInFlight) return upstreamsInFlight;
+  upstreamsInFlight = api("/web/api/v1/admin/upstreams")
+    .then((d) => { cache.upstreams = d; return d; })
+    .finally(() => { upstreamsInFlight = null; });
+  return upstreamsInFlight;
+}
 let pollTimer = null;
 let pollGen = 0;
 let refreshing = false;
@@ -1871,7 +1886,14 @@ async function refreshOverview() {
   const host = $("#ov-stats");
   let d;
   try { d = cache.overview = await api("/web/api/overview"); }
-  catch (e) { errorState(host, e); $("#hdr-status").textContent = "gateway unreachable"; $("#hdr-status").className = "badge err"; return; }
+  catch (e) {
+    errorState(host, e);
+    errorState($("#ov-origins"), e);
+    errorState($("#ov-fallbacks"), e);
+    $("#hdr-status").textContent = "gateway unreachable";
+    $("#hdr-status").className = "badge err";
+    return;
+  }
 
   applyOverviewVisibility(d);
   $("#hdr-status").textContent = d.status === "ok" ? "operational" : "degraded";
@@ -2000,13 +2022,13 @@ const HUD_ENDPOINTS = [
 ];
 
 const HUD_TARGETS = [
-  { id: "main", role: "main", title: "netai-hybrid", sub: "Main LLM", badge: "MAIN LLM", type: "model", onGpu: true },
-  { id: "aux", role: "auxiliary", title: "netai-aux", sub: "Aux LLM", badge: "AUX LLM", type: "model", onGpu: true },
-  { id: "gpu", role: "hardware", title: "Intel Arc Pro B50", sub: "Battlemage Xe2 · 16GB", badge: "HARDWARE GPU", type: "gpu", isGpuNode: true },
-  { id: "embeddings", role: "embeddings", title: "Embeddings & Rerank", sub: "bge-m3 (CPU)", badge: "VECTORS", type: "service" },
-  { id: "voice", role: "speech", title: "Voice Pipeline", sub: "OmniVoice TTS + Parakeet TDT", badge: "AUDIO", type: "service" },
-  { id: "ocr", role: "ocr", title: "Docling Server", sub: "PDF / Table OCR (:8082)", badge: "DOC OCR", type: "service" },
-  { id: "ext", role: "external", title: "External Providers", sub: "OpenRouter / NVIDIA NIM", badge: "API BRIDGE", type: "provider" },
+  { id: "main", role: "main", title: "Main LLM", sub: "Chat / Messages", badge: "MAIN LLM", type: "model", onGpu: true },
+  { id: "aux", role: "auxiliary", title: "Auxiliary LLM", sub: "Fast / Compression", badge: "AUX LLM", type: "model", onGpu: true },
+  { id: "gpu", role: "hardware", title: "Gateway Core", sub: "Cascade Runtime", badge: "RUNTIME", type: "service", isGpuNode: false },
+  { id: "embeddings", role: "embeddings", title: "Embeddings & Rerank", sub: "Vectors", badge: "VECTORS", type: "service" },
+  { id: "voice", role: "speech", title: "Voice Pipeline", sub: "TTS & STT", badge: "AUDIO", type: "service" },
+  { id: "ocr", role: "ocr", title: "Document / Extraction", sub: "OCR & Knowledge", badge: "DOC OCR", type: "service" },
+  { id: "ext", role: "external", title: "External Providers", sub: "Upstream APIs", badge: "API BRIDGE", type: "provider" },
   { id: "fleet", role: "fleet", title: "GPU Fleet", sub: "Provisioner Pool / Cloud", badge: "ON-DEMAND", type: "fleet" },
 ];
 
@@ -2060,15 +2082,24 @@ function revokeHudAudio() {
   }
 }
 
+function stopHudAnimationLoop() {
+  if (hudAnimationId) {
+    cancelAnimationFrame(hudAnimationId);
+    hudAnimationId = null;
+  }
+}
+
 function stopHudPolling() {
   hudPollGen++;
   if (hudPollTimer) { clearTimeout(hudPollTimer); hudPollTimer = null; }
+  stopHudAnimationLoop();
 }
 
 function armHudPolling() {
   stopHudPolling();
   if (activeView !== "hud" || document.hidden) return;
   if (!authState.authenticated && isAdminAuthConfigured()) return;
+  if (hudInitialized) startHudAnimationLoop();
   const gen = hudPollGen;
   const ms = Math.max(1000, parseInt($("#hud-refresh-rate")?.value || "3000", 10));
   const tick = async () => {
@@ -2134,8 +2165,8 @@ function hudTargetStatus(tgt) {
     : tgt.id === "voice" ? (defaults.speech || ov.tts_url || ov.stt_url)
     : defaults[tgt.role];
 
-  if (tgt.isGpuNode) {
-    if (!hasHostEngine()) return { state: "healthy", label: "Gateway Core", endpointUrl: `Port :${ov.port || 3000}` };
+  if (tgt.id === "gpu") {
+    if (!hasHostEngine() || !tgt.isGpuNode) return { state: "healthy", label: "Gateway Core", endpointUrl: `Port :${ov.port || 3000}` };
     const hasGpu = hudGpuData?.gpu?.mem_percent != null || hudGpuData?.gpu?.percent != null;
     return { state: hasGpu ? "healthy" : "unknown", label: hasGpu ? "Healthy ✓" : "Telemetry pending", endpointUrl: "Host Engine" };
   }
@@ -2411,7 +2442,7 @@ function initHudCanvas() {
     if (zv) zv.textContent = "100%";
     resize();
     hudHoverNode = null;
-    toast("HUD Layout & Zoom zurückgesetzt.", "ok", 2000);
+    toast("HUD layout & zoom reset.", "ok", 2000);
   });
 
   // Watch for theme changes (Dark <-> Light) to re-render canvas immediately
@@ -2537,13 +2568,25 @@ function renderHudTooltip(node) {
       hudTooltipRow("Category", ep.cat.toUpperCase()),
       hudTooltipRow("Total Ingress", `${fmtInt(reqs)} reqs`),
       hudTooltipRow("Target Route", ep.backend),
-      el("div", { class: "small faint", style: { marginTop: ".4rem" }, text: "Klicken: Test-Request senden · Ziehen: Verschieben" }),
+      el("div", { class: "small faint", style: { marginTop: ".4rem" }, text: "Click: Send test request · Drag: Move" }),
     );
     return frag;
   }
 
   if (node.kind === "target") {
     const tgt = node.data;
+    if (tgt.id === "gpu" && !tgt.isGpuNode) {
+      const ov = cache.overview || {};
+      frag.append(
+        el("strong", { text: tgt.title }),
+        hudTooltipRow("Runtime", tgt.sub),
+        hudTooltipRow("Status", "Healthy"),
+        hudTooltipRow("Listen Port", `:${ov.port || 3000}`, "tt-val mono small"),
+        hudTooltipRow("Uptime", fmtUptime(ov.uptime_seconds)),
+        el("div", { class: "small faint", style: { marginTop: ".4rem" }, text: "Drag to move" }),
+      );
+      return frag;
+    }
     if (tgt.isGpuNode) {
       const gpu = hudGpuData?.gpu || {};
       frag.append(
@@ -2552,7 +2595,7 @@ function renderHudTooltip(node) {
         hudTooltipRow("VRAM Allocation", gpu.used_mb ? (gpu.used_mb / 1024).toFixed(1) + " / " + (gpu.total_mb / 1024).toFixed(1) + " GB" : "—"),
         hudTooltipRow("Memory Guard", gpu.mem_percent ? gpu.mem_percent.toFixed(1) + "% (Limit 85%)" : "—"),
         hudTooltipRow("Board Power", gpu.power_w != null ? gpu.power_w + " W" : "—"),
-        el("div", { class: "small faint", style: { marginTop: ".4rem" }, text: "Ziehen zum Verschieben" }),
+        el("div", { class: "small faint", style: { marginTop: ".4rem" }, text: "Drag to move" }),
       );
       return frag;
     }
@@ -2565,7 +2608,7 @@ function renderHudTooltip(node) {
           n.gpu_name || n.provider || "GPU",
           n.gpu_percent != null ? "GPU " + n.gpu_percent.toFixed(0) + "%" : (n.vram_percent != null ? "KV " + n.vram_percent + "%" : "active"),
         )),
-        el("div", { class: "small faint", style: { marginTop: ".4rem" }, text: "Ziehen zum Verschieben" }),
+        el("div", { class: "small faint", style: { marginTop: ".4rem" }, text: "Drag to move" }),
       );
       return frag;
     }
@@ -2583,7 +2626,7 @@ function renderHudTooltip(node) {
       activeSpec?.device ? hudTooltipRow("Device", activeSpec.device) : null,
       hudTooltipRow("Health", status.label),
       hudTooltipRow("Endpoint URL", status.endpointUrl, "tt-val mono small"),
-      el("div", { class: "small faint", style: { marginTop: ".4rem" }, text: "Ziehen zum Verschieben" }),
+      el("div", { class: "small faint", style: { marginTop: ".4rem" }, text: "Drag to move" }),
     );
     return frag;
   }
@@ -2596,12 +2639,46 @@ function renderHudTooltip(node) {
       hudTooltipRow("Routed Total", `${fmtInt(ov.metrics?.requests_total || 0)} requests`),
       hudTooltipRow("Active Upstreams", `${ov.registry?.serving ?? 0} nodes`),
       hudTooltipRow("Uptime", fmtUptime(ov.uptime_seconds)),
-      el("div", { class: "small faint", style: { marginTop: ".4rem" }, text: "Ziehen zum Verschieben" }),
+      el("div", { class: "small faint", style: { marginTop: ".4rem" }, text: "Drag to move" }),
     );
     return frag;
   }
 
   return frag;
+}
+
+function hudResolveModel(role, capabilityKeys = [], fallback = "default", { preferAdvertised = false } = {}) {
+  const am = cache.activeModels || {};
+  const models = Array.isArray(cache.models) ? cache.models : [];
+  if (preferAdvertised) {
+    if (am.cascade_model) return am.cascade_model;
+    const adv = models.find((m) => m.advertised_identity === true && m.id);
+    if (adv) return adv.id;
+    if (cache.overview?.cascade_model) return cache.overview.cascade_model;
+  }
+  const activeEntry = am.roles?.[role] || am[role];
+  if (activeEntry && activeEntry.model) return activeEntry.model;
+
+  const nodes = cache.upstreams?.nodes || [];
+  const activeNode = nodes.find((n) => n.role === role && n.active !== false && n.healthy !== false && n.model)
+    || nodes.find((n) => n.role === role && n.active !== false && n.model)
+    || nodes.find((n) => n.role === role && n.model);
+  if (activeNode) return activeNode.model;
+
+  if (hudHostModels) {
+    const slotKey = role === "auxiliary" ? "aux" : role === "embeddings" ? "embedding" : role === "rerank" ? "reranker" : role;
+    const activeLocal = (hudHostModels[slotKey] || []).find((m) => m.active);
+    if (activeLocal?.model_name || activeLocal?.slot) return activeLocal.model_name || activeLocal.slot;
+  }
+
+  if (capabilityKeys.length && models.length) {
+    const capHit = models.find((m) => m.id && capabilityKeys.some((k) => m.capabilities?.[k] === true));
+    if (capHit) return capHit.id;
+  }
+  if (role === "main") return am.cascade_model || cache.overview?.cascade_model || cache.overview?.main_model || models[0]?.id || fallback;
+  if (role === "auxiliary") return cache.overview?.small_model || am.cascade_model || cache.overview?.cascade_model || fallback;
+  if (role === "extraction" || role === "ocr") return cache.overview?.ocr_model || am.cascade_model || cache.overview?.cascade_model || fallback;
+  return fallback;
 }
 
 /* --- Real Request Execution ---------------------------------------------- */
@@ -2625,11 +2702,11 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
   if (statusEl) {
     clear(statusEl).append(
       el("span", { class: "state loading", style: { padding: "0" } }, [
-        "Sende Request an ", el("code", { text: ep.path }), ` (${tgt.title})…`,
+        "Sending request to ", el("code", { text: ep.path }), ` (${tgt.title})…`,
       ]),
     );
   }
-  if (metaEl) metaEl.textContent = "In Bearbeitung…";
+  if (metaEl) metaEl.textContent = "In progress…";
 
   const pulse = createHudPulse(ep.id, tgt.id);
 
@@ -2652,7 +2729,7 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
 
     if (ep.id === "messages") {
       targetUrl = "/v1/messages";
-      const model = (cache.overview && cache.overview.cascade_model) || "claude-netai-hybrid";
+      const model = hudResolveModel("main", ["chat"], "default", { preferAdvertised: true });
       fetchBody = JSON.stringify({
         model,
         max_tokens: 64,
@@ -2661,32 +2738,37 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
       routeLabelFallback = "Anthropic Messages (/v1/messages)";
     } else if (ep.id === "speech") {
       targetUrl = "/v1/audio/speech";
-      const ttsInput = (prompt === "Say only ping" ? "Ping, OmniVoice ist bereit." : prompt);
-      fetchBody = JSON.stringify({ model: "omnivoice", input: ttsInput, response_format: "wav" });
+      const model = hudResolveModel("speech", ["tts"], "tts-1");
+      const ttsInput = (prompt === "Say only ping" ? "Ping, speech pipeline is ready." : prompt);
+      fetchBody = JSON.stringify({ model, input: ttsInput, response_format: "wav" });
       isAudio = true;
-      routeLabelFallback = "OmniVoice (TTS)";
+      routeLabelFallback = `Speech (${model})`;
     } else if (ep.id === "stt" || ep.id === "diarize") {
       const wavResp = await fetch(API.u("/web/test-ping.wav"), { credentials: "same-origin", signal: ctrl.signal });
-      if (!wavResp.ok) throw new Error("test-ping.wav konnte nicht geladen werden");
+      if (!wavResp.ok) throw new Error("Could not load test-ping.wav");
       const wavBlob = await wavResp.blob();
+      const model = hudResolveModel("transcription", ep.id === "diarize" ? ["diarization", "stt"] : ["stt"], "whisper-1");
       const fd = new FormData();
       fd.append("file", wavBlob, "test-ping.wav");
-      fd.append("model", "parakeet-tdt-0.6b-v3");
+      fd.append("model", model);
       targetUrl = ep.id === "stt" ? "/v1/audio/transcriptions" : "/v1/audio/diarize";
       headers = revealedServiceKey ? { "x-api-key": revealedServiceKey } : {}; // let browser set multipart/form-data boundary
       fetchBody = fd;
-      routeLabelFallback = ep.id === "stt" ? "Parakeet TDT (STT)" : "Parakeet TDT (Diarize)";
+      routeLabelFallback = ep.id === "stt" ? `Transcription (${model})` : `Diarization (${model})`;
     } else if (ep.id === "embeddings") {
       targetUrl = "/v1/embeddings";
-      fetchBody = JSON.stringify({ model: "bge-m3", input: prompt });
-      routeLabelFallback = "Embeddings (bge-m3)";
+      const model = hudResolveModel("embeddings", ["embeddings"], "text-embedding-3-small");
+      fetchBody = JSON.stringify({ model, input: prompt });
+      routeLabelFallback = `Embeddings (${model})`;
     } else if (ep.id === "rerank") {
       targetUrl = "/v1/rerank";
-      fetchBody = JSON.stringify({ model: "bge-reranker-v2-m3", query: prompt, documents: ["ping test document", "unrelated text"] });
-      routeLabelFallback = "Reranker (bge-reranker-v2-m3)";
+      const model = hudResolveModel("rerank", ["rerank"], "rerank-1");
+      fetchBody = JSON.stringify({ model, query: prompt, documents: ["ping test document", "unrelated text"] });
+      routeLabelFallback = `Reranker (${model})`;
     } else if (ep.id === "extract") {
       targetUrl = "/web/extraction/v1/chat/completions";
-      fetchBody = JSON.stringify({ model: "netai-hybrid", messages: [{ role: "user", content: prompt }], max_tokens: 24, temperature: 0 });
+      const model = hudResolveModel("extraction", ["ocr", "chat"], "default", { preferAdvertised: true });
+      fetchBody = JSON.stringify({ model, messages: [{ role: "user", content: prompt }], max_tokens: 24, temperature: 0 });
       routeLabelFallback = "Extraction Pool (/extraction/v1)";
     } else if (ep.id === "models") {
       targetUrl = "/v1/models";
@@ -2694,7 +2776,9 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
       routeLabelFallback = "Gateway Catalog (/v1/models)";
     } else {
       targetUrl = "/v1/chat/completions";
-      const model = (cache.overview && cache.overview.cascade_model) || "netai-hybrid";
+      const model = targetId === "aux"
+        ? hudResolveModel("auxiliary", ["chat"], "default")
+        : hudResolveModel("main", ["chat"], "default", { preferAdvertised: true });
       fetchBody = JSON.stringify({ model, messages: [{ role: "user", content: prompt }], max_tokens: 24, temperature: 0 });
     }
 
@@ -2737,7 +2821,7 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
       }
       if (metaEl) metaEl.textContent = new Date().toLocaleTimeString();
       finishHudPulseWithResponse(pulse, tgt.id, ep.id, true);
-      toast(`OmniVoice Audio empfangen (${latencyMs} ms)`, "ok", 3500);
+      toast(`Audio received (${latencyMs} ms)`, "ok", 3500);
       return;
     }
 
@@ -2757,11 +2841,11 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
       } else if (typeof json?.text === "string") {
         answer = json.text.trim();
       } else if (Array.isArray(json?.speakers)) {
-        answer = `${json.num_speakers ?? json.speakers.length} Sprecher (${json.speakers.join(", ")}) · ${json.duration ?? "?"}s`;
+        answer = `${json.num_speakers ?? json.speakers.length} speaker(s) (${json.speakers.join(", ")}) · ${json.duration ?? "?"}s`;
       } else if (Array.isArray(json?.results)) {
-        answer = `Top-Score: ${Number(json.results[0]?.relevance_score ?? 0).toFixed(4)} (${json.results.length} Docs)`;
+        answer = `Top-Score: ${Number(json.results[0]?.relevance_score ?? 0).toFixed(4)} (${json.results.length} docs)`;
       } else if (json?.data && Array.isArray(json.data)) {
-        answer = json.data[0]?.embedding ? `Vektor (${json.data[0].embedding.length}d)` : `${json.data.length} Modelle`;
+        answer = json.data[0]?.embedding ? `Vector (${json.data[0].embedding.length}d)` : `${json.data.length} models`;
       } else if (text) {
         answer = text.slice(0, 100);
       } else {
@@ -2775,14 +2859,14 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
           el("span", { style: { color: "var(--accent)", fontWeight: "600" }, text: actualRoute }),
           " · ",
           el("strong", { text: `${latencyMs} ms` }),
-          " · Antwort: ",
+          " · Reply: ",
           el("span", { style: { color: "var(--text)", fontWeight: "bold" }, text: `"${answer}"` }),
         );
       }
       if (metaEl) metaEl.textContent = new Date().toLocaleTimeString();
 
       finishHudPulseWithResponse(pulse, tgt.id, ep.id, true);
-      toast(`Anfrage erfolgreich (${latencyMs} ms): "${answer}"`, "ok", 3500);
+      toast(`Request succeeded (${latencyMs} ms): "${answer}"`, "ok", 3500);
     } else {
       const errDetail = extractError(json, text) || `HTTP ${resp.status}`;
       if (statusEl) {
@@ -2794,21 +2878,21 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
       }
       if (metaEl) metaEl.textContent = new Date().toLocaleTimeString();
       finishHudPulseWithResponse(pulse, tgt.id, ep.id, false);
-      toast(`Fehler HTTP ${resp.status}: ${errDetail}`, "err", 5000);
+      toast(`HTTP ${resp.status} error: ${errDetail}`, "err", 5000);
     }
   } catch (err) {
     latencyMs = Math.round(performance.now() - t0);
     const msg = err && err.name === "AbortError" ? `timed out after ${HUD_PING_TIMEOUT_MS} ms` : (err?.message || String(err));
     if (statusEl) {
       clear(statusEl).append(
-        el("strong", { style: { color: "var(--error)" }, text: "🔴 Netzwerkfehler" }),
+        el("strong", { style: { color: "var(--error)" }, text: "🔴 Network error" }),
         ` (${latencyMs} ms): `,
         el("code", { text: msg }),
       );
     }
     if (metaEl) metaEl.textContent = new Date().toLocaleTimeString();
     finishHudPulseWithResponse(pulse, tgt.id, ep.id, false);
-    toast(`Netzwerkfehler: ${msg}`, "err", 5000);
+    toast(`Network error: ${msg}`, "err", 5000);
   } finally {
     clearTimeout(abortTimer);
   }
@@ -2854,13 +2938,24 @@ function triggerHudPulse(endpointId, targetId) {
   }, 240);
 }
 
+function cssVar(name, fallback) {
+  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  return v || fallback;
+}
+
 function startHudAnimationLoop() {
+  if (activeView !== "hud" || $("#auth-gate")?.hidden === false || document.hidden) {
+    stopHudAnimationLoop();
+    return;
+  }
   if (hudAnimationId) return;
 
   function frame() {
-    if (activeView === "hud" && $("#auth-gate")?.hidden !== false && !document.hidden) {
-      drawHudCanvas();
+    if (activeView !== "hud" || $("#auth-gate")?.hidden === false || document.hidden) {
+      hudAnimationId = null;
+      return;
     }
+    drawHudCanvas();
     hudAnimationId = requestAnimationFrame(frame);
   }
   hudAnimationId = requestAnimationFrame(frame);
@@ -2874,6 +2969,11 @@ function drawHudCanvas() {
   const w = canvas.width / dpr;
   const h = canvas.height / dpr;
   const isLight = document.documentElement.getAttribute("data-theme") === "light";
+  const theme = {
+    accent: cssVar("--accent", isLight ? "#0f766e" : "#2dd4bf"),
+    fontSans: cssVar("--font-sans", "sans-serif"),
+    fontMono: cssVar("--font-mono", "monospace"),
+  };
 
   ctx.save();
   ctx.scale(dpr, dpr);
@@ -2917,11 +3017,11 @@ function drawHudCanvas() {
     ctx.restore();
   }
 
-  // Hardware bus line: from netai-hybrid & netai-aux to Arc Pro B50 GPU
+  // Hardware bus line: from main & aux models to local GPU when host engine GPU is active
   const hybridPos = hudNodePositions.targets["main"];
   const auxPos = hudNodePositions.targets["aux"];
   const gpuPos = hudNodePositions.targets["gpu"];
-  if (hybridPos && gpuPos && auxPos) {
+  if (HUD_TARGETS[2].isGpuNode && hybridPos && gpuPos && auxPos) {
     ctx.save();
     ctx.beginPath();
     ctx.moveTo(hybridPos.x - 30, hybridPos.y + (hybridPos.h / 2));
@@ -3037,9 +3137,9 @@ function drawHudCanvas() {
   });
 
   renderHudParticles(ctx, isLight);
-  renderHudEndpoints(ctx, isLight);
-  renderHudCenterCore(ctx, isLight);
-  renderHudTargets(ctx, isLight);
+  renderHudEndpoints(ctx, isLight, theme);
+  renderHudCenterCore(ctx, isLight, theme);
+  renderHudTargets(ctx, isLight, theme);
 
   ctx.restore(); // restore zoom & pan
   ctx.restore(); // restore dpr
@@ -3089,7 +3189,7 @@ function renderHudParticles(ctx, isLight) {
           p.stage = "waiting_network";
           hudFlashTimers[p.targetId] = { time: now, color: isLight ? "rgba(2, 132, 199, 0.95)" : "rgba(0, 229, 255, 0.95)" };
         }
-        if (tgtPos.data.onGpu) {
+        if (tgtPos.data.onGpu && HUD_TARGETS[2].isGpuNode) {
           hudFlashTimers["gpu"] = { time: now, color: isLight ? "rgba(2, 132, 199, 0.75)" : "rgba(0, 229, 255, 0.75)" };
         }
       }
@@ -3153,7 +3253,7 @@ function renderHudParticles(ctx, isLight) {
   }
 }
 
-function renderHudEndpoints(ctx, isLight) {
+function renderHudEndpoints(ctx, isLight, theme) {
   const now = Date.now();
   HUD_ENDPOINTS.forEach((ep) => {
     const pos = hudNodePositions.endpoints[ep.id];
@@ -3191,7 +3291,7 @@ function renderHudEndpoints(ctx, isLight) {
     ctx.strokeStyle = isFlashing
       ? "#ffffff"
       : isHovered
-      ? (isLight ? "#2563eb" : "var(--accent, #6366f1)")
+      ? (isLight ? "#2563eb" : theme.accent)
       : (isLight ? "rgba(203, 213, 225, 0.85)" : "rgba(148, 163, 184, 0.22)");
     ctx.lineWidth = isHovered ? 1.8 : 1;
     ctx.stroke();
@@ -3202,13 +3302,13 @@ function renderHudEndpoints(ctx, isLight) {
     ctx.fillStyle = mColor;
     ctx.fill();
 
-    ctx.font = "bold 8.5px var(--font-mono, monospace)";
+    ctx.font = `bold 8.5px ${theme.fontMono}`;
     ctx.fillStyle = "#ffffff";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(ep.method, x + 25, y + 17);
 
-    ctx.font = "600 11px var(--font-sans, sans-serif)";
+    ctx.font = `600 11px ${theme.fontSans}`;
     ctx.fillStyle = isFlashing ? "#ffffff" : isLight ? "#0f172a" : "#f1f5f9";
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
@@ -3216,14 +3316,14 @@ function renderHudEndpoints(ctx, isLight) {
 
     ctx.beginPath();
     ctx.arc(x + pos.w - 11, y + 17, 3.2, 0, Math.PI * 2);
-    ctx.fillStyle = isFlashing ? "#ffffff" : isLight ? "#2563eb" : "var(--accent, #38bdf8)";
+    ctx.fillStyle = isFlashing ? "#ffffff" : isLight ? "#2563eb" : theme.accent;
     ctx.fill();
 
     ctx.restore();
   });
 }
 
-function renderHudCenterCore(ctx, isLight) {
+function renderHudCenterCore(ctx, isLight, theme) {
   const c = hudNodePositions.center;
   if (!c || !c.x) return;
 
@@ -3288,20 +3388,20 @@ function renderHudCenterCore(ctx, isLight) {
   ctx.font = "16px sans-serif";
   ctx.fillText("⚡", c.x, c.y - 16);
 
-  ctx.font = "bold 11.5px var(--font-sans, sans-serif)";
+  ctx.font = `bold 11.5px ${theme.fontSans}`;
   ctx.fillStyle = "#ffffff";
   ctx.fillText("Cascade LLM", c.x, c.y - 1);
 
   const backendActive = hudGpuData?.gpu?.inference_activity?.active_requests ?? hudGpuData?.loads?.["netai-ovms"]?.busy ?? 0;
   const activeCount = Math.max(hudPulses.length, backendActive);
-  ctx.font = "bold 9.5px var(--font-mono, monospace)";
+  ctx.font = `bold 9.5px ${theme.fontMono}`;
   ctx.fillStyle = activeCount > 0 ? "#38bdf8" : "#cbd5e1";
-  ctx.fillText(activeCount + " aktiv", c.x, c.y + 15);
+  ctx.fillText(activeCount + " active", c.x, c.y + 15);
 
   ctx.restore();
 }
 
-function renderHudTargets(ctx, isLight) {
+function renderHudTargets(ctx, isLight, theme) {
   const now = Date.now();
   HUD_TARGETS.forEach((tgt) => {
     const pos = hudNodePositions.targets[tgt.id];
@@ -3343,7 +3443,7 @@ function renderHudTargets(ctx, isLight) {
     ctx.strokeStyle = isFlashing
       ? "#ffffff"
       : isHovered
-      ? (isLight ? "#2563eb" : "var(--accent, #6366f1)")
+      ? (isLight ? "#2563eb" : theme.accent)
       : tgt.isGpuNode
       ? (isLight ? "rgba(59, 130, 246, 0.5)" : "rgba(56, 189, 248, 0.4)")
       : (isLight ? "rgba(203, 213, 225, 0.85)" : "rgba(148, 163, 184, 0.22)");
@@ -3355,8 +3455,9 @@ function renderHudTargets(ctx, isLight) {
     else if (tgt.type === "gpu") bColor = "#0284c7";
     else if (tgt.type === "provider") bColor = "#b45309";
     else if (tgt.type === "fleet") bColor = "#047857";
+    else if (tgt.id === "gpu") bColor = "#0f766e";
 
-    ctx.font = "bold 7.5px var(--font-sans, sans-serif)";
+    ctx.font = `bold 7.5px ${theme.fontSans}`;
     const badgeW = Math.max(66, Math.ceil(ctx.measureText(tgt.badge).width) + 12);
     ctx.beginPath();
     roundRect(ctx, x + 7, y + 6, badgeW, 14, 3);
@@ -3372,7 +3473,7 @@ function renderHudTargets(ctx, isLight) {
     if (tgt.isGpuNode) {
       const gpu = hudGpuData?.gpu || {};
       const util = gpu.percent != null ? gpu.percent.toFixed(0) + "%" : "—";
-      ctx.font = "bold 8.5px var(--font-mono, monospace)";
+      ctx.font = `bold 8.5px ${theme.fontMono}`;
       ctx.fillStyle = isLight ? "#0284c7" : "#38bdf8";
       ctx.textAlign = "right";
       ctx.fillText("GPU " + util + " · " + (gpu.power_w != null ? gpu.power_w + "W" : "—"), x + pos.w - 20, y + 13);
@@ -3380,8 +3481,8 @@ function renderHudTargets(ctx, isLight) {
       const fNodes = hudFleetTelemetry?.nodes || [];
       if (fNodes.length > 0) {
         const first = fNodes[0];
-        const fTxt = first.gpu_percent != null ? `GPU ${first.gpu_percent.toFixed(0)}%` : (first.vram_percent != null ? `KV ${first.vram_percent}%` : `${fNodes.length} aktiv`);
-        ctx.font = "bold 8.5px var(--font-mono, monospace)";
+        const fTxt = first.gpu_percent != null ? `GPU ${first.gpu_percent.toFixed(0)}%` : (first.vram_percent != null ? `KV ${first.vram_percent}%` : `${fNodes.length} active`);
+        ctx.font = `bold 8.5px ${theme.fontMono}`;
         ctx.fillStyle = isLight ? "#059669" : "#10b981";
         ctx.textAlign = "right";
         ctx.fillText(fTxt, x + pos.w - 20, y + 13);
@@ -3402,7 +3503,7 @@ function renderHudTargets(ctx, isLight) {
     ctx.fill();
 
     // Title
-    ctx.font = "bold 10.5px var(--font-sans, sans-serif)";
+    ctx.font = `bold 10.5px ${theme.fontSans}`;
     ctx.fillStyle = isFlashing ? "#ffffff" : isLight ? "#0f172a" : "#f8fafc";
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
@@ -3416,7 +3517,7 @@ function renderHudTargets(ctx, isLight) {
       const wBar = 78;
       const barX = x + 106;
 
-      // 1) Load VU-Meter (Mischpult dB-VU Stil: Grün -> Gelb -> Rot, 15 Segmente)
+      // 1) Load VU-Meter (Console dB-VU style: green -> yellow -> red, 15 segments)
       const vuY = y + 21;
       const segCount = 15;
       const gap = 1.5;
@@ -3450,12 +3551,12 @@ function renderHudTargets(ctx, isLight) {
       roundRect(ctx, barX, memY, Math.round(wBar * (memPct / 100)), 5, 2.5);
       ctx.fill();
 
-      ctx.font = "8px var(--font-mono, monospace)";
+      ctx.font = `8px ${theme.fontMono}`;
       ctx.fillStyle = isLight ? "#475569" : "#94a3b8";
       ctx.textAlign = "left";
       ctx.fillText("VRAM " + memPct.toFixed(0) + "%", barX, y + 41);
     } else {
-      ctx.font = "9px var(--font-mono, monospace)";
+      ctx.font = `9px ${theme.fontMono}`;
       ctx.fillStyle = isFlashing ? "#e2e8f0" : isLight ? "#475569" : "#94a3b8";
       ctx.fillText(tgt.sub, x + 7, y + 38);
     }
@@ -3487,12 +3588,16 @@ async function refreshHud() {
     try { ov = cache.overview = await api("/web/api/overview"); applyOverviewVisibility(ov); } catch {}
   }
 
-  const calls = [api("/web/api/overview")];
+  const calls = [
+    api("/web/api/overview"),
+    api("/web/api/active-models"),
+    api("/web/api/models"),
+  ];
   const engineOn = hasHostEngine();
   const provOn = hasProvisioner();
   const canQueryUpstreams = authState.authenticated || !isAdminAuthConfigured();
   if (canQueryUpstreams) {
-    calls.push(api("/web/api/v1/admin/upstreams"));
+    calls.push(fetchUpstreams({ force: true }));
   }
   if (engineOn) {
     calls.push(
@@ -3507,6 +3612,8 @@ async function refreshHud() {
   const settled = await Promise.allSettled(calls);
   let idx = 0;
   const ovR = settled[idx++];
+  const amR = settled[idx++];
+  const mmR = settled[idx++];
   const upR = canQueryUpstreams ? settled[idx++] : null;
   const gpuR = engineOn ? settled[idx++] : null;
   const engR = engineOn ? settled[idx++] : null;
@@ -3517,6 +3624,12 @@ async function refreshHud() {
     ov = cache.overview = ovR.value;
     applyOverviewVisibility(ov);
   }
+  if (amR && amR.status === "fulfilled") {
+    cache.activeModels = amR.value;
+  }
+  if (mmR && mmR.status === "fulfilled") {
+    cache.models = (mmR.value && mmR.value.data) || [];
+  }
   if (upR && upR.status === "fulfilled") {
     cache.upstreams = upR.value;
   }
@@ -3525,36 +3638,61 @@ async function refreshHud() {
   const hModels = modelsR && modelsR.status === "fulfilled" ? (hudHostModels = cache.hostModels = modelsR.value) : (hudHostModels || {});
   if (fleetR && fleetR.status === "fulfilled") hudFleetTelemetry = fleetR.value;
 
+  const amRoles = cache.activeModels?.roles || {};
+  const amMain = amRoles.main || cache.activeModels?.main;
+  const amAux = amRoles.auxiliary || cache.activeModels?.auxiliary;
   const activeMain = (hModels?.main || []).find((m) => m.active);
   if (activeMain) {
-    HUD_TARGETS[0].title = activeMain.slot || "netai-hybrid";
+    HUD_TARGETS[0].title = activeMain.slot || amMain?.model || "main";
     HUD_TARGETS[0].sub = activeMain.model_name || activeMain.profile;
-    const optMain = $("#hud-sim-route option[value='chat-main']");
-    if (optMain) optMain.textContent = `Chat → ${HUD_TARGETS[0].title} (${HUD_TARGETS[0].sub})`;
-  } else if (!engineOn) {
-    HUD_TARGETS[0].title = ov.cascade_model || "main";
-    HUD_TARGETS[0].sub = ov.main_model || "Main LLM";
+  } else {
+    HUD_TARGETS[0].title = amMain?.model || ov.cascade_model || "Main LLM";
+    HUD_TARGETS[0].sub = (!ov.standalone && ov.main_model) ? ov.main_model : (amMain?.active ? "Active" : amMain?.endpoint ? "Configured" : "Not configured");
   }
   const activeAux = (hModels?.aux || []).find((m) => m.active);
   if (activeAux) {
-    HUD_TARGETS[1].title = activeAux.slot || "netai-aux";
+    HUD_TARGETS[1].title = activeAux.slot || amAux?.model || "auxiliary";
     HUD_TARGETS[1].sub = activeAux.model_name || activeAux.profile;
-    const optAux = $("#hud-sim-route option[value='chat-aux']");
-    if (optAux) optAux.textContent = `Chat/Aux → ${HUD_TARGETS[1].title} (${HUD_TARGETS[1].sub})`;
-  } else if (!engineOn) {
-    HUD_TARGETS[1].title = "auxiliary";
-    HUD_TARGETS[1].sub = ov.small_model || "Aux LLM";
+  } else {
+    HUD_TARGETS[1].title = amAux?.model || "Auxiliary LLM";
+    HUD_TARGETS[1].sub = (!ov.standalone && ov.small_model) ? ov.small_model : (amAux?.active ? "Active" : amAux?.endpoint ? "Configured" : "Not configured");
   }
+
   const activeEmb = (hModels?.embedding || []).find((m) => m.active);
   if (activeEmb) {
     HUD_TARGETS[3].sub = `${activeEmb.model_name || activeEmb.slot} (${activeEmb.device || "CPU"})`;
+  } else {
+    const embModel = hudResolveModel("embeddings", ["embeddings"], "");
+    const rerankModel = hudResolveModel("rerank", ["rerank"], "");
+    HUD_TARGETS[3].sub = [embModel, rerankModel].filter(Boolean).join(" · ") || "Vectors";
   }
+
+  const ttsModel = hudResolveModel("speech", ["tts"], "");
+  const sttModel = hudResolveModel("transcription", ["stt", "diarization"], "");
+  HUD_TARGETS[4].sub = [ttsModel && `TTS: ${ttsModel}`, sttModel && `STT: ${sttModel}`].filter(Boolean).join(" · ") || "TTS & STT";
+
+  const ocrModel = hudResolveModel("extraction", ["ocr"], "") || hudResolveModel("ocr", ["ocr"], "");
+  HUD_TARGETS[5].sub = ocrModel || "Document / Extraction";
+
+  const setSimOpt = (val, text) => {
+    const opt = $(`#hud-sim-route option[value='${val}']`);
+    if (opt) opt.textContent = text;
+  };
+  setSimOpt("chat-main", `Chat → ${HUD_TARGETS[0].title}`);
+  setSimOpt("chat-aux", `Chat/Vision → ${HUD_TARGETS[1].title}`);
+  setSimOpt("messages-main", `Anthropic /v1/messages → ${hudResolveModel("main", ["chat"], "Main", { preferAdvertised: true })}`);
+  setSimOpt("speech-voice", `Text-to-Speech → ${ttsModel || "Speech"}`);
+  setSimOpt("stt-voice", `Transcriptions (STT) → ${sttModel || "Transcription"}`);
+  setSimOpt("diarize-voice", `Diarization → ${sttModel || "Transcription"}`);
+  setSimOpt("embeddings-embeddings", `Embeddings → ${hudResolveModel("embeddings", ["embeddings"], "Embeddings")}`);
+  setSimOpt("rerank-embeddings", `Reranker → ${hudResolveModel("rerank", ["rerank"], "Rerank")}`);
+  setSimOpt("extract-ocr", `Knowledge Extract → ${ocrModel || "Extraction Pool"}`);
 
   const fNodes = hudFleetTelemetry?.nodes || [];
   if (!provOn) {
     HUD_TARGETS[7].sub = "Standalone (no provisioner)";
   } else if (fNodes.length > 0) {
-    HUD_TARGETS[7].sub = fNodes.map((n) => `${n.gpu_name || n.provider}: ${n.gpu_percent != null ? n.gpu_percent.toFixed(0) + "%" : "aktiv"}`).join(", ").slice(0, 30);
+    HUD_TARGETS[7].sub = fNodes.map((n) => `${n.gpu_name || n.provider}: ${n.gpu_percent != null ? n.gpu_percent.toFixed(0) + "%" : "active"}`).join(", ").slice(0, 30);
   } else {
     HUD_TARGETS[7].sub = "Provisioner Pool (standby)";
   }
@@ -3571,20 +3709,36 @@ async function refreshHud() {
   const gpuObj = gpu.gpu || {};
   const gpuTitle = $("#hud-stat-gpu")?.previousElementSibling;
   if (!engineOn) {
+    HUD_TARGETS[2].isGpuNode = false;
+    HUD_TARGETS[2].type = "service";
+    HUD_TARGETS[2].badge = "RUNTIME";
     HUD_TARGETS[2].title = "Gateway Core";
-    HUD_TARGETS[2].sub = "Standalone Rust Runtime";
+    HUD_TARGETS[2].sub = ov.standalone ? "Standalone Rust Runtime" : "Cascade Rust Runtime";
+    if (hudNodePositions.targets["gpu"]) hudNodePositions.targets["gpu"].h = 40;
     if (gpuTitle) gpuTitle.textContent = "Gateway Uptime";
     $("#hud-stat-gpu").textContent = fmtUptime(ov.uptime_seconds);
     $("#hud-stat-gpu-sub").textContent = `Port :${ov.port || 3000} · ${ov.standalone ? "Standalone Mode" : "Host telemetry off"}`;
   } else if (gpuObj.mem_percent != null) {
-    if (gpuTitle) gpuTitle.textContent = "Local Intel Arc GPU";
+    HUD_TARGETS[2].isGpuNode = true;
+    HUD_TARGETS[2].type = "gpu";
+    HUD_TARGETS[2].badge = "HARDWARE GPU";
+    HUD_TARGETS[2].title = gpuObj.device || "Local Hardware GPU";
+    HUD_TARGETS[2].sub = `${(gpuObj.total_mb / 1024).toFixed(0)} GB VRAM`;
+    if (hudNodePositions.targets["gpu"]) hudNodePositions.targets["gpu"].h = 48;
+    if (gpuTitle) gpuTitle.textContent = "Local Hardware GPU";
     const utilStr = gpuObj.percent != null ? `${gpuObj.percent.toFixed(0)}% Load · ` : "";
     $("#hud-stat-gpu").textContent = `${utilStr}${gpuObj.mem_percent.toFixed(1)}% VRAM`;
-    $("#hud-stat-gpu-sub").textContent = `${(gpuObj.used_mb / 1024).toFixed(1)} / ${(gpuObj.total_mb / 1024).toFixed(1)} GB · ${gpuObj.power_w ?? "—"}W (${gpuObj.device || "Arc Pro B50"})`;
+    $("#hud-stat-gpu-sub").textContent = `${(gpuObj.used_mb / 1024).toFixed(1)} / ${(gpuObj.total_mb / 1024).toFixed(1)} GB · ${gpuObj.power_w ?? "—"}W (${gpuObj.device || "Local GPU"})`;
   } else {
-    if (gpuTitle) gpuTitle.textContent = "Local Intel Arc GPU";
+    HUD_TARGETS[2].isGpuNode = true;
+    HUD_TARGETS[2].type = "gpu";
+    HUD_TARGETS[2].badge = "HARDWARE GPU";
+    HUD_TARGETS[2].title = "Local Hardware GPU";
+    HUD_TARGETS[2].sub = "Telemetry pending";
+    if (hudNodePositions.targets["gpu"]) hudNodePositions.targets["gpu"].h = 48;
+    if (gpuTitle) gpuTitle.textContent = "Local Hardware GPU";
     $("#hud-stat-gpu").textContent = "—";
-    $("#hud-stat-gpu-sub").textContent = "Arc Pro B50 (Xe2)";
+    $("#hud-stat-gpu-sub").textContent = "Host Engine telemetry pending";
   }
 
   const nodesCount = ov.registry?.nodes ?? 0;
@@ -3628,9 +3782,11 @@ async function refreshHud() {
 async function refreshBackends() {
   const sum = $("#bk-summary"), host = $("#bk-table"), defs = $("#bk-defaults");
   loading(sum, "Loading registry");
+  loading(host, "Loading registry");
+  loading(defs, "Loading defaults");
   let d;
-  try { d = cache.upstreams = await api("/web/api/v1/admin/upstreams"); }
-  catch (e) { errorState(sum, e); loading(host, "Registry"); errorState(host, e); return; }
+  try { d = await fetchUpstreams({ force: true }); }
+  catch (e) { errorState(sum, e); errorState(host, e); errorState(defs, e); return; }
 
   $("#cnt-backends").textContent = (d.nodes || []).length;
   clear(sum).append(el("dl", { class: "kv" }, [
@@ -3639,7 +3795,7 @@ async function refreshBackends() {
     el("dt", { text: "Prober" }), el("dd", { text: `every ${d.health.interval_secs}s · demote after ${d.health.failure_threshold} failures · ${d.health.timeout_secs}s timeout` }),
   ]));
   setField($("#bk-strategy"), d.strategy === "least_latency" ? "least_latency" : "round_robin");
-  updateImageStatus();
+  updateImageStatus(d);
 
   const nodes = d.nodes || [];
   if (!nodes.length) {
@@ -3775,7 +3931,7 @@ $("#bk-add-submit").addEventListener("click", async (e) => {
   const payload = {
     endpoint_url: url,
     weight: Math.max(1, Math.min(64, parseInt($("#bk-add-weight").value || "1", 10) || 1)),
-    active: true,
+    enabled: true,
   };
   const label = $("#bk-add-label").value.trim();
   const model = $("#bk-add-model").value.trim();
@@ -3862,9 +4018,9 @@ $("#img-run").addEventListener("click", async (e) => {
   }
 });
 
-async function updateImageStatus() {
+async function updateImageStatus(data) {
   try {
-    const d = await api("/web/api/v1/admin/upstreams");
+    const d = data || await fetchUpstreams();
     const nodes = (d.nodes || []).filter((n) => n.role === "image");
     const el2 = $("#img-active");
     if (!el2) return;
@@ -4217,14 +4373,24 @@ async function refreshFleet() {
     clear(provStatusHost).append(el("div", { class: "state error" }, [
       el("div", { text: "Provisioner integration unavailable" }),
       el("div", { class: "small", text: e.message }),
-      el("div", { class: "small", text: "Caddy forwards /cascade/* to the gateway, which proxies a fixed allowlist to GPU_PROVISIONER_URL. Set that variable (default http://netai-gpu-provisioner:8091) if it has moved." }),
+      el("div", { class: "small", text: "The gateway proxies a fixed allowlist to GPU_PROVISIONER_URL. Verify that variable if the provisioner has moved." }),
     ]));
-    ["fl-instances", "fl-nodes", "fl-budget", "fl-providers", "fl-rules"].forEach((id) =>
-      emptyState($("#" + id), "Not available", "The gateway cannot reach the provisioner."));
+    ["fl-instances", "fl-nodes", "fl-budget", "fl-providers", "fl-rules", "fl-cost-chart"].forEach((id) => {
+      const node = $("#" + id);
+      if (node) emptyState(node, "Not available", "The gateway cannot reach the provisioner.");
+    });
+    const cp = $("#fl-cost-providers");
+    if (cp) clear(cp);
     return;
   }
   if (!status.configured) {
     emptyState(provStatusHost, "Provisioner integration disabled", "GPU_PROVISIONER_URL is empty on the gateway.");
+    ["fl-instances", "fl-nodes", "fl-budget", "fl-providers", "fl-rules", "fl-cost-chart"].forEach((id) => {
+      const node = $("#" + id);
+      if (node) emptyState(node, "Not available", "Provisioner integration is disabled.");
+    });
+    const cp = $("#fl-cost-providers");
+    if (cp) clear(cp);
     return;
   }
   const h = status.health || {};
@@ -4433,12 +4599,15 @@ async function renderInstances() {
 async function renderFleetNodes() {
   const host = $("#fl-nodes");
   loading(host, "Loading inference nodes");
-  let d; try { d = await prov("inference-nodes"); } catch (e) { errorState(host, e); return; }
+  const [d, registry] = await Promise.all([
+    prov("inference-nodes").catch((e) => ({ error: e })),
+    registryNodes(),
+  ]);
+  if (d && d.error) { errorState(host, d.error); return; }
   const rows = d.nodes || [];
   $("#cnt-fleet").textContent = rows.filter((n) => n.state === "running").length;
   if (!rows.length) { emptyState(host, "No inference nodes", "Rent one in the provisioner UI, or register a hosted API on the Providers page."); return; }
 
-  const registry = cache.upstreams && cache.upstreams.nodes ? cache.upstreams.nodes : null;
   const inRegistry = (id) => (registry || []).find((n) => n.id === id);
 
   const t = el("table", {}, [el("thead", {}, [el("tr", {}, [
@@ -4703,10 +4872,9 @@ let editingProvider = null;
  * node" on a provider that was in the pool. A column that answers from a cache
  * nobody filled is worse than no column.
  */
-async function registryNodes() {
-  if (cache.upstreams) return cache.upstreams.nodes || [];
-  try { return (await api("/web/api/v1/admin/upstreams")).nodes || []; }
-  catch { return []; }
+async function registryNodes({ force = false } = {}) {
+  try { return (await fetchUpstreams({ force })).nodes || []; }
+  catch { return (cache.upstreams && cache.upstreams.nodes) || []; }
 }
 
 function actBtn(label, fn, cls) {
@@ -4734,7 +4902,7 @@ async function refreshProviders() {
     api("/web/api/providers").catch((e) => ({ error: e })),
     provOn ? prov("external-llms").catch((e) => ({ error: e })) : Promise.resolve({ entries: [] }),
     provOn ? prov("inference-nodes").catch((e) => ({ error: e })) : Promise.resolve({ nodes: [] }),
-    registryNodes(),
+    registryNodes({ force: true }),
   ]);
   // Build only when the data changed; an identical poll leaves the DOM untouched.
   const norm = (x) => (x && x.error ? { error: x.error.message } : x);
@@ -4829,6 +4997,12 @@ async function refreshProviders() {
   else rows.forEach((r) => host.append(r));
   $("#cnt-providers").textContent = gwRows.length + ((ext.entries || []).length || 0) + ((inst.nodes || []).filter((n) => n.provider === "pollinations").length || 0);
   if (provOn && typeof renderProvProviders === "function") renderProvProviders().catch(() => {});
+  else {
+    const flProvHost = $("#fl-providers");
+    if (flProvHost && flProvHost.querySelector(".state.loading")) {
+      emptyState(flProvHost, "Provisioner disabled", "Cloud GPU providers require GPU_PROVISIONER_URL.");
+    }
+  }
 }
 
 /* ---- Register an API ------------------------------------------------------ */
@@ -4838,7 +5012,7 @@ let roleCatalog = null; // gateway role_catalog: [{role, path, kinds}], from the
 
 async function loadRoleCatalog() {
   try {
-    const d = cache.upstreams || await api("/web/api/v1/admin/upstreams");
+    const d = await fetchUpstreams();
     roleCatalog = d.role_catalog || [];
   } catch (err) {
     roleCatalog = null;
@@ -5076,11 +5250,11 @@ function raSyncForm() {
   const kb = $("#ra-key-badge"), kh = $("#ra-key-hint"), ki = $("#ra-key");
   if (kb && kh && ki) {
     if (entry && entry.has_key) {
-      clear(kb).append(badge(`✓ gespeichert (…${entry.key_last4 || "set"}${entry.key_source === "env" ? " · .env" : ""})`, "ok"));
-      ki.placeholder = "Gespeicherter Key aktiv (leer lassen zum Verwenden)";
-      kh.textContent = "Ein API-Key ist bereits hinterlegt. Leer lassen, um ihn zu verwenden, oder neuen Key eingeben.";
+      clear(kb).append(badge(`✓ stored (…${entry.key_last4 || "set"}${entry.key_source === "env" ? " · .env" : ""})`, "ok"));
+      ki.placeholder = "Stored key active (leave empty to keep)";
+      kh.textContent = "An API key is already stored. Leave empty to use it, or enter a new key.";
     } else {
-      clear(kb).append(badge("kein Key", "idle"));
+      clear(kb).append(badge("no key", "idle"));
       ki.placeholder = "(empty for open endpoints)";
       kh.textContent = "Write-only. Sent to the provisioner for storage; never displayed again.";
     }
@@ -5336,6 +5510,59 @@ async function removeProvider(p) {
 /* =========================================================================
  * MODELS
  * ========================================================================= */
+function extractActiveRoles(amValue) {
+  const data = amValue || {};
+  const roleMap = new Map();
+  const order = [
+    "main", "auxiliary", "ocr", "image", "embeddings",
+    "rerank", "extraction", "transcription", "speech", "rag_worker",
+  ];
+  if (data.roles && typeof data.roles === "object" && !Array.isArray(data.roles)) {
+    for (const [k, v] of Object.entries(data.roles)) {
+      if (v && typeof v === "object") roleMap.set(v.role || k, v);
+    }
+  } else if (Array.isArray(data.roles)) {
+    for (const v of data.roles) {
+      if (v && typeof v === "object" && v.role) roleMap.set(v.role, v);
+    }
+  }
+  for (const r of order) {
+    if (!roleMap.has(r) && data[r] && typeof data[r] === "object") {
+      roleMap.set(r, data[r]);
+    }
+  }
+  for (const [k, v] of Object.entries(data)) {
+    if (k === "roles" || k === "cascade_model" || roleMap.has(k)) continue;
+    if (v && typeof v === "object" && ("active" in v || "model" in v || "endpoint" in v)) {
+      roleMap.set(v.role || k, v);
+    }
+  }
+  const entries = [];
+  for (const r of order) {
+    if (roleMap.has(r)) {
+      entries.push([r, roleMap.get(r)]);
+      roleMap.delete(r);
+    }
+  }
+  for (const [r, v] of roleMap.entries()) entries.push([r, v]);
+  return entries;
+}
+
+function modelCapabilityList(m) {
+  const caps = m && m.capabilities;
+  const out = [];
+  if (caps && typeof caps === "object" && !Array.isArray(caps)) {
+    for (const [k, v] of Object.entries(caps)) {
+      if (v === true) out.push(k);
+    }
+  } else if (Array.isArray(caps)) {
+    for (const k of caps) {
+      if (typeof k === "string" && k.trim()) out.push(k.trim());
+    }
+  }
+  return out;
+}
+
 async function refreshModels() {
   const roles = $("#md-roles"), table = $("#md-table");
   loading(roles, "Probing active models");
@@ -5349,27 +5576,31 @@ async function refreshModels() {
   const hostModels = hm && hm.status === "fulfilled" ? (cache.hostModels = hm.value) : (cache.hostModels || {});
 
   if (am.status === "fulfilled") {
+    cache.activeModels = am.value;
     const rolesHost = clear(roles);
     const t = el("table", {}, [el("thead", {}, [el("tr", {}, [
       el("th", { text: "Role" }), el("th", { text: "Model" }), el("th", { text: "Endpoint" }), el("th", { text: "Source" }), el("th", { text: "State" }),
     ])])]);
     const tb = el("tbody");
-    ["main", "auxiliary"].forEach((role) => {
-      const m = (am.value || {})[role] || {};
+    extractActiveRoles(am.value).forEach(([role, m]) => {
       let modelDisplay = m.model || "not configured";
       if ((m.source || "local") === "local" && hostModels) {
-        const list = role === "main" ? (hostModels.main || []) : (hostModels.aux || []);
+        const slotKey = role === "auxiliary" ? "aux" : role === "embeddings" ? "embedding" : role === "rerank" ? "reranker" : role;
+        const list = hostModels[slotKey] || [];
         const activeLocal = list.find((x) => x.active);
         if (activeLocal?.model_name) {
-          modelDisplay = (m.model ? m.model + " — " : "") + activeLocal.model_name;
+          modelDisplay = (m.model && m.model !== activeLocal.model_name ? m.model + " — " : "") + activeLocal.model_name;
         }
       }
+      const stateBadge = m.active
+        ? badge("reachable", "ok")
+        : ((m.endpoint || m.model) ? badge("unreachable", "err") : badge("not configured", "idle"));
       tb.append(el("tr", {}, [
         el("td", {}, [badge(role, "info")]),
         el("td", { class: "mono small", text: modelDisplay }),
         el("td", { class: "small mono faint", text: m.endpoint || "—" }),
         el("td", { class: "small muted", text: m.source || "local" }),
-        el("td", {}, [m.active ? badge("reachable", "ok") : badge("unreachable", "err")]),
+        el("td", {}, [stateBadge]),
       ]));
     });
     t.append(tb);
@@ -5379,11 +5610,12 @@ async function refreshModels() {
 
   if (mm.status === "fulfilled") {
     const data = (mm.value || {}).data || [];
+    cache.models = data;
     $("#cnt-models").textContent = data.length;
     if (!data.length) emptyState(table, "No models advertised", "The gateway always advertises its own identity; upstream discovery found nothing.");
     else {
       const t = el("table", {}, [el("thead", {}, [el("tr", {}, [
-        el("th", { text: "Id" }), el("th", { text: "Owned by" }), el("th", { text: "Discovered via" }), el("th", { text: "" }),
+        el("th", { text: "Id" }), el("th", { text: "Capabilities" }), el("th", { text: "Owned by" }), el("th", { text: "Discovered via" }), el("th", { text: "" }),
       ])])]);
       const tb = el("tbody");
       data.forEach((m) => {
@@ -5391,8 +5623,13 @@ async function refreshModels() {
         const tag = isIdentity ? "gateway identity — send this one"
           : m.discovered_via ? "discovered on an upstream"
           : "configured fallback — upstream not reachable";
+        const capNames = modelCapabilityList(m);
+        const capCell = capNames.length
+          ? el("div", { class: "pill-row" }, capNames.map((c) => badge(c, c === "chat" || c === "streaming" ? "idle" : "info")))
+          : el("span", { class: "small faint", text: "—" });
         tb.append(el("tr", {}, [
           el("td", { class: "mono" }, [el("strong", { text: m.id }), el("div", { class: "small faint", text: tag })]),
+          el("td", {}, [capCell]),
           el("td", { class: "small muted", text: m.owned_by || "—" }),
           el("td", { class: "small mono faint", text: m.discovered_via || "— (configured)" }),
           el("td", {}, [isIdentity ? badge("advertised identity", "ok")
@@ -5530,7 +5767,13 @@ async function refreshAccess() {
   const baseHost = $("#ac-base"), svc = $("#ac-service");
   let d;
   try { d = cache.access = await api("/web/api/access"); }
-  catch (e) { errorState(baseHost, e); errorState(svc, e); return; }
+  catch (e) {
+    errorState(baseHost, e);
+    errorState(svc, e);
+    errorState($("#ac-endpoints"), e);
+    errorState($("#ac-anthropic"), e);
+    return;
+  }
 
   const personalPanel = $("#ac-personal-panel");
   if (personalPanel) personalPanel.style.display = d.user_keys?.billing_available === false ? "none" : "";
@@ -5654,12 +5897,15 @@ async function refreshDiagnostics() {
   ])]));
 
   const ex = $("#dx-extraction");
+  loading(ex, "Loading");
   try {
     // Namespaced, not the root `/health`: Caddy exposes the console under
     // /cascade/* and rewrites to /web*, so the root path is not reachable
     // through the proxy — asking for it 404s in production while working on
-    // the bare port.
-    const h = cache.overview || await api("/web/api/health");    const list = h.extraction_backends || [];
+    // the bare port. Always fetch `/web/api/health` here because
+    // `cache.overview.extraction_backends` is an integer count, not the list.
+    const h = await api("/web/api/health");
+    const list = Array.isArray(h.extraction_backends) ? h.extraction_backends : [];
     if (!list.length) emptyState(ex, "No extraction backends", "The local fallback is always registered.");
     else clear(ex).append(el("div", { class: "tw" }, [el("table", {}, [
       el("thead", {}, [el("tr", {}, [el("th", { text: "Id" }), el("th", { text: "Type" }), el("th", { text: "Priority" }), el("th", { text: "State" })])]),
@@ -5677,6 +5923,13 @@ async function refreshDiagnostics() {
   try {
     const r = await fetch(API.u("/web/metrics"), { credentials: "same-origin" });
     const text = await r.text();
+    if (!r.ok) {
+      let msg = text.slice(0, 200);
+      try { msg = extractError(JSON.parse(text), text) || msg; } catch {}
+      const err = new Error(msg || `HTTP ${r.status}`);
+      err.status = r.status;
+      throw err;
+    }
     const series = new Map();
     for (const line of text.split("\n")) {
       if (!line || line.startsWith("#")) continue;
@@ -5735,13 +5988,19 @@ function initFallbackThemeControls() {
 $("#btn-refresh-all").addEventListener("click", async (e) => {
   const btn = e.currentTarget; btn.disabled = true; btn.textContent = "Refreshing…";
   cache.upstreams = null;
-  await Promise.all([refreshOverview(), refreshBackends(), refreshModels()]);
-  if (activeView === "engine" && hasHostEngine()) await refreshEngine().catch(() => {});
-  if (activeView === "fleet" && hasProvisioner()) await refreshFleet().catch(() => {});
-  if (activeView === "providers") await refreshProviders().catch(() => {});
-  if (activeView === "access") await refreshAccess().catch(() => {});
-  btn.disabled = false; btn.textContent = t("cascade.btn.refreshAll", "Refresh all");
-  toast("Refreshed.");
+  try {
+    await Promise.all([refreshOverview(), refreshBackends(), refreshModels()]);
+    if (activeView === "hud") await refreshHud().catch(() => {});
+    if (activeView === "engine" && hasHostEngine()) await refreshEngine().catch(() => {});
+    if (activeView === "fleet" && hasProvisioner()) await refreshFleet().catch(() => {});
+    if (activeView === "providers") await refreshProviders().catch(() => {});
+    if (activeView === "access") await refreshAccess().catch(() => {});
+    if (activeView === "routing") await refreshSettings().catch(() => {});
+    if (activeView === "diagnostics") await refreshDiagnostics().catch(() => {});
+    toast("Refreshed.");
+  } finally {
+    btn.disabled = false; btn.textContent = t("cascade.btn.refreshAll", "Refresh all");
+  }
 });
 
 $("#auth-form").addEventListener("submit", async (e) => {
