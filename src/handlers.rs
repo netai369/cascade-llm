@@ -588,11 +588,23 @@ pub async fn health_check(State(state): State<Arc<GatewayState>>) -> Response {
         probe(&state.http_client, &state.config.large_text_url),
         probe(&state.http_client, &state.config.small_mllm_url),
     );
-    let status = if large_up || small_up { "ok" } else { "degraded" };
+    let registry_up = state
+        .registry
+        .read()
+        .await
+        .nodes()
+        .iter()
+        .any(|n| n.active && n.healthy);
+    let status = if large_up || small_up || registry_up {
+        "ok"
+    } else {
+        "degraded"
+    };
 
     json_response(
         serde_json::json!({
             "status": status,
+            "standalone": state.config.standalone,
             "large_model_multimodal": state.config.large_model_multimodal,
             "router_threshold": state.config.router_threshold,
             "confidence_threshold": state.config.confidence_threshold,
@@ -649,16 +661,36 @@ pub async fn video_generation(
     crate::media::video_generation_handler(State(state), req).await
 }
 
+fn strip_marker_block(input: &str, start_marker: &str, end_marker: &str) -> String {
+    if let (Some(start), Some(end_rel)) = (input.find(start_marker), input.find(end_marker)) {
+        let end = end_rel + end_marker.len();
+        if start < end {
+            let mut out = String::with_capacity(input.len());
+            out.push_str(&input[..start]);
+            out.push_str(&input[end..]);
+            return out;
+        }
+    }
+    input.to_string()
+}
+
 /// The single-page console. One document for every section — the previous pair
 /// of pages (`dashboard.html` + `settings.html`) duplicated the chrome, the
 /// styles and the fetch layer, and had already drifted apart.
-pub async fn dashboard(_state: State<Arc<GatewayState>>) -> Response {
-    let html = include_str!("web/app.html");
+pub async fn dashboard(State(state): State<Arc<GatewayState>>) -> Response {
+    let raw = include_str!("web/app.html");
+    let html: std::borrow::Cow<'static, str> = if state.config.standalone {
+        let stripped = strip_marker_block(raw, "<!--NETAI_THEME_START-->", "<!--NETAI_THEME_END-->");
+        let stripped = strip_marker_block(&stripped, "<!--NETAI_LOGO_START-->", "<!--NETAI_LOGO_END-->");
+        std::borrow::Cow::Owned(stripped)
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/html; charset=utf-8")
         .header("cache-control", "no-store")
-        .body(Body::from(html))
+        .body(Body::from(html.into_owned()))
         .unwrap()
 }
 
@@ -1439,26 +1471,31 @@ pub async fn list_extraction_backends(
 }
 
 // ---------------------------------------------------------------------------
-// Dynamic upstream registry API (admin; guarded by CASCADE_ADMIN_KEY)
+// Dynamic upstream registry API (admin; guarded by CASCADE_ADMIN_KEY or MD5 session)
 // ---------------------------------------------------------------------------
 
-fn admin_authorized(state: &GatewayState, headers: &axum::http::HeaderMap) -> bool {
-    match state.config.admin_key.as_deref() {
-        Some(expected) => headers
-            .get("x-cascade-admin-key")
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v == expected)
-            .unwrap_or(false),
-        None => false,
-    }
+pub fn admin_auth_configured(state: &GatewayState) -> bool {
+    state.config.admin_key.is_some() || state.config.admin_password_md5.is_some()
 }
 
-/// True when a mutating route must be rejected: the admin key is configured
-/// but the request did not present it. When no key is configured the guard is
-/// treated as *not armed* (legacy installs stay usable) — `setup.sh` warns
-/// loudly about that state.
-fn admin_forbidden(state: &GatewayState, headers: &axum::http::HeaderMap) -> bool {
-    state.config.admin_key.is_some() && !admin_authorized(state, headers)
+pub fn admin_authorized(state: &GatewayState, headers: &axum::http::HeaderMap) -> bool {
+    if let Some(expected) = state.config.admin_key.as_deref() {
+        let key_ok = headers
+            .get("x-cascade-admin-key")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| crate::auth::ct_eq(v.as_bytes(), expected.as_bytes()))
+            .unwrap_or(false);
+        if key_ok {
+            return true;
+        }
+    }
+    state.admin_sessions.validate_headers(headers).is_some()
+}
+
+/// True when a mutating route must be rejected: admin auth is configured
+/// but the request did not present a valid admin key or session cookie.
+pub fn admin_forbidden(state: &GatewayState, headers: &axum::http::HeaderMap) -> bool {
+    admin_auth_configured(state) && !admin_authorized(state, headers)
 }
 
 /// Route-level guard for the mutating dashboard/pipeline endpoints. Runs
@@ -1473,6 +1510,355 @@ pub async fn require_admin(
         return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
     }
     next.run(req).await
+}
+
+/// Standalone console read-guard: when `CASCADE_STANDALONE=true` and
+/// `CASCADE_ADMIN_PASSWORD_MD5` is configured, console read endpoints require
+/// an authenticated session cookie or `x-cascade-admin-key`.
+pub async fn require_standalone_session(
+    State(state): State<Arc<GatewayState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if state.config.standalone
+        && state.config.admin_password_md5.is_some()
+        && !admin_authorized(&state, req.headers())
+    {
+        return json_response(
+            serde_json::json!({"error": "authentication required"}),
+            StatusCode::UNAUTHORIZED,
+        );
+    }
+    next.run(req).await
+}
+
+/// Standalone client API-key guard: when `CASCADE_STANDALONE=true` and
+/// `CASCADE_API_KEY` is configured, `/v1/*` and `/extraction/v1/*` require a
+/// matching Bearer token, `x-api-key`, `?api_key=` query param, or a logged-in
+/// admin session (so console self-tests continue working).
+pub async fn require_standalone_api_key(
+    State(state): State<Arc<GatewayState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if state.config.standalone {
+        if let Some(expected) = state.config.service_api_key.as_deref() {
+            let headers = req.headers();
+            let bearer_ok = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|raw| {
+                    let trimmed = raw.trim();
+                    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+                        Some(trimmed[7..].trim())
+                    } else {
+                        None
+                    }
+                })
+                .is_some_and(|tok| crate::auth::ct_eq(tok.as_bytes(), expected.as_bytes()));
+            let x_api_key_ok = headers
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|tok| crate::auth::ct_eq(tok.trim().as_bytes(), expected.as_bytes()));
+            let query_ok = req
+                .uri()
+                .query()
+                .and_then(|q| {
+                    q.split('&')
+                        .filter_map(|p| p.split_once('='))
+                        .find(|(k, _)| *k == "api_key")
+                        .map(|(_, v)| v)
+                })
+                .is_some_and(|tok| crate::auth::ct_eq(tok.as_bytes(), expected.as_bytes()));
+            let session_ok = admin_authorized(&state, headers);
+
+            if !(bearer_ok || x_api_key_ok || query_ok || session_ok) {
+                return json_response(
+                    serde_json::json!({
+                        "error": {
+                            "message": "Invalid or missing API key",
+                            "type": "authentication_error",
+                            "code": 401
+                        }
+                    }),
+                    StatusCode::UNAUTHORIZED,
+                );
+            }
+        }
+    }
+    next.run(req).await
+}
+
+fn request_is_https(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+}
+
+pub async fn auth_status(
+    State(state): State<Arc<GatewayState>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let session_user = state.admin_sessions.validate_headers(&headers);
+    let key_authed = state
+        .config
+        .admin_key
+        .as_deref()
+        .is_some_and(|expected| {
+            headers
+                .get("x-cascade-admin-key")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| crate::auth::ct_eq(v.as_bytes(), expected.as_bytes()))
+        });
+    let (authenticated, username, auth_method) = if let Some(user) = session_user {
+        (true, serde_json::Value::String(user), serde_json::json!("session"))
+    } else if key_authed {
+        (true, serde_json::json!("admin-key"), serde_json::json!("admin_key"))
+    } else {
+        (false, serde_json::Value::Null, serde_json::Value::Null)
+    };
+    json_response(
+        serde_json::json!({
+            "standalone": state.config.standalone,
+            "login_enabled": state.config.admin_password_md5.is_some(),
+            "admin_key_configured": state.config.admin_key.is_some(),
+            "auth_configured": admin_auth_configured(&state),
+            "authenticated": authenticated,
+            "username": username,
+            "auth_method": auth_method,
+        }),
+        StatusCode::OK,
+    )
+}
+
+#[derive(serde::Deserialize)]
+pub struct AuthLoginBody {
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub admin_key: Option<String>,
+}
+
+pub async fn auth_login(
+    State(state): State<Arc<GatewayState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<AuthLoginBody>,
+) -> Response {
+    if !state.admin_sessions.check_rate_limit() {
+        return json_response(
+            serde_json::json!({"error": "Too many failed login attempts, please wait a minute"}),
+            StatusCode::TOO_MANY_REQUESTS,
+        );
+    }
+    let secure = request_is_https(&headers);
+
+    if let Some(expected_md5) = state.config.admin_password_md5.as_deref() {
+        if let Some(password) = body.password.as_deref() {
+            let username = body.username.as_deref().unwrap_or("").trim();
+            let user_ok = crate::auth::ct_eq(
+                username.as_bytes(),
+                state.config.admin_user.as_bytes(),
+            );
+            let digest = crate::auth::md5_hex(password.as_bytes());
+            let pass_ok = crate::auth::ct_eq(digest.as_bytes(), expected_md5.as_bytes());
+            if user_ok && pass_ok {
+                let token = state.admin_sessions.create(
+                    &state.config.admin_user,
+                    Duration::from_secs(state.config.session_ttl_secs),
+                );
+                let cookie = crate::auth::session_cookie_header(
+                    &token,
+                    state.config.session_ttl_secs,
+                    secure,
+                );
+                let mut resp = json_response(
+                    serde_json::json!({
+                        "ok": true,
+                        "username": state.config.admin_user,
+                    }),
+                    StatusCode::OK,
+                );
+                if let Ok(val) = HeaderValue::from_str(&cookie) {
+                    resp.headers_mut().insert(axum::http::header::SET_COOKIE, val);
+                }
+                return resp;
+            }
+            state.admin_sessions.record_failure();
+            return json_response(
+                serde_json::json!({"error": "Invalid username or password"}),
+                StatusCode::UNAUTHORIZED,
+            );
+        }
+    }
+
+    if let (Some(expected_key), Some(provided_key)) = (
+        state.config.admin_key.as_deref(),
+        body.admin_key.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        if crate::auth::ct_eq(provided_key.as_bytes(), expected_key.as_bytes()) {
+            let token = state.admin_sessions.create(
+                "admin",
+                Duration::from_secs(state.config.session_ttl_secs),
+            );
+            let cookie = crate::auth::session_cookie_header(
+                &token,
+                state.config.session_ttl_secs,
+                secure,
+            );
+            let mut resp = json_response(
+                serde_json::json!({
+                    "ok": true,
+                    "username": "admin",
+                }),
+                StatusCode::OK,
+            );
+            if let Ok(val) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().insert(axum::http::header::SET_COOKIE, val);
+            }
+            return resp;
+        }
+        state.admin_sessions.record_failure();
+        return json_response(
+            serde_json::json!({"error": "Invalid admin key"}),
+            StatusCode::UNAUTHORIZED,
+        );
+    }
+
+    json_response(
+        serde_json::json!({
+            "error": "Admin login is not configured (set CASCADE_ADMIN_PASSWORD_MD5 in .env)"
+        }),
+        StatusCode::BAD_REQUEST,
+    )
+}
+
+pub async fn auth_logout(
+    State(state): State<Arc<GatewayState>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if let Some(token) = crate::auth::AdminSessionStore::extract_cookie(&headers) {
+        state.admin_sessions.revoke(&token);
+    }
+    let cookie = crate::auth::clear_cookie_header(request_is_https(&headers));
+    let mut resp = json_response(serde_json::json!({"ok": true}), StatusCode::OK);
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(axum::http::header::SET_COOKIE, val);
+    }
+    resp
+}
+
+#[derive(serde::Deserialize)]
+pub struct DiscoverProviderBody {
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+/// Gateway-native OpenAI/Ollama model discovery used by standalone provider setup
+/// (replaces the GPU-provisioner `external-llms/discover` endpoint when absent).
+pub async fn discover_provider_models(
+    State(state): State<Arc<GatewayState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<DiscoverProviderBody>,
+) -> Response {
+    if admin_forbidden(&state, &headers) {
+        return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
+    }
+    let raw = body.base_url.trim().trim_end_matches('/');
+    if !(raw.starts_with("http://") || raw.starts_with("https://")) {
+        return json_response(
+            serde_json::json!({"ok": false, "error": "base_url must start with http:// or https://"}),
+            StatusCode::BAD_REQUEST,
+        );
+    }
+    let normalized = raw
+        .strip_suffix("/chat/completions")
+        .or_else(|| raw.strip_suffix("/models"))
+        .unwrap_or(raw)
+        .trim_end_matches('/')
+        .to_string();
+
+    let mut candidate_urls = vec![format!("{}/models", normalized)];
+    if !normalized.ends_with("/v1") {
+        candidate_urls.push(format!("{}/v1/models", normalized));
+    }
+
+    let mut last_error = String::from("no models endpoint responded");
+    for probe_url in candidate_urls {
+        let mut req = state
+            .http_client
+            .get(&probe_url)
+            .timeout(Duration::from_secs(15));
+        if let Some(key) = body.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+            req = req.bearer_auth(key);
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                match resp.json::<serde_json::Value>().await {
+                    Ok(val) => {
+                        let mut ids: Vec<String> = val
+                            .get("data")
+                            .and_then(|d| d.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|item| item.get("id").and_then(|v| v.as_str()).map(String::from))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if ids.is_empty() {
+                            ids = val
+                                .get("models")
+                                .and_then(|m| m.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|item| {
+                                            item.get("id")
+                                                .or_else(|| item.get("name"))
+                                                .or_else(|| item.get("model"))
+                                                .and_then(|v| v.as_str())
+                                                .map(String::from)
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                        }
+                        if !ids.is_empty() {
+                            let models: Vec<serde_json::Value> = ids
+                                .into_iter()
+                                .map(|id| serde_json::json!({"id": id, "kind": serde_json::Value::Null}))
+                                .collect();
+                            return json_response(
+                                serde_json::json!({
+                                    "ok": true,
+                                    "base_url": normalized,
+                                    "models": models,
+                                }),
+                                StatusCode::OK,
+                            );
+                        }
+                        last_error = format!("{} returned an empty model list", probe_url);
+                    }
+                    Err(e) => {
+                        last_error = format!("invalid JSON from {}: {}", probe_url, e);
+                    }
+                }
+            }
+            Ok(resp) => {
+                last_error = format!("{} returned HTTP {}", probe_url, resp.status());
+            }
+            Err(e) => {
+                last_error = format!("{} unreachable: {}", probe_url, e);
+            }
+        }
+    }
+
+    json_response(
+        serde_json::json!({"ok": false, "base_url": normalized, "error": last_error}),
+        StatusCode::BAD_GATEWAY,
+    )
 }
 
 fn mask_bearer(b: &Option<String>) -> Option<String> {
@@ -1925,7 +2311,9 @@ pub async fn overview(
 
     json_response(
         serde_json::json!({
-            "status": if large_up || small_up { "ok" } else { "degraded" },
+            "status": if large_up || small_up || active_nodes > 0 { "ok" } else { "degraded" },
+            "standalone": state.config.standalone,
+            "port": state.config.listen_port,
             "uptime_seconds": state.start_time.elapsed().as_secs(),
             "inference_reachable": large_up,
             "auxiliary_reachable": small_up,
@@ -1942,10 +2330,10 @@ pub async fn overview(
             "stt_url": state.config.stt_url,
             "embeddings_url": state.config.embeddings_url,
             "rerank_url": state.config.rerank_url,
-            "admin_key_required": state.config.admin_key.is_some(),
+            "admin_key_required": admin_auth_configured(&state),
             // Whether *this* caller may write. Through Caddy the key is injected
-            // after forward_auth; on the raw port the browser has to supply it.
-            "caller_is_admin": admin_authorized(&state, &headers) || state.config.admin_key.is_none(),
+            // after forward_auth; standalone uses an HttpOnly MD5 session cookie.
+            "caller_is_admin": admin_authorized(&state, &headers) || !admin_auth_configured(&state),
             "routing": {
                 "strategy": routing_strategy,
                 "default_route": state.runtime.read().await.default_route,
@@ -1967,6 +2355,8 @@ pub async fn overview(
                 "with_key": providers_with_key,
             },
             "provisioner": { "configured": configured, "reachable": reachable },
+            "host_engine": { "configured": state.config.stack_health_url.is_some() },
+            "billing": { "configured": state.config.billing_url.is_some() },
             "metrics": metrics,
             "extraction_backends": state.extraction_backends.read().await.len(),
         }),

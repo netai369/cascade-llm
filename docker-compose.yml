@@ -1,0 +1,27 @@
+services:
+  cascade-llm:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cascade-llm
+    env_file:
+      - .env
+    environment:
+      CASCADE_STANDALONE: ${CASCADE_STANDALONE:-true}
+      CASCADE_DB: ${CASCADE_DB:-/data/cascade.db}
+    ports:
+      - "${CASCADE_PORT:-3000}:3000"
+    volumes:
+      - cascade-data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/bin/busybox", "wget", "-qO-", "http://127.0.0.1:3000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  cascade-data:

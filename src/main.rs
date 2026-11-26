@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use cascade_llm::{cascade_features, config, db, handlers, registry, router, state::{self, GatewayState}, usage};
@@ -8,6 +7,8 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[tokio::main]
 async fn main() {
+    let dotenv_loaded = config::load_dotenv();
+
     tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new(
             std::env::var("RUST_LOG")
@@ -17,6 +18,9 @@ async fn main() {
         .init();
 
     info!("cascade-llm v{}", env!("CARGO_PKG_VERSION"));
+    if let Some((path, count)) = dotenv_loaded {
+        info!("Loaded {} variable(s) from {}", count, path);
+    }
 
     let mut app_config = config::AppConfig::from_env();
     // Saved TTS/STT URL overrides (console "Chat upstream overrides" era),
@@ -26,6 +30,10 @@ async fn main() {
 
     let large_model_multimodal = match std::env::var("LARGE_MODEL_MULTIMODAL") {
         Ok(v) => v.eq_ignore_ascii_case("true"),
+        Err(_) if app_config.standalone && !app_config.multimodal_url_explicit => {
+            info!("Standalone mode: defaulting LARGE_MODEL_MULTIMODAL=true");
+            true
+        }
         Err(_) => {
             info!("LARGE_MODEL_MULTIMODAL not set, auto-detecting...");
             // Retry a few times: at boot the llama.cpp container may not be
@@ -58,7 +66,19 @@ async fn main() {
     let metrics = Arc::new(cascade_features::MetricsRegistry::init());
 
     // Persisted settings/providers survive restarts (file DB; falls back to memory).
-    let db_path = std::env::var("CASCADE_DB").unwrap_or_else(|_| "/data/cascade.db".to_string());
+    let db_path = std::env::var("CASCADE_DB")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if std::path::Path::new("/data").is_dir() {
+                "/data/cascade.db".to_string()
+            } else if app_config.standalone {
+                "./cascade.db".to_string()
+            } else {
+                "/data/cascade.db".to_string()
+            }
+        });
     let db = match db::Db::new(&db_path) {
         Ok(d) => Arc::new(d),
         Err(e) => {
@@ -167,15 +187,34 @@ async fn main() {
     // demotes failing nodes and recovers healthy ones (zero-downtime swaps).
     registry::spawn_health_prober(state.clone());
 
+    if state.config.standalone {
+        info!(
+            "Standalone mode enabled (md5_login={}, admin_user={}, admin_key={}, api_key_guard={})",
+            state.config.admin_password_md5.is_some(),
+            state.config.admin_user,
+            state.config.admin_key.is_some(),
+            state.config.service_api_key.is_some(),
+        );
+        if state.config.admin_password_md5.is_none() && state.config.admin_key.is_none() {
+            warn!(
+                "Standalone mode without CASCADE_ADMIN_PASSWORD_MD5 or CASCADE_ADMIN_KEY — \
+                 admin API endpoints are disabled until configured in .env"
+            );
+        }
+    }
+
+    let bind_addr = format!("{}:{}", state.config.listen_host, state.config.listen_port);
     let app = router::build_router(state);
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], 3000));
-    info!("Cascade LLM Gateway listening on {}", addr);
-    info!("Web UI: http://0.0.0.0:3000/web/");
+    let listener = TcpListener::bind(&bind_addr)
+        .await
+        .unwrap_or_else(|e| panic!("Failed to bind {}: {}", bind_addr, e));
+    let local_addr = listener.local_addr().unwrap();
+    info!("Cascade LLM Gateway listening on {}", local_addr);
+    info!("Web UI: http://{}/web/", local_addr);
     info!(
         "Features: Dynamic Upstream Registry, Health Prober, Multi-Modal Routing, RAG Workers, Prometheus, Web Dashboard"
     );
-    let listener = TcpListener::bind(addr).await.unwrap();
     axum::serve(listener, app).await.unwrap();
 }
 

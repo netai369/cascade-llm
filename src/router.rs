@@ -47,6 +47,14 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             post(handlers::test_provider),
         )
         .route(
+            "/web/api/providers/discover",
+            post(handlers::discover_provider_models),
+        )
+        .route(
+            "/api/providers/discover",
+            post(handlers::discover_provider_models),
+        )
+        .route(
             "/extraction/v1/backends",
             post(handlers::register_extraction_backend_handler),
         )
@@ -124,110 +132,30 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             handlers::require_admin,
         ));
 
-    Router::new()
-        .merge(admin_routes)
-        .merge(cascade_features::build_router::<Arc<GatewayState>>())
-        // OpenAI-compatible chat + model discovery
-        .route("/v1/chat/completions", post(handlers::chat_completions))
-        // Anthropic-compatible Messages API (`/v1/messages`) — lets an
-        // Anthropic SDK client talk to this gateway unchanged. Added
-        // 2026-10-07: it lived only as an untracked file in the cascade-llm
-        // working tree, so building from the committed hybrid branch silently
-        // removed the route (measured: 404). See docs/anthropic-api.md.
-        .route("/v1/messages", post(crate::anthropic::messages))
-        .route(
-            "/v1/messages/count_tokens",
-            post(crate::anthropic::count_tokens),
-        )
-        .route("/v1/models", get(handlers::list_models))
-        // Anthropic `models.retrieve`; also the OpenAI single-model path.
-        .route("/v1/models/:id", get(handlers::get_model_by_id))
-        .route("/models", get(handlers::list_models))
-        .route("/model", get(handlers::get_model))
-        // Same payload under the /web/api namespace the console uses. The old
-        // dashboard fetched `models` (relative), which only resolved on the
-        // /web mount; an /api-namespaced route removes that class of guesswork.
+    // Console read routes: open in NetAI Stack SE (protected by Caddy forward_auth),
+    // and protected by session cookie when CASCADE_STANDALONE=true + MD5 login is set.
+    let console_read_routes = Router::new()
+        .route("/web/models", get(handlers::list_models))
+        .route("/web/metrics", get(cascade_features::metrics_handler))
         .route("/web/api/models", get(handlers::list_models))
         .route("/api/models", get(handlers::list_models))
         .route("/web/api/active-models", get(handlers::active_models))
-        .route("/health", get(handlers::health_check))
-        // Same payload under the /web/api namespace. Caddy exposes the console
-        // at /cascade/* and rewrites to /web*, so the root /health is NOT
-        // reachable through the proxy at all — the UI has to ask for the
-        // namespaced path or every health read is a 404 in production.
+        .route("/api/active-models", get(handlers::active_models))
         .route("/web/api/health", get(handlers::health_check))
         .route("/api/health", get(handlers::health_check))
-        // Audio / media proxies
-        .route("/v1/audio/speech", post(handlers::tts))
-        .route("/v1/audio/transcriptions", post(handlers::stt))
-        // OpenAI-Realtime-compatible STT WebSocket proxy (voice chat + dictation).
-        .route("/v1/realtime", get(crate::realtime::realtime_ws))
-        // Speaker diarization. Same byte-proxy pattern as STT — `audio_target()`
-        // strips the `/v1/audio` prefix generically, so this is one route line
-        // rather than a third composition path (gotcha 80).
-        //
-        // ★ It was MISSING while voice-chat-v2/app/dictation.py:813 already
-        // called it, so `STT_URL` could not be pointed at Cascade at all: the
-        // diarization request would have 404'd. Found before migrating, which
-        // is the only reason it is a one-line addition instead of an incident.
-        .route("/v1/audio/diarize", post(handlers::stt_diarize))
-        .route("/v1/embeddings", post(handlers::embeddings))
-        .route("/v1/rerank", post(handlers::rerank))
-        .route("/v1/images/generations", post(handlers::image_generation))
-        .route("/v1/video/generations", post(handlers::video_generation))
-        // Heavy RAG extraction jobs -> rag_worker pool
-        .route("/v1/rag/extract", post(handlers::rag_extract))
-        // Web UI
-        .route("/web/models", get(handlers::list_models))
-        .route("/web/metrics", get(cascade_features::metrics_handler))
-        .route("/", get(handlers::dashboard))
-        .route("/web/", get(handlers::dashboard))
-        .route("/web/test-ping.wav", get(handlers::test_audio_wav))
-        .route("/test-ping.wav", get(handlers::test_audio_wav))
-        .route("/web/settings", get(handlers::settings_page))
-        .route("/web/docs/:name", get(handlers::docs_page))
         .route("/web/api/dashboard", get(handlers::dashboard_api))
+        .route("/api/dashboard", get(handlers::dashboard_api))
         .route("/web/api/overview", get(handlers::overview))
         .route("/api/overview", get(handlers::overview))
-        .route(
-            "/web/api/settings",
-            get(handlers::get_settings),
-        )
-        .route(
-            "/web/api/providers",
-            get(handlers::list_providers),
-        )
-        .route(
-            "/web/api/providers/:id",
-            get(handlers::get_provider),
-        )
-        // Aliases without the /web prefix (programmatic access)
-        .route("/api/dashboard", get(handlers::dashboard_api))
-        .route("/api/active-models", get(handlers::active_models))
-        .route(
-            "/api/providers",
-            get(handlers::list_providers),
-        )
-        .route(
-            "/api/providers/:id",
-            get(handlers::get_provider),
-        )
-        // Extraction pipeline (LightRAG / knowledge-engine)
-        .route(
-            "/extraction/v1/chat/completions",
-            post(handlers::extraction_completions),
-        )
-        .route(
-            "/web/extraction/v1/chat/completions",
-            post(handlers::extraction_completions),
-        )
+        .route("/web/api/settings", get(handlers::get_settings))
+        .route("/web/api/providers", get(handlers::list_providers))
+        .route("/api/providers", get(handlers::list_providers))
+        .route("/web/api/providers/:id", get(handlers::get_provider))
+        .route("/api/providers/:id", get(handlers::get_provider))
         .route(
             "/extraction/v1/backends",
             get(handlers::list_extraction_backends),
         )
-        // Namespaced alias: the extraction pool is a root-level path that
-        // Caddy's /cascade/* → /web* rewrite cannot reach, so the console could
-        // not display it at all.
         .route(
             "/web/api/extraction-backends",
             get(handlers::list_extraction_backends),
@@ -236,6 +164,67 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/extraction-backends",
             get(handlers::list_extraction_backends),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            handlers::require_standalone_session,
+        ));
+
+    // Inference / model endpoints: optional client API key enforcement when
+    // CASCADE_STANDALONE=true and CASCADE_API_KEY is configured.
+    let inference_routes = Router::new()
+        .route("/v1/chat/completions", post(handlers::chat_completions))
+        .route("/v1/messages", post(crate::anthropic::messages))
+        .route(
+            "/v1/messages/count_tokens",
+            post(crate::anthropic::count_tokens),
+        )
+        .route("/v1/models", get(handlers::list_models))
+        .route("/v1/models/:id", get(handlers::get_model_by_id))
+        .route("/models", get(handlers::list_models))
+        .route("/model", get(handlers::get_model))
+        .route("/v1/audio/speech", post(handlers::tts))
+        .route("/v1/audio/transcriptions", post(handlers::stt))
+        .route("/v1/realtime", get(crate::realtime::realtime_ws))
+        .route("/v1/audio/diarize", post(handlers::stt_diarize))
+        .route("/v1/embeddings", post(handlers::embeddings))
+        .route("/v1/rerank", post(handlers::rerank))
+        .route("/v1/images/generations", post(handlers::image_generation))
+        .route("/v1/video/generations", post(handlers::video_generation))
+        .route("/v1/rag/extract", post(handlers::rag_extract))
+        .route(
+            "/extraction/v1/chat/completions",
+            post(handlers::extraction_completions),
+        )
+        .route(
+            "/web/extraction/v1/chat/completions",
+            post(handlers::extraction_completions),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            handlers::require_standalone_api_key,
+        ));
+
+    Router::new()
+        .merge(admin_routes)
+        .merge(console_read_routes)
+        .merge(inference_routes)
+        .merge(cascade_features::build_router::<Arc<GatewayState>>())
+        // Auth endpoints (always reachable so browser console can render/submit login)
+        .route("/web/api/auth/status", get(handlers::auth_status))
+        .route("/api/auth/status", get(handlers::auth_status))
+        .route("/web/api/auth/login", post(handlers::auth_login))
+        .route("/api/auth/login", post(handlers::auth_login))
+        .route("/web/api/auth/logout", post(handlers::auth_logout))
+        .route("/api/auth/logout", post(handlers::auth_logout))
+        // Health check (always public for Docker/orchestrator probes)
+        .route("/health", get(handlers::health_check))
+        // Web UI shell + static fixtures
+        .route("/", get(handlers::dashboard))
+        .route("/web/", get(handlers::dashboard))
+        .route("/web/test-ping.wav", get(handlers::test_audio_wav))
+        .route("/test-ping.wav", get(handlers::test_audio_wav))
+        .route("/web/settings", get(handlers::settings_page))
+        .route("/web/docs/:name", get(handlers::docs_page))
         // Dynamic upstream registry API
         .route("/web/api/upstreams", get(handlers::list_upstreams))
         .route(

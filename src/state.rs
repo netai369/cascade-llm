@@ -164,6 +164,8 @@ pub struct GatewayState {
     pub usage: Arc<crate::usage::UsageRecorder>,
     /// Per-tenant fair-share concurrency gate for LLM generation routes.
     pub tenant_limiter: Arc<crate::tenant_limit::TenantLimiter>,
+    /// In-memory session store for standalone MD5/admin-key console login.
+    pub admin_sessions: Arc<crate::auth::AdminSessionStore>,
 }
 
 
@@ -219,6 +221,7 @@ impl GatewayState {
             tenant_limiter: Arc::new(crate::tenant_limit::TenantLimiter::new(
                 crate::tenant_limit::TenantLimitConfig::from_env(),
             )),
+            admin_sessions: Arc::new(crate::auth::AdminSessionStore::new()),
             runtime: Arc::new(tokio::sync::RwLock::new(crate::types::RuntimeSettings {
                 router_threshold: config.router_threshold,
                 confidence_threshold: config.confidence_threshold,
@@ -360,9 +363,8 @@ impl GatewayState {
         }
 
         let char_score = (total_chars as f64 / 1000.0).min(1.0);
-        let mut score = 0.5 * char_score + 0.5 * keyword_score.min(1.0);
-        score = score.min(1.0).max(0.0);
-        score
+        let score = 0.5 * char_score + 0.5 * keyword_score.min(1.0);
+        score.clamp(0.0, 1.0)
     }
 
     async fn pick_model(&self, has_image: bool, complexity: f64, tier: &str) -> (bool, String) {
@@ -594,7 +596,7 @@ impl GatewayState {
         }
 
         let mut aux = payload.clone();
-        self.log_image_forms(&payload, "prepass payload");
+        self.log_image_forms(payload, "prepass payload");
         // No tools: the aux must answer in prose. With a tool roster it
         // answers with a tool call instead of a description.
         aux.tools = None;
@@ -1245,7 +1247,7 @@ impl GatewayState {
             let stream = backend_response.bytes_stream().map(move |item| {
                 let chunk = match item {
                     Ok(c) => c,
-                    Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::Other, e)),
+                    Err(e) => return Err(std::io::Error::other(e)),
                 };
 
                 let mut local = pending.lock().unwrap();
@@ -1485,37 +1487,35 @@ impl GatewayState {
 
     async fn inline_all_images(&self, payload: &mut ChatCompletionRequest) {
         for msg in payload.messages.iter_mut() {
-            if let Some(ref mut content) = msg.content {
-                if let MessageContent::Parts(parts) = content {
-                    let urls_to_download: Vec<_> = parts
-                        .iter()
-                        .filter_map(|p| {
-                            if let MessageContentPart::ImageUrl { image_url } = p {
-                                if !image_url.url.starts_with("data:") {
-                                    Some(image_url.url.clone())
-                                } else {
-                                    None
-                                }
+            if let Some(MessageContent::Parts(parts)) = msg.content.as_mut() {
+                let urls_to_download: Vec<_> = parts
+                    .iter()
+                    .filter_map(|p| {
+                        if let MessageContentPart::ImageUrl { image_url } = p {
+                            if !image_url.url.starts_with("data:") {
+                                Some(image_url.url.clone())
                             } else {
                                 None
                             }
-                        })
-                        .collect();
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
 
-                    let download_futures = urls_to_download
-                        .into_iter()
-                        .map(|url| async move { self.download_image_as_base64(&url).await });
-                    let downloaded_urls = futures_util::future::join_all(download_futures).await;
+                let download_futures = urls_to_download
+                    .into_iter()
+                    .map(|url| async move { self.download_image_as_base64(&url).await });
+                let downloaded_urls = futures_util::future::join_all(download_futures).await;
 
-                    let mut url_idx = 0;
-                    for part in parts.iter_mut() {
-                        if let MessageContentPart::ImageUrl { image_url } = part {
-                            if !image_url.url.starts_with("data:") && url_idx < downloaded_urls.len() {
-                                if let Some(base64_data) = &downloaded_urls[url_idx] {
-                                    image_url.url = base64_data.clone();
-                                }
-                                url_idx += 1;
+                let mut url_idx = 0;
+                for part in parts.iter_mut() {
+                    if let MessageContentPart::ImageUrl { image_url } = part {
+                        if !image_url.url.starts_with("data:") && url_idx < downloaded_urls.len() {
+                            if let Some(base64_data) = &downloaded_urls[url_idx] {
+                                image_url.url = base64_data.clone();
                             }
+                            url_idx += 1;
                         }
                     }
                 }
@@ -1549,12 +1549,10 @@ impl GatewayState {
     fn extract_image_urls(&self, messages: &[ChatMessage]) -> Vec<String> {
         let mut urls = Vec::new();
         for msg in messages {
-            if let Some(ref content) = msg.content {
-                if let MessageContent::Parts(parts) = content {
-                    for part in parts {
-                        if let MessageContentPart::ImageUrl { image_url } = part {
-                            urls.push(image_url.url.clone());
-                        }
+            if let Some(MessageContent::Parts(parts)) = msg.content.as_ref() {
+                for part in parts {
+                    if let MessageContentPart::ImageUrl { image_url } = part {
+                        urls.push(image_url.url.clone());
                     }
                 }
             }
@@ -1616,11 +1614,13 @@ impl GatewayState {
         }
         // Settings: tools-bearing requests go to the large model (deterministic).
         let has_tools = payload.tools.is_some() || payload.functions.is_some();
-        if !explicit_aux && has_tools && self.runtime.read().await.route_tools_to_large {
-            if decision == RouteDecision::Auxiliary {
-                info!("ROUTE_TOOLS_TO_LARGE: aux hint overridden -> Inference");
-                decision = RouteDecision::Inference;
-            }
+        if !explicit_aux
+            && has_tools
+            && self.runtime.read().await.route_tools_to_large
+            && decision == RouteDecision::Auxiliary
+        {
+            info!("ROUTE_TOOLS_TO_LARGE: aux hint overridden -> Inference");
+            decision = RouteDecision::Inference;
         }
         info!(
             "ROUTE_OUTCOME: decision={:?}, model={}, messages={}, tier={}, streaming={}",
@@ -2468,7 +2468,7 @@ impl GatewayState {
             );
             let mut pending: Vec<u8> = Vec::new();
             let stream = backend_response.bytes_stream().map(move |item| {
-                let chunk = item.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                let chunk = item.map_err(std::io::Error::other)?;
                 pending.extend_from_slice(&chunk);
                 let mut out: Vec<u8> = Vec::new();
                 while let Some(idx) = pending.windows(2).position(|w| w == b"\n\n") {
@@ -2594,7 +2594,7 @@ impl GatewayState {
 
         let stream = backend_response
             .bytes_stream()
-            .map(|item| item.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e)));
+            .map(|item| item.map_err(std::io::Error::other));
         Ok((headers, Body::from_stream(stream), node.id))
     }
 
@@ -2603,6 +2603,7 @@ impl GatewayState {
 /// Normalize a single SSE chunk forwarded to the client:
 /// - rewrite the backend model id to the unified `cascade_model_name`
 /// - move `reasoning_content`/`reasoning` deltas into `content`
+///
 /// Returns `None` for non-chunk frames (keepalives, `[DONE]`).
 fn normalize_event_json(raw: &str, model_name: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -2813,14 +2814,14 @@ impl ChatUsageTracker {
             return Some(raw.to_string());
         };
         self.observe_value(&v);
-        let usage_present = v.get("usage").map_or(false, |u| !u.is_null());
+        let usage_present = v.get("usage").is_some_and(|u| !u.is_null());
         if !usage_present || self.client_wants_usage {
             return Some(raw.to_string());
         }
         let choice_less = v
             .get("choices")
             .and_then(|c| c.as_array())
-            .map_or(true, |a| a.is_empty());
+            .is_none_or(|a| a.is_empty());
         if choice_less {
             return None;
         }

@@ -89,15 +89,24 @@ fn public_base(state: &GatewayState, headers: &HeaderMap) -> String {
     if !domain.is_empty() && domain != "localhost" && !domain.starts_with("127.") {
         return format!("https://{}", domain);
     }
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("https");
     let host = headers
         .get("x-forwarded-host")
         .or_else(|| headers.get(axum::http::header::HOST))
         .and_then(|v| v.to_str().ok())
         .unwrap_or("localhost");
+    let default_proto = if state.config.standalone
+        || host.starts_with("localhost")
+        || host.starts_with("127.")
+        || host.starts_with("0.0.0.0")
+    {
+        "http"
+    } else {
+        "https"
+    };
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(default_proto);
     format!("{}://{}", proto, host.trim_end_matches('/'))
 }
 
@@ -138,8 +147,57 @@ pub async fn access_info(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
+    if state.config.standalone {
+        let header_hint = if service_key.is_some() {
+            "Authorization: Bearer <CASCADE_API_KEY>"
+        } else {
+            "None required (set CASCADE_API_KEY to enforce)"
+        };
+        let anthropic_token = if service_key.is_some() {
+            "export ANTHROPIC_AUTH_TOKEN=<CASCADE_API_KEY>".to_string()
+        } else {
+            "export ANTHROPIC_AUTH_TOKEN=not-required".to_string()
+        };
+        return json_response(
+            json!({
+                "standalone": true,
+                "public_base": base,
+                "signed_in": {"user_id": identity, "email": email},
+                "service": {
+                    "base_url": format!("{}/v1", base),
+                    "internal_url": format!("http://localhost:{}/v1", state.config.listen_port),
+                    "header": header_hint,
+                    "key_set": service_key.is_some(),
+                    "key_masked": service_key.as_deref().map(mask),
+                    "scope": "Full standalone gateway surface (OpenAI, Anthropic Messages, Audio, Images, Embeddings, Realtime).",
+                },
+                "user_keys": {
+                    "base_url": format!("{}/v1", base),
+                    "header": header_hint,
+                    "billing_url": "/billing/",
+                    "billing_available": state.config.billing_url.is_some(),
+                    "scope": "Standalone mode has no external billing service; configure CASCADE_API_KEY in .env to require a client bearer token.",
+                },
+                "endpoints": endpoint_catalog(),
+                "endpoints_note": "Point OpenAI-compatible SDKs to the /v1 base URL above and Anthropic SDKs (such as Claude Code) to the root gateway URL.",
+                "claude_code": {
+                    "base_url": base.clone(),
+                    "env": [
+                        format!("export ANTHROPIC_BASE_URL={}", base),
+                        anthropic_token,
+                        "export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1".to_string(),
+                    ],
+                    "models": ["claude-netai-hybrid", "claude-netai-main", "claude-netai-aux"],
+                    "note": "Claude Code only accepts discovered ids that start with `claude` or `anthropic`; these three are advertised as aliases and the Messages route retargets them to the gateway identity.",
+                },
+            }),
+            StatusCode::OK,
+        );
+    }
+
     json_response(
         json!({
+            "standalone": false,
             "public_base": base,
             "signed_in": {"user_id": identity, "email": email},
             "service": {

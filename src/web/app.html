@@ -4,9 +4,194 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Cascade LLM — Gateway Console</title>
+  <style id="cascade-fallback-theme">
+    :root {
+      --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --radius-sm: 6px;
+      --radius: 10px;
+      --radius-lg: 14px;
+      --bg: #0b1120;
+      --bg-soft: #111827;
+      --card: #151e31;
+      --card-border: #243047;
+      --input-bg: #0f172a;
+      --button-bg: #1e293b;
+      --hover-bg: rgba(148, 163, 184, 0.12);
+      --row-hover-bg: rgba(148, 163, 184, 0.06);
+      --table-row-border: rgba(148, 163, 184, 0.12);
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --text-faint: #64748b;
+      --accent: #2dd4bf;
+      --accent-soft-bg: rgba(45, 212, 191, 0.14);
+      --ring: rgba(45, 212, 191, 0.28);
+      --success: #34d399;
+      --success-bg: rgba(16, 185, 129, 0.16);
+      --running: #fbbf24;
+      --running-bg: rgba(245, 158, 11, 0.16);
+      --error: #f87171;
+      --error-bg: rgba(239, 68, 68, 0.16);
+      --idle: #94a3b8;
+      --idle-bg: rgba(148, 163, 184, 0.14);
+      --code-bg: #090e1a;
+      --code-border: #1e293b;
+      --code-text: #cbd5e1;
+      --spinner-track: rgba(148, 163, 184, 0.2);
+      --spinner-fg: #2dd4bf;
+      --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    }
+    :root[data-theme='light'] {
+      --bg: #f1f5f9;
+      --bg-soft: #e8eef5;
+      --card: #ffffff;
+      --card-border: #d5dde7;
+      --input-bg: #f8fafc;
+      --button-bg: #ffffff;
+      --hover-bg: rgba(15, 23, 42, 0.06);
+      --row-hover-bg: rgba(15, 23, 42, 0.03);
+      --table-row-border: #e2e8f0;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --text-faint: #64748b;
+      --accent: #0f766e;
+      --accent-soft-bg: rgba(15, 118, 110, 0.11);
+      --ring: rgba(15, 118, 110, 0.22);
+      --success: #059669;
+      --success-bg: rgba(5, 150, 105, 0.12);
+      --running: #d97706;
+      --running-bg: rgba(217, 119, 6, 0.12);
+      --error: #dc2626;
+      --error-bg: rgba(220, 38, 38, 0.12);
+      --idle: #64748b;
+      --idle-bg: rgba(100, 116, 139, 0.12);
+      --code-bg: #f8fafc;
+      --code-border: #e2e8f0;
+      --code-text: #1e293b;
+      --spinner-track: rgba(15, 23, 42, 0.15);
+      --spinner-fg: #0f766e;
+      --shadow: 0 10px 28px rgba(15, 23, 42, 0.12);
+    }
+    header {
+      background: var(--bg-soft);
+      border-bottom: 1px solid var(--card-border);
+      position: sticky;
+      top: 0;
+      z-index: 40;
+    }
+    header .bar {
+      display: flex;
+      align-items: center;
+      gap: .75rem;
+      padding: .5rem 1.2rem;
+      min-height: 56px;
+      flex-wrap: wrap;
+    }
+    .netai-brandmark {
+      display: inline-flex;
+      align-items: center;
+      gap: .65rem;
+      text-decoration: none;
+      color: var(--text);
+    }
+    .netai-brandmark img {
+      height: 32px;
+      width: auto;
+      display: block;
+    }
+    .netai-brandmark .cascade-logo {
+      width: 32px;
+      height: 32px;
+      flex-shrink: 0;
+      display: block;
+    }
+    .netai-brandmark img + .cascade-logo {
+      display: none;
+    }
+    .netai-brandmark .wordmark {
+      display: flex;
+      flex-direction: column;
+      line-height: 1.18;
+    }
+    .netai-brandmark .wordmark strong {
+      font-size: .96rem;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .netai-brandmark .wordmark span {
+      font-size: .72rem;
+      color: var(--text-muted);
+    }
+    .netai-theme-toggle {
+      margin-left: auto;
+      font-family: inherit;
+      font-size: .78rem;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid var(--card-border);
+      background: var(--button-bg);
+      color: var(--text);
+      border-radius: 999px;
+      padding: .28rem .72rem;
+    }
+    .netai-theme-toggle:hover, .netai-lang-toggle:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .netai-lang-toggle {
+      font-family: inherit;
+      font-size: .78rem;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid var(--card-border);
+      background: var(--button-bg);
+      color: var(--text);
+      border-radius: 999px;
+      padding: .28rem .72rem;
+    }
+    #auth-gate {
+      position: fixed;
+      inset: 0;
+      z-index: 300;
+      background: var(--bg);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1.5rem;
+    }
+    #auth-gate[hidden] {
+      display: none;
+    }
+    .auth-card {
+      width: 100%;
+      max-width: 400px;
+      background: var(--card);
+      border: 1px solid var(--card-border);
+      border-radius: var(--radius-lg);
+      padding: 1.6rem 1.7rem;
+      box-shadow: var(--shadow);
+    }
+    .auth-head {
+      display: flex;
+      align-items: center;
+      gap: .75rem;
+      margin-bottom: 1rem;
+    }
+    .auth-head h1 {
+      font-size: 1.15rem;
+      margin: 0;
+    }
+    .auth-head p {
+      font-size: .78rem;
+      color: var(--text-muted);
+      margin: 0;
+    }
+  </style>
+  <!--NETAI_THEME_START-->
   <link rel="stylesheet" href="/theme/netai-theme.css">
   <script src="/theme/netai-theme.js"></script>
   <script src="/theme/netai-lang.js"></script>
+  <!--NETAI_THEME_END-->
   <style>
     /* ------------------------------------------------------------------
      * Every colour is a theme token (see data/caddy/static/theme/NOTES.md).
@@ -302,14 +487,22 @@
 <body>
   <header>
     <div class="bar">
-      <a class="netai-brandmark" href="/menu/" title="Main menu">
-        <img src="/theme/NETAI_LOGO_Gold_Black_big.png" alt="NetAI logo">
-        <span class="wordmark"><strong data-i18n="menu.cascade">Cascade LLM</strong><span data-i18n="menu.subtitle">On-premise AI for your business</span></span>
+      <a class="netai-brandmark" id="hdr-brand-link" href="/menu/" title="Main menu">
+        <!--NETAI_LOGO_START--><img src="/theme/NETAI_LOGO_Gold_Black_big.png" alt="NetAI logo"><!--NETAI_LOGO_END-->
+        <svg class="cascade-logo" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+          <rect x="2" y="2" width="32" height="32" rx="9" fill="#0f172a" stroke="#2dd4bf" stroke-width="2"/>
+          <path d="M10 13h10l-3 5h9l-9 9 2.5-6H10l3-8z" fill="#2dd4bf"/>
+        </svg>
+        <span class="wordmark"><strong data-i18n="menu.cascade">Cascade LLM</strong><span id="hdr-subtitle" data-i18n="menu.subtitle">On-premise AI for your business</span></span>
       </a>
       <span id="hdr-status" class="badge idle" style="margin-left:.6rem">connecting…</span>
       <span id="hdr-updated" class="small faint"></span>
       <button data-theme-toggle class="netai-theme-toggle" aria-label="Switch theme"></button>
       <button data-lang-toggle class="netai-lang-toggle" aria-label="Language"></button>
+      <div id="hdr-auth" class="row" style="gap:.4rem" hidden>
+        <span class="badge info" id="hdr-user">admin</span>
+        <button type="button" class="btn sm" id="btn-logout">Sign out</button>
+      </div>
     </div>
   </header>
 
@@ -499,6 +692,56 @@
             </label>
             <button class="btn" id="bk-strategy-save" style="margin-top:1.15rem">Apply</button>
           </div>
+        </div>
+
+        <div class="panel" id="bk-add-panel">
+          <details class="form" id="bk-add-details">
+            <summary>+ Add upstream node</summary>
+            <p class="small muted" style="margin-bottom:.8rem">Register any OpenAI-compatible, Ollama, vLLM, llama.cpp, Pollinations, audio, embeddings, or image backend directly into a routing pool.</p>
+            <div class="f-row">
+              <label class="f"><span>Role</span>
+                <select id="bk-add-role">
+                  <option value="main">main — Chat / Messages</option>
+                  <option value="auxiliary">auxiliary — Fast / Compression / Vision</option>
+                  <option value="ocr">ocr — Document / OCR</option>
+                  <option value="image">image — Image Generation</option>
+                  <option value="embeddings">embeddings — Embeddings</option>
+                  <option value="rerank">rerank — Reranker</option>
+                  <option value="speech">speech — Text-to-Speech (TTS)</option>
+                  <option value="transcription">transcription — Speech-to-Text (STT)</option>
+                  <option value="extraction">extraction — Knowledge Extraction</option>
+                  <option value="rag_worker">rag_worker — Heavy RAG Worker</option>
+                </select>
+              </label>
+              <label class="f"><span>Endpoint URL</span>
+                <input type="text" id="bk-add-url" placeholder="http://localhost:11434/v1 or https://api.openai.com/v1">
+              </label>
+              <label class="f"><span>Label</span>
+                <input type="text" id="bk-add-label" placeholder="e.g. Ollama Local, OpenAI GPT-4o">
+              </label>
+            </div>
+            <div class="f-row">
+              <label class="f"><span>Model override (optional)</span>
+                <input type="text" id="bk-add-model" placeholder="e.g. llama3.2 (empty forwards client model)">
+              </label>
+              <label class="f"><span>API Key / Bearer token (optional)</span>
+                <input type="password" id="bk-add-key" placeholder="sk-… (write-only, never echoed)" autocomplete="off">
+              </label>
+              <label class="f"><span>Weight</span>
+                <input type="number" id="bk-add-weight" value="1" min="1" max="64">
+              </label>
+              <label class="f"><span>Provider adapter</span>
+                <select id="bk-add-provider">
+                  <option value="">Standard (OpenAI-compatible)</option>
+                  <option value="pollinations">Pollinations</option>
+                </select>
+              </label>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn primary" id="bk-add-submit">Register node</button>
+              <span class="small faint" id="bk-add-note"></span>
+            </div>
+          </details>
         </div>
 
         <div class="panel">
@@ -697,14 +940,14 @@
       <!-- ============================ PROVIDERS ============================ -->
       <section class="view" id="view-providers">
         <h1>Providers</h1>
-        <p class="sub">Every provider the stack routes to: external APIs, the Pollinations hosted tier, gateway-managed providers and GPU cloud providers. New APIs are saved in the GPU provisioner through “Register an API”; this page shows and manages what is registered.</p>
+        <p class="sub" id="pv-sub">Every provider the stack routes to: gateway-managed providers, external APIs, Pollinations hosted nodes and GPU cloud providers.</p>
 
         <div class="panel">
-          <h2>All providers <span class="spacer"></span><span class="hint">keys are never displayed, only their state</span></h2>
+          <h2>All providers <span class="spacer"></span><span class="hint">keys are never displayed, only their state</span><button type="button" class="btn sm primary" id="pv-add-btn">+ Add Gateway Provider</button></h2>
           <div id="pv-list"><div class="state loading">Loading providers…</div></div>
         </div>
 
-        <div class="panel">
+        <div class="panel" id="ra-panel">
           <h2>Register an API</h2>
           <p class="small muted" style="margin-bottom:.8rem">
             Pick a provider, load its model list from the service, then choose a model and a role. Prices come from the
@@ -731,7 +974,7 @@
           <div class="btn-row"><button class="btn primary" id="ra-register" disabled>Register</button><span class="small faint" id="ra-note"></span></div>
         </div>
 
-        <div class="panel">
+        <div class="panel" id="fl-prov-panel">
           <h2>Cloud GPU providers <span class="spacer"></span><button class="btn sm" id="fl-cloud-toggle">Toggle cloud</button></h2>
           <div id="fl-providers"><div class="state loading">Loading providers…</div></div>
         </div>
@@ -814,16 +1057,16 @@
         </div>
 
         <div class="panel">
-          <h2>Service key <span class="spacer"></span><span class="hint">internal / full surface · <code>/api2</code></span></h2>
+          <h2>Service key <span class="spacer"></span><span class="hint" id="ac-service-hint">internal / full surface · <code>/api2</code></span></h2>
           <div id="ac-service" class="state loading">Loading…</div>
-          <p class="small muted" style="margin-top:.7rem">
+          <p class="small muted" id="ac-service-desc" style="margin-top:.7rem">
             This is <code>CASCADE_API_KEY</code> from <code>.env</code>. It is the stack-wide credential and reaches every
             endpoint below, including Anthropic Messages and the realtime socket. Keep it inside the trust boundary —
             for people and external apps, issue a personal key instead.
           </p>
         </div>
 
-        <div class="panel">
+        <div class="panel" id="ac-personal-panel">
           <h2><span data-i18n="cascade.access.personalKeys">Personal API keys</span> <span class="spacer"></span><span class="hint">metered per user · <code>/api/llm/v1</code> · <code>nbk_…</code></span></h2>
           <p class="small muted" style="margin-bottom:.8rem" data-i18n="cascade.access.personalKeysDesc">
             Personal API keys are scoped to each user account and metered through the Billing portal. Create, inspect and revoke personal keys directly in Billing &amp; Credits.
@@ -898,7 +1141,7 @@
         <h1>Diagnostics</h1>
         <p class="sub">Raw gateway surfaces for when a number above looks wrong.</p>
 
-        <div class="panel">
+        <div class="panel" id="dx-bindings-panel">
           <h2>Direct bindings <span class="hint">routes that deliberately bypass the gateway</span></h2>
           <div id="dx-bindings" class="stack"></div>
         </div>
@@ -919,8 +1162,40 @@
         </div>
       </section>
 
-      <footer class="page">Cascade LLM Gateway — NetAI Stack SE</footer>
+      <footer class="page" id="page-footer">Cascade LLM Gateway — NetAI Stack SE</footer>
     </main>
+  </div>
+
+  <div id="auth-gate" hidden>
+    <div class="auth-card">
+      <div class="auth-head">
+        <svg width="36" height="36" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+          <rect x="2" y="2" width="32" height="32" rx="9" fill="#0f172a" stroke="#2dd4bf" stroke-width="2"/>
+          <path d="M10 13h10l-3 5h9l-9 9 2.5-6H10l3-8z" fill="#2dd4bf"/>
+        </svg>
+        <div>
+          <h1>Cascade LLM Admin</h1>
+          <p>Sign in to manage routing, upstreams, and API keys.</p>
+        </div>
+      </div>
+      <form id="auth-form">
+        <label class="f" id="auth-user-wrap">
+          <span>Username</span>
+          <input type="text" id="auth-user" autocomplete="username" value="admin">
+        </label>
+        <label class="f" id="auth-pass-wrap">
+          <span>Password</span>
+          <input type="password" id="auth-pass" autocomplete="current-password" placeholder="Enter password">
+        </label>
+        <label class="f" id="auth-key-wrap" hidden>
+          <span>Admin Key</span>
+          <input type="password" id="auth-admin-key" autocomplete="off" placeholder="x-cascade-admin-key">
+        </label>
+        <div id="auth-err" class="state error" hidden style="margin-bottom:.7rem"></div>
+        <button type="submit" class="btn primary" id="auth-submit" style="width:100%">Sign in</button>
+      </form>
+      <p class="small faint" style="margin-top:.85rem">Configured via <code>CASCADE_ADMIN_USER</code> and <code>CASCADE_ADMIN_PASSWORD_MD5</code> in <code>.env</code>.</p>
+    </div>
   </div>
 
   <div id="toasts"></div>
@@ -1092,6 +1367,88 @@ function toast(msg, kind = "ok", ms = 4200) {
   setTimeout(() => t.remove(), ms);
 }
 
+let authState = {
+  standalone: false,
+  login_enabled: false,
+  admin_key_configured: false,
+  auth_configured: false,
+  authenticated: true,
+  username: null,
+  auth_method: null,
+};
+let consoleStarted = false;
+
+const isStandalone = () => Boolean(authState.standalone || cache.overview?.standalone);
+const hasProvisioner = () => cache.overview?.provisioner?.configured ?? !authState.standalone;
+const hasHostEngine = () => cache.overview?.host_engine?.configured ?? !authState.standalone;
+
+function applyStandaloneChrome(standalone) {
+  if (!standalone) return;
+  const link = $("#hdr-brand-link");
+  if (link) { link.href = "#overview"; link.title = "Cascade LLM"; }
+  const sub = $("#hdr-subtitle");
+  if (sub) sub.textContent = "Standalone AI Gateway";
+  const foot = $("#page-footer");
+  if (foot) foot.textContent = "Cascade LLM Gateway — Standalone";
+}
+
+function updateAuthBadge() {
+  const wrap = $("#hdr-auth"), usr = $("#hdr-user");
+  if (!wrap) return;
+  if (authState.authenticated && authState.auth_method === "session") {
+    wrap.hidden = false;
+    if (usr) usr.textContent = authState.username || "admin";
+  } else {
+    wrap.hidden = true;
+  }
+}
+
+function openAuthGate(errMessage) {
+  stopPolling();
+  if (engineTimer) { clearInterval(engineTimer); engineTimer = null; }
+  const gate = $("#auth-gate");
+  if (!gate) return;
+  const useMd5 = !!authState.login_enabled;
+  $("#auth-user-wrap").hidden = !useMd5;
+  $("#auth-pass-wrap").hidden = !useMd5;
+  $("#auth-key-wrap").hidden = useMd5;
+  const errEl = $("#auth-err");
+  if (errMessage) { errEl.textContent = errMessage; errEl.hidden = false; }
+  else { errEl.textContent = ""; errEl.hidden = true; }
+  gate.hidden = false;
+  const focusTarget = useMd5 ? ($("#auth-user").value ? $("#auth-pass") : $("#auth-user")) : $("#auth-admin-key");
+  setTimeout(() => focusTarget && focusTarget.focus(), 20);
+}
+
+function closeAuthGate() {
+  const gate = $("#auth-gate");
+  if (gate) gate.hidden = true;
+  const errEl = $("#auth-err");
+  if (errEl) { errEl.textContent = ""; errEl.hidden = true; }
+}
+
+function applyOverviewVisibility(d) {
+  if (!d) return;
+  applyStandaloneChrome(!!d.standalone);
+  const showEngine = d.host_engine?.configured !== false;
+  const showFleet = d.provisioner?.configured !== false;
+  const engTab = $('.side button.tab[data-view="engine"]');
+  const flTab = $('.side button.tab[data-view="fleet"]');
+  if (engTab) engTab.style.display = showEngine ? "" : "none";
+  if (flTab) flTab.style.display = showFleet ? "" : "none";
+  const raPanel = $("#ra-panel"), flProv = $("#fl-prov-panel"), dxBind = $("#dx-bindings-panel");
+  if (raPanel) raPanel.style.display = showFleet ? "" : "none";
+  if (flProv) flProv.style.display = showFleet ? "" : "none";
+  if (dxBind) dxBind.style.display = d.standalone ? "none" : "";
+  const pvSub = $("#pv-sub");
+  if (pvSub && !showFleet) {
+    pvSub.textContent = "Manage OpenAI-compatible, Anthropic, Gemini, Ollama, and custom gateway providers stored in Cascade.";
+  }
+  if ((activeView === "engine" && !showEngine) || (activeView === "fleet" && !showFleet)) {
+    showView("overview");
+  }
+}
+
 /**
  * Fetch with an honest failure. `fetch` only rejects on a *network* error, so
  * without the status check a 403 (missing admin key) resolved happily and the
@@ -1104,7 +1461,7 @@ async function api(path, { method = "GET", body, headers = {}, timeout = 20000 }
   let resp;
   try {
     resp = await fetch(API.u(path), {
-      method, signal: ctrl.signal,
+      method, signal: ctrl.signal, credentials: "same-origin",
       headers: body === undefined ? headers : { "Content-Type": "application/json", ...headers },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
@@ -1119,6 +1476,11 @@ async function api(path, { method = "GET", body, headers = {}, timeout = 20000 }
   let json = null;
   try { json = text ? JSON.parse(text) : null; } catch { /* non-JSON (markdown, prometheus) */ }
   if (!resp.ok) {
+    if (resp.status === 401 && path !== "/web/api/auth/login" && (authState.login_enabled || (authState.standalone && authState.admin_key_configured))) {
+      authState.authenticated = false;
+      updateAuthBadge();
+      openAuthGate("Session expired — please sign in again.");
+    }
     const err = new Error(extractError(json, text) || `HTTP ${resp.status}`);
     err.status = resp.status;
     throw err;
@@ -1393,15 +1755,16 @@ async function refreshOverview() {
   try { d = cache.overview = await api("/web/api/overview"); }
   catch (e) { errorState(host, e); $("#hdr-status").textContent = "gateway unreachable"; $("#hdr-status").className = "badge err"; return; }
 
+  applyOverviewVisibility(d);
   $("#hdr-status").textContent = d.status === "ok" ? "operational" : "degraded";
   $("#hdr-status").className = "badge " + (d.status === "ok" ? "ok" : "warn");
   $("#foot-uptime").textContent = "uptime " + fmtUptime(d.uptime_seconds);
   $("#foot-admin").textContent = d.admin_key_required
-    ? (d.caller_is_admin ? "admin key accepted" : "read-only — admin key missing")
-    : "admin key not configured";
+    ? (d.caller_is_admin ? (authState.auth_method === "session" ? "signed in (" + (authState.username || "admin") + ")" : "admin key accepted") : "read-only — admin auth required")
+    : "admin auth not configured";
   $("#ov-prov-note").textContent = d.provisioner.configured
     ? (d.provisioner.reachable ? "provisioner reachable" : "provisioner NOT reachable")
-    : "provisioner integration disabled";
+    : (d.standalone ? "standalone mode" : "provisioner integration disabled");
 
   clear(host);
   const stat = (k, v, s) => el("div", { class: "stat" }, [
@@ -1413,8 +1776,10 @@ async function refreshOverview() {
     stat("Main / aux reachable", (d.inference_reachable ? "main ✓" : "main ✗") + " · " + (d.auxiliary_reachable ? "aux ✓" : "aux ✗"), d.cascade_model),
     stat("Providers", fmtInt(d.providers.total), `${d.providers.enabled} enabled · ${d.providers.with_key} keyed`),
     stat("Fallbacks", fmtInt(d.metrics.fallback_count), Object.keys(d.metrics.fallback_by_reason).length + " reasons triggered"),
-    stat("GPU fleet", d.provisioner.reachable ? "reachable" : d.provisioner.configured ? "unreachable" : "disabled",
-         `${d.extraction_backends} extraction backends`),
+    (d.standalone && !d.provisioner.configured)
+      ? stat("Mode", "standalone", `${d.extraction_backends} extraction backends`)
+      : stat("GPU fleet", d.provisioner.reachable ? "reachable" : d.provisioner.configured ? "unreachable" : "disabled",
+           `${d.extraction_backends} extraction backends`),
   );
 
   clear($("#ov-chart")).append(barChart(
@@ -1461,7 +1826,7 @@ async function runRouteTest(prompt, hint) {
   const t0 = performance.now();
   let resp, text;
   try {
-    resp = await fetch(API.u("/v1/chat/completions"), { method: "POST", headers, body: JSON.stringify(body) });
+    resp = await fetch(API.u("/v1/chat/completions"), { method: "POST", credentials: "same-origin", headers, body: JSON.stringify(body) });
     text = await resp.text();
   } catch (e) {
     clear(out).append(el("div", { class: "state error", text: "Request failed: " + e.message }));
@@ -1952,7 +2317,7 @@ function renderHudTooltip(node) {
     return `<strong>Cascade LLM Gateway (:3000)</strong>
       <div class="tt-row"><span>Active Strategy</span><span class="tt-val">${(ov.routing?.strategy || "round_robin").toUpperCase()}</span></div>
       <div class="tt-row"><span>Routed Total</span><span class="tt-val">${fmtInt(ov.metrics?.requests_total || 0)} requests</span></div>
-      <div class="tt-row"><span>Active Upstreams</span><span class="tt-val">${ov.registry?.serving || 3} nodes</span></div>
+      <div class="tt-row"><span>Active Upstreams</span><span class="tt-val">${ov.registry?.serving ?? 0} nodes</span></div>
       <div class="tt-row"><span>Uptime</span><span class="tt-val">${fmtUptime(ov.uptime_seconds)}</span></div>
       <div class="small faint" style="margin-top:.4rem">Ziehen zum Verschieben</div>`;
   }
@@ -1979,7 +2344,11 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
   const tgt = HUD_TARGETS.find((x) => x.id === targetId) || HUD_TARGETS[0];
 
   if (statusEl) {
-    statusEl.innerHTML = `<span class="state loading" style="padding:0">Sende Request an <code>${ep.path}</code> (${tgt.title})…</span>`;
+    clear(statusEl).append(
+      el("span", { class: "state loading", style: { padding: "0" } }, [
+        "Sende Request an ", el("code", { text: ep.path }), ` (${tgt.title})…`,
+      ]),
+    );
   }
   if (metaEl) metaEl.textContent = "In Bearbeitung…";
 
@@ -2005,7 +2374,7 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
       isAudio = true;
       routeLabelFallback = "OmniVoice (TTS)";
     } else if (ep.id === "stt" || ep.id === "diarize") {
-      const wavResp = await fetch(API.u("/web/test-ping.wav"));
+      const wavResp = await fetch(API.u("/web/test-ping.wav"), { credentials: "same-origin" });
       if (!wavResp.ok) throw new Error("test-ping.wav konnte nicht geladen werden");
       const wavBlob = await wavResp.blob();
       const fd = new FormData();
@@ -2039,6 +2408,7 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
 
     resp = await fetch(API.u(targetUrl), {
       method: fetchMethod,
+      credentials: "same-origin",
       headers,
       body: fetchBody || undefined
     });
@@ -2062,7 +2432,14 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
         audioBox.appendChild(ctrl);
       }
       if (statusEl) {
-        statusEl.innerHTML = `<strong style="color:var(--success)">🔊 200 OK</strong> · Route: <span style="color:var(--accent);font-weight:600">${actualRoute}</span> · <strong>${latencyMs} ms</strong> · Audio (${(blob.size / 1024).toFixed(1)} KB)`;
+        clear(statusEl).append(
+          el("strong", { style: { color: "var(--success)" }, text: "🔊 200 OK" }),
+          " · Route: ",
+          el("span", { style: { color: "var(--accent)", fontWeight: "600" }, text: actualRoute }),
+          " · ",
+          el("strong", { text: `${latencyMs} ms` }),
+          ` · Audio (${(blob.size / 1024).toFixed(1)} KB)`,
+        );
       }
       if (metaEl) metaEl.textContent = new Date().toLocaleTimeString();
       finishHudPulseWithResponse(pulse, tgt.id, ep.id, true);
@@ -2092,7 +2469,15 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
       }
 
       if (statusEl) {
-        statusEl.innerHTML = `<strong style="color:var(--success)">🟢 200 OK</strong> · Route: <span style="color:var(--accent);font-weight:600">${actualRoute}</span> · <strong>${latencyMs} ms</strong> · Antwort: <span style="color:var(--text);font-weight:bold">"${answer}"</span>`;
+        clear(statusEl).append(
+          el("strong", { style: { color: "var(--success)" }, text: "🟢 200 OK" }),
+          " · Route: ",
+          el("span", { style: { color: "var(--accent)", fontWeight: "600" }, text: actualRoute }),
+          " · ",
+          el("strong", { text: `${latencyMs} ms` }),
+          " · Antwort: ",
+          el("span", { style: { color: "var(--text)", fontWeight: "bold" }, text: `"${answer}"` }),
+        );
       }
       if (metaEl) metaEl.textContent = new Date().toLocaleTimeString();
 
@@ -2101,7 +2486,11 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
     } else {
       const errDetail = json?.error?.message || json?.error || (text ? text.slice(0, 100) : `HTTP ${resp.status}`);
       if (statusEl) {
-        statusEl.innerHTML = `<strong style="color:var(--error)">🔴 HTTP ${resp.status}</strong> (${latencyMs} ms): <code>${errDetail}</code>`;
+        clear(statusEl).append(
+          el("strong", { style: { color: "var(--error)" }, text: `🔴 HTTP ${resp.status}` }),
+          ` (${latencyMs} ms): `,
+          el("code", { text: String(errDetail) }),
+        );
       }
       if (metaEl) metaEl.textContent = new Date().toLocaleTimeString();
       finishHudPulseWithResponse(pulse, tgt.id, ep.id, false);
@@ -2110,7 +2499,11 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
   } catch (err) {
     latencyMs = Math.round(performance.now() - t0);
     if (statusEl) {
-      statusEl.innerHTML = `<strong style="color:var(--error)">🔴 Netzwerkfehler</strong> (${latencyMs} ms): <code>${err.message}</code>`;
+      clear(statusEl).append(
+        el("strong", { style: { color: "var(--error)" }, text: "🔴 Netzwerkfehler" }),
+        ` (${latencyMs} ms): `,
+        el("code", { text: err.message }),
+      );
     }
     if (metaEl) metaEl.textContent = new Date().toLocaleTimeString();
     finishHudPulseWithResponse(pulse, tgt.id, ep.id, false);
@@ -2779,19 +3172,40 @@ function roundRect(ctx, x, y, width, height, radius) {
 async function refreshHud() {
   initHudCanvas();
 
-  const [ovR, gpuR, engR, modelsR, fleetR] = await Promise.allSettled([
-    api("/web/api/overview"),
-    api("/web/api/host-engine/hud"),
-    api("/web/api/host-engine/engine"),
-    api("/web/api/host-engine/models"),
-    prov("inference-nodes/telemetry"),
-  ]);
+  let ov = cache.overview || {};
+  if (ov.provisioner === undefined && ov.host_engine === undefined) {
+    try { ov = cache.overview = await api("/web/api/overview"); applyOverviewVisibility(ov); } catch {}
+  }
 
-  const ov = ovR.status === "fulfilled" ? (cache.overview = ovR.value) : (cache.overview || {});
-  const gpu = gpuR.status === "fulfilled" ? (hudGpuData = gpuR.value) : (hudGpuData || {});
-  const eng = engR.status === "fulfilled" ? (hudEngineData = engR.value) : (hudEngineData || {});
-  const hModels = modelsR.status === "fulfilled" ? (hudHostModels = cache.hostModels = modelsR.value) : (hudHostModels || {});
-  if (fleetR.status === "fulfilled") hudFleetTelemetry = fleetR.value;
+  const calls = [api("/web/api/overview")];
+  const engineOn = hasHostEngine();
+  const provOn = hasProvisioner();
+  if (engineOn) {
+    calls.push(
+      api("/web/api/host-engine/hud"),
+      api("/web/api/host-engine/engine"),
+      api("/web/api/host-engine/models"),
+    );
+  }
+  if (provOn) {
+    calls.push(prov("inference-nodes/telemetry"));
+  }
+  const settled = await Promise.allSettled(calls);
+  let idx = 0;
+  const ovR = settled[idx++];
+  const gpuR = engineOn ? settled[idx++] : null;
+  const engR = engineOn ? settled[idx++] : null;
+  const modelsR = engineOn ? settled[idx++] : null;
+  const fleetR = provOn ? settled[idx++] : null;
+
+  if (ovR && ovR.status === "fulfilled") {
+    ov = cache.overview = ovR.value;
+    applyOverviewVisibility(ov);
+  }
+  const gpu = gpuR && gpuR.status === "fulfilled" ? (hudGpuData = gpuR.value) : (hudGpuData || {});
+  if (engR && engR.status === "fulfilled") hudEngineData = engR.value;
+  const hModels = modelsR && modelsR.status === "fulfilled" ? (hudHostModels = cache.hostModels = modelsR.value) : (hudHostModels || {});
+  if (fleetR && fleetR.status === "fulfilled") hudFleetTelemetry = fleetR.value;
 
   const activeMain = (hModels?.main || []).find((m) => m.active);
   if (activeMain) {
@@ -2799,6 +3213,9 @@ async function refreshHud() {
     HUD_TARGETS[0].sub = activeMain.model_name || activeMain.profile;
     const optMain = $("#hud-sim-route option[value='chat-main']");
     if (optMain) optMain.textContent = `Chat → ${HUD_TARGETS[0].title} (${HUD_TARGETS[0].sub})`;
+  } else if (!engineOn) {
+    HUD_TARGETS[0].title = ov.cascade_model || "main";
+    HUD_TARGETS[0].sub = ov.main_model || "Main LLM";
   }
   const activeAux = (hModels?.aux || []).find((m) => m.active);
   if (activeAux) {
@@ -2806,6 +3223,9 @@ async function refreshHud() {
     HUD_TARGETS[1].sub = activeAux.model_name || activeAux.profile;
     const optAux = $("#hud-sim-route option[value='chat-aux']");
     if (optAux) optAux.textContent = `Chat/Aux → ${HUD_TARGETS[1].title} (${HUD_TARGETS[1].sub})`;
+  } else if (!engineOn) {
+    HUD_TARGETS[1].title = "auxiliary";
+    HUD_TARGETS[1].sub = ov.small_model || "Aux LLM";
   }
   const activeEmb = (hModels?.embedding || []).find((m) => m.active);
   if (activeEmb) {
@@ -2813,7 +3233,9 @@ async function refreshHud() {
   }
 
   const fNodes = hudFleetTelemetry?.nodes || [];
-  if (fNodes.length > 0) {
+  if (!provOn) {
+    HUD_TARGETS[7].sub = "Standalone (no provisioner)";
+  } else if (fNodes.length > 0) {
     HUD_TARGETS[7].sub = fNodes.map((n) => `${n.gpu_name || n.provider}: ${n.gpu_percent != null ? n.gpu_percent.toFixed(0) + "%" : "aktiv"}`).join(", ").slice(0, 30);
   } else {
     HUD_TARGETS[7].sub = "Provisioner Pool (standby)";
@@ -2825,20 +3247,29 @@ async function refreshHud() {
 
   const strat = ov.routing?.strategy || "round_robin";
   $("#hud-stat-strategy").textContent = strat.toUpperCase();
-  $("#hud-stat-strategy-sub").textContent = `Port :3000 · ${ov.large_model_multimodal ? "Multimodal Main" : "Hybrid Text+VLM"}`;
+  $("#hud-stat-strategy-sub").textContent = `Port :${ov.port || 3000} · ${ov.large_model_multimodal ? "Multimodal Main" : "Hybrid Text+VLM"}`;
 
   const gpuObj = gpu.gpu || {};
-  if (gpuObj.mem_percent != null) {
+  const gpuTitle = $("#hud-stat-gpu")?.previousElementSibling;
+  if (!engineOn) {
+    HUD_TARGETS[2].title = "Gateway Core";
+    HUD_TARGETS[2].sub = "Standalone Rust Runtime";
+    if (gpuTitle) gpuTitle.textContent = "Gateway Uptime";
+    $("#hud-stat-gpu").textContent = fmtUptime(ov.uptime_seconds);
+    $("#hud-stat-gpu-sub").textContent = `Port :${ov.port || 3000} · ${ov.standalone ? "Standalone Mode" : "Host telemetry off"}`;
+  } else if (gpuObj.mem_percent != null) {
+    if (gpuTitle) gpuTitle.textContent = "Local Intel Arc GPU";
     const utilStr = gpuObj.percent != null ? `${gpuObj.percent.toFixed(0)}% Load · ` : "";
     $("#hud-stat-gpu").textContent = `${utilStr}${gpuObj.mem_percent.toFixed(1)}% VRAM`;
     $("#hud-stat-gpu-sub").textContent = `${(gpuObj.used_mb / 1024).toFixed(1)} / ${(gpuObj.total_mb / 1024).toFixed(1)} GB · ${gpuObj.power_w ?? "—"}W (${gpuObj.device || "Arc Pro B50"})`;
   } else {
+    if (gpuTitle) gpuTitle.textContent = "Local Intel Arc GPU";
     $("#hud-stat-gpu").textContent = "—";
     $("#hud-stat-gpu-sub").textContent = "Arc Pro B50 (Xe2)";
   }
 
-  const nodesCount = ov.registry?.nodes || 3;
-  const servingCount = ov.registry?.serving || 3;
+  const nodesCount = ov.registry?.nodes ?? 0;
+  const servingCount = ov.registry?.serving ?? 0;
   $("#hud-stat-upstreams").textContent = `${servingCount} / ${nodesCount} Serving`;
   $("#hud-stat-upstreams-sub").textContent = `${ov.providers?.total || 0} external providers · ${ov.extraction_backends || 1} extraction backend`;
 
@@ -2880,7 +3311,7 @@ async function refreshBackends() {
   const nodes = d.nodes || [];
   if (!nodes.length) {
     emptyState(host, "No dynamic nodes registered",
-      "No external node is registered. Nodes appear here once a provider is registered on the Providers page or the GPU provisioner registers one.");
+      "Use “+ Add upstream node” above or add a provider on the Providers page to route traffic.");
   } else {
     const t = el("table", {}, [el("thead", {}, [el("tr", {}, [
       el("th", { text: "" }), el("th", { text: "Role" }), el("th", { text: "Label / model" }),
@@ -2923,7 +3354,7 @@ async function refreshBackends() {
     .map((n) => (n.label || n.id) + (n.healthy ? "" : " (unhealthy)"));
   clear(defs).append(
     el("p", { class: "small muted", style: { marginBottom: ".6rem" },
-      text: "These are the fallback URLs from the running stack configuration (engine-specific container names). A registered node, when present, wins; the “Served by” line names it. “— none —” means no local engine is configured for that role." }),
+      text: "Fallback URLs from the gateway environment configuration. Active registered nodes always take precedence; “Served by” shows which registered node answers." }),
     el("dl", { class: "kv" }, Object.entries(d.defaults || {}).flatMap(([role, url]) => {
       const s = servedBy(role);
       return [
@@ -2999,6 +3430,49 @@ $("#bk-strategy-save").addEventListener("click", async () => {
   } catch (e) { toast("Could not change strategy: " + e.message, "err"); }
 });
 
+$("#bk-add-submit").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  const note = $("#bk-add-note");
+  const role = $("#bk-add-role").value;
+  const url = $("#bk-add-url").value.trim();
+  if (!url.startsWith("http://") && !url.startsWith("https://")) {
+    toast("Endpoint URL must start with http:// or https://", "err", 6000);
+    return;
+  }
+  const payload = {
+    endpoint_url: url,
+    weight: Math.max(1, Math.min(64, parseInt($("#bk-add-weight").value || "1", 10) || 1)),
+    active: true,
+  };
+  const label = $("#bk-add-label").value.trim();
+  const model = $("#bk-add-model").value.trim();
+  const bearer = $("#bk-add-key").value.trim();
+  const provider = $("#bk-add-provider").value.trim();
+  if (label) payload.label = label;
+  if (model) payload.model = model;
+  if (bearer) payload.bearer_token = bearer;
+  if (provider) payload.provider = provider;
+  btn.disabled = true;
+  if (note) note.textContent = "Registering…";
+  try {
+    await api("/web/api/upstreams/" + encodeURIComponent(role), { method: "PUT", body: payload });
+    ["bk-add-url", "bk-add-label", "bk-add-model", "bk-add-key"].forEach((id) => { $("#" + id).value = ""; });
+    $("#bk-add-weight").value = "1";
+    $("#bk-add-provider").value = "";
+    const det = $("#bk-add-details");
+    if (det) det.open = false;
+    if (note) note.textContent = "";
+    cache.upstreams = null;
+    toast("Upstream node registered for role " + role + ".");
+    await refreshBackends();
+  } catch (err) {
+    if (note) note.textContent = "Failed: " + err.message;
+    toast("Register node failed: " + err.message, "err", 8000);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 /* --- image role probe --------------------------------------------------- */
 $("#img-run").addEventListener("click", async (e) => {
   const btn = e.currentTarget;
@@ -3014,6 +3488,7 @@ $("#img-run").addEventListener("click", async (e) => {
   try {
     const resp = await fetch(API.u("/v1/images/generations"), {
       method: "POST",
+      credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
@@ -3916,15 +4391,16 @@ function providerRow(badges, metaLines, actions) {
 async function refreshProviders() {
   const host = $("#pv-list");
   loading(host, "Loading providers");
+  const provOn = hasProvisioner();
   const [gw, ext, inst, nodes] = await Promise.all([
     api("/web/api/providers").catch((e) => ({ error: e })),
-    prov("external-llms").catch((e) => ({ error: e })),
-    prov("inference-nodes").catch((e) => ({ error: e })),
+    provOn ? prov("external-llms").catch((e) => ({ error: e })) : Promise.resolve({ entries: [] }),
+    provOn ? prov("inference-nodes").catch((e) => ({ error: e })) : Promise.resolve({ nodes: [] }),
     registryNodes(),
   ]);
   // Build only when the data changed; an identical poll leaves the DOM untouched.
   const norm = (x) => (x && x.error ? { error: x.error.message } : x);
-  const sig = JSON.stringify([norm(gw), norm(ext), norm(inst), nodes]);
+  const sig = JSON.stringify([norm(gw), norm(ext), norm(inst), nodes, provOn]);
   const gwRows = Array.isArray(gw) ? gw : [];
   providerCache = gwRows;
   if (host._sig === sig && host.dataset.ready === "1") return;
@@ -3953,7 +4429,7 @@ async function refreshProviders() {
     ]));
   });
 
-  if (ext && ext.error) rows.push(el("div", { class: "state error", text: "External APIs unavailable: " + ext.error.message }));
+  if (provOn && ext && ext.error) rows.push(el("div", { class: "state error", text: "External APIs unavailable: " + ext.error.message }));
   else (ext.entries || []).forEach((e) => {
     const regs = nodes.filter((n) => String(n.id || "").startsWith("ext-api-" + e.id + "-"));
     const serving = regs.filter((n) => n.active && n.healthy).length;
@@ -3990,7 +4466,7 @@ async function refreshProviders() {
     ]));
   });
 
-  if (inst && inst.error) rows.push(el("div", { class: "state error", text: "Hosted nodes unavailable: " + inst.error.message }));
+  if (provOn && inst && inst.error) rows.push(el("div", { class: "state error", text: "Hosted nodes unavailable: " + inst.error.message }));
   else (inst.nodes || []).filter((n) => n.provider === "pollinations").forEach((n) => {
     const md = n.metadata || {};
     const rid = md.cascade_backend_id || n.instance_id;
@@ -4009,10 +4485,12 @@ async function refreshProviders() {
   });
 
   clear(host);
-  if (!rows.length) emptyState(host, "No providers", "Register an API below to put an external model or Pollinations into routing.");
+  if (!rows.length) emptyState(host, "No providers",
+    provOn ? "Register an API below to put an external model or Pollinations into routing."
+           : "Click “+ Add Gateway Provider” above to configure an OpenAI, Anthropic, Gemini, Ollama, or custom provider.");
   else rows.forEach((r) => host.append(r));
   $("#cnt-providers").textContent = gwRows.length + ((ext.entries || []).length || 0) + ((inst.nodes || []).filter((n) => n.provider === "pollinations").length || 0);
-  if (typeof renderProvProviders === "function") renderProvProviders().catch(() => {});
+  if (provOn && typeof renderProvProviders === "function") renderProvProviders().catch(() => {});
 }
 
 /* ---- Register an API ------------------------------------------------------ */
@@ -4026,7 +4504,9 @@ async function loadRoleCatalog() {
     roleCatalog = d.role_catalog || [];
   } catch (err) {
     roleCatalog = null;
-    toast("Role catalog unavailable: " + err.message, "err", 8000);
+    if (err.status !== 401 && err.status !== 403) {
+      toast("Role catalog unavailable: " + err.message, "err", 8000);
+    }
   }
 }
 
@@ -4034,7 +4514,12 @@ async function loadRoleCatalog() {
 function fillRoleSelect(sel, allowed) {
   const s = typeof sel === "string" ? $(sel) : sel;
   const cur = s.value; clear(s);
-  const roles = (roleCatalog || []).filter((r) => !allowed || allowed.includes(r.role));
+  const fallback = [
+    { role: "main", path: "/v1/chat/completions" },
+    { role: "auxiliary", path: "/v1/chat/completions" },
+  ];
+  const source = (roleCatalog && roleCatalog.length) ? roleCatalog : fallback;
+  const roles = source.filter((r) => !allowed || allowed.includes(r.role));
   if (!roles.length) {
     s.append(el("option", { attrs: { value: "" }, text: roleCatalog ? "no roles" : "role catalog unavailable" }));
     s.disabled = true; return;
@@ -4079,6 +4564,7 @@ function priceSource(m) {
 
 async function raLoadCatalog() {
   await loadRoleCatalog();
+  if (!hasProvisioner()) return;
   try {
     raCatalog = await prov("provider-catalog", { timeout: 15000 });
   } catch (err) {
@@ -4106,7 +4592,7 @@ async function raLoadCatalog() {
  * (case-insensitive, every typed word must occur), renders at most MP_MAX rows and
  * keeps the select's optgroups (kind fits / kind unknown) as list headers. */
 const MP_MAX = 100;
-function attachModelPicker(sel, input, list) {
+function attachModelPicker(sel, input, list, { allowFreeText = false } = {}) {
   let userQuery = "", active = -1, shown = [];
   const isOpen = () => !list.hidden;
   const optionsOf = () => {
@@ -4121,9 +4607,10 @@ function attachModelPicker(sel, input, list) {
   function syncDisplay() {
     input.disabled = sel.disabled;
     const first = sel.options[0];
-    input.placeholder = first && !first.value ? first.textContent : "";
+    input.placeholder = allowFreeText ? "Type model id or click Load models…" : (first && !first.value ? first.textContent : "");
     if (document.activeElement === input) return;
-    input.value = sel.value || "";
+    if (sel.value) input.value = sel.value;
+    else if (!allowFreeText) input.value = "";
   }
   function setActive(i) {
     if (!shown.length) return;
@@ -4172,7 +4659,12 @@ function attachModelPicker(sel, input, list) {
   }
   input.addEventListener("focus", () => { userQuery = ""; open(); input.select(); });
   input.addEventListener("click", () => { if (!isOpen()) { userQuery = ""; open(); } input.select(); });
-  input.addEventListener("input", () => { userQuery = input.value; open(); if (userQuery) setActive(0); });
+  input.addEventListener("input", () => {
+    userQuery = input.value;
+    if (allowFreeText && sel.value && sel.value !== input.value.trim()) sel.value = "";
+    open();
+    if (userQuery) setActive(0);
+  });
   input.addEventListener("keydown", (e) => {
     if (e.key === "ArrowDown") { e.preventDefault(); if (!isOpen()) open(); setActive(active + 1); }
     else if (e.key === "ArrowUp") { e.preventDefault(); if (!isOpen()) open(); setActive(active < 0 ? shown.length - 1 : active - 1); }
@@ -4242,11 +4734,11 @@ function raSyncForm() {
   const kb = $("#ra-key-badge"), kh = $("#ra-key-hint"), ki = $("#ra-key");
   if (kb && kh && ki) {
     if (entry && entry.has_key) {
-      kb.innerHTML = `<span class="badge ok">✓ gespeichert (…${entry.key_last4 || "set"}${entry.key_source === "env" ? " · .env" : ""})</span>`;
+      clear(kb).append(badge(`✓ gespeichert (…${entry.key_last4 || "set"}${entry.key_source === "env" ? " · .env" : ""})`, "ok"));
       ki.placeholder = "Gespeicherter Key aktiv (leer lassen zum Verwenden)";
       kh.textContent = "Ein API-Key ist bereits hinterlegt. Leer lassen, um ihn zu verwenden, oder neuen Key eingeben.";
     } else {
-      kb.innerHTML = `<span class="badge idle">kein Key</span>`;
+      clear(kb).append(badge("kein Key", "idle"));
       ki.placeholder = "(empty for open endpoints)";
       kh.textContent = "Write-only. Sent to the provisioner for storage; never displayed again.";
     }
@@ -4319,8 +4811,6 @@ $("#ra-register").addEventListener("click", async (e) => {
   finally { btn.disabled = false; }
 });
 
-raLoadCatalog();
-
 let peModels = []; // discovered rows for the provider being edited: [{id, kind, ...}]
 
 /* Model select for the edit form: fitting kinds first, unknown kinds flagged, the
@@ -4334,13 +4824,13 @@ function fillPeModels(selected) {
     sel.append(el("optgroup", { attrs: { label: "current" } }, [el("option", { attrs: { value: selected }, text: selected })]));
   }
   if (!matching.length && !unknown.length && !selected) {
-    sel.append(el("option", { attrs: { value: "" }, text: "— load models first —" }));
+    sel.append(el("option", { attrs: { value: "" }, text: "— load models or type model id —" }));
   }
   if (matching.length) {
     sel.append(el("optgroup", { attrs: { label: "kind fits " + role } }, matching.map((m) => el("option", { attrs: { value: m.id }, text: m.id + " — " + fmtCtx(m.context_length) + " — " + fmtPrice(m) }))));
   }
   if (unknown.length) {
-    sel.append(el("optgroup", { attrs: { label: "kind unknown — check before saving" } }, unknown.map((m) => el("option", { attrs: { value: m.id }, text: m.id + " — " + fmtCtx(m.context_length) + " — " + fmtPrice(m) }))));
+    sel.append(el("optgroup", { attrs: { label: "kind unknown — check before saving" } }, unknown.map((m) => el("option", { attrs: { value: m.id }, text: m.id + (m.context_length ? " — " + fmtCtx(m.context_length) + " — " + fmtPrice(m) : "") }))));
   }
   if (selected) sel.value = selected;
 }
@@ -4353,8 +4843,10 @@ $("#pe-load-models").addEventListener("click", async (e) => {
   if (!base.startsWith("http")) { toast("Base URL must start with http:// or https://", "err", 6000); return; }
   btn.disabled = true; btn.textContent = "Loading…";
   try {
-    const d = await prov("external-llms/discover", { method: "POST", timeout: 30000,
-      body: { base_url: base, api_key: $("#pe-key").value.trim() || null } });
+    const reqBody = { base_url: base, api_key: $("#pe-key").value.trim() || null };
+    const d = hasProvisioner()
+      ? await prov("external-llms/discover", { method: "POST", timeout: 30000, body: reqBody })
+      : await api("/web/api/providers/discover", { method: "POST", timeout: 30000, body: reqBody });
     if (!d.ok) throw new Error(d.error || "no models returned");
     peModels = d.models || [];
     fillPeModels($("#pe-model").value);
@@ -4364,16 +4856,31 @@ $("#pe-load-models").addEventListener("click", async (e) => {
   } finally { btn.disabled = false; btn.textContent = "Load models"; }
 });
 
+function openNewProviderForm() {
+  resetProviderForm();
+  editingProvider = null;
+  $("#pv-editor-title").textContent = "Add gateway provider";
+  $("#pe-save").textContent = "Create & test provider";
+  $("#pe-key-hint").textContent = "Optional for local servers (Ollama, vLLM, llama.cpp); stored write-only in SQLite.";
+  $("#pe-reset").style.display = "";
+  $("#pv-editor").style.display = "";
+  $("#pv-editor").scrollIntoView({ behavior: "smooth", block: "center" });
+}
+$("#pv-add-btn").addEventListener("click", openNewProviderForm);
+
 function editProvider(p) {
   editingProvider = p;
   $("#pv-editor-title").textContent = "Edit provider: " + p.name;
+  $("#pe-save").textContent = "Save provider";
   $("#pe-name").value = p.name;
   $("#pe-type").value = (p.provider_type && p.provider_type.type) || p.provider_type || "custom";
   $("#pe-url").value = p.base_url;
   peModels = [];
   fillRoleSelect("#pe-use-as", ["main", "auxiliary"]);
   $("#pe-use-as").value = p.use_as || "main";
-  fillPeModels((p.models || [])[0] || "");
+  const currentModel = (p.models || [])[0] || "";
+  fillPeModels(currentModel);
+  if ($("#pe-model-q")) $("#pe-model-q").value = currentModel;
   $("#pe-enabled").value = p.enabled ? "true" : "false";
   $("#pe-key").value = "";
   $("#pe-key-hint").textContent = p.has_key ? "Key " + (p.key_masked || "set") + " is stored. Leave blank to keep it; a new value replaces it." : "No key stored.";
@@ -4385,8 +4892,9 @@ function editProvider(p) {
 function resetProviderForm() {
   editingProvider = null;
   $("#pv-editor-title").textContent = "Edit gateway provider";
+  $("#pe-save").textContent = "Save provider";
   $("#pv-editor").style.display = "none";
-  ["pe-name", "pe-url", "pe-key"].forEach((i) => { $("#" + i).value = ""; });
+  ["pe-name", "pe-url", "pe-key", "pe-model-q"].forEach((i) => { const f = $("#" + i); if (f) f.value = ""; });
   $("#pe-type").value = "custom";
   peModels = [];
   fillRoleSelect("#pe-use-as", ["main", "auxiliary"]);
@@ -4399,7 +4907,8 @@ function resetProviderForm() {
 $("#pe-reset").addEventListener("click", resetProviderForm);
 
 function providerPayload() {
-  const models = [$("#pe-model").value].filter(Boolean);
+  const typedModel = ($("#pe-model-q") && $("#pe-model-q").value.trim()) || "";
+  const models = [$("#pe-model").value || typedModel].filter(Boolean);
   if (!$("#pe-name").value.trim()) throw new Error("name is required");
   if (!$("#pe-url").value.trim()) throw new Error("base URL is required");
   if (!models.length) throw new Error("at least one model is required");
@@ -4443,7 +4952,15 @@ $("#pe-save").addEventListener("click", async (e) => {
       await api("/web/api/providers/" + encodeURIComponent(editingProvider.id), { method: "PUT", body: payload });
       toast("Provider updated and the pool reconciled.");
     } else {
-      throw new Error("new APIs are registered with “Register an API” above");
+      const slug = payload.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 24) || "custom";
+      const createPayload = {
+        id: "gw-" + slug + "-" + Date.now().toString(36),
+        ...payload,
+        priority: 10,
+        capabilities: { chat: true, streaming: true },
+      };
+      await api("/web/api/providers", { method: "POST", timeout: 60000, body: createPayload });
+      toast("Provider verified, saved, and added to routing.");
     }
     resetProviderForm();
     cache.upstreams = null;
@@ -4482,13 +4999,12 @@ async function refreshModels() {
   loading(roles, "Probing active models");
   loading(table, "Loading models");
 
-  const settled = await Promise.allSettled([
-    api("/web/api/active-models"),
-    api("/web/api/models"),
-    api("/web/api/host-engine/models"),
-  ]);
-  const [am, mm, hm] = settled;
-  const hostModels = hm.status === "fulfilled" ? (cache.hostModels = hm.value) : (cache.hostModels || {});
+  const calls = [api("/web/api/active-models"), api("/web/api/models")];
+  const engineOn = hasHostEngine();
+  if (engineOn) calls.push(api("/web/api/host-engine/models"));
+  const settled = await Promise.allSettled(calls);
+  const am = settled[0], mm = settled[1], hm = engineOn ? settled[2] : null;
+  const hostModels = hm && hm.status === "fulfilled" ? (cache.hostModels = hm.value) : (cache.hostModels || {});
 
   if (am.status === "fulfilled") {
     const rolesHost = clear(roles);
@@ -4593,13 +5109,13 @@ $("#st-save").addEventListener("click", saveRouting);
 
 async function openDoc(name) {
   try {
-    const r = await fetch(API.u("/web/docs/" + encodeURIComponent(name)));
+    const r = await fetch(API.u("/web/docs/" + encodeURIComponent(name)), { credentials: "same-origin" });
     showModal(name, r.ok ? await r.text() : "HTTP " + r.status);
   } catch (e) { showModal(name, "ERROR: " + e.message); }
 }
 async function openRaw(name) {
   try {
-    const r = await fetch(API.u("/web/" + name));
+    const r = await fetch(API.u("/web/" + name), { credentials: "same-origin" });
     showModal(name, r.ok ? (await r.text()).slice(0, 40000) : "HTTP " + r.status);
   } catch (e) { showModal(name, "ERROR: " + e.message); }
 }
@@ -4647,18 +5163,34 @@ async function refreshAccess() {
   try { d = cache.access = await api("/web/api/access"); }
   catch (e) { errorState(baseHost, e); errorState(svc, e); return; }
 
-  clear(baseHost).append(
-    accessUrlRow("Service-key base", d.service.base_url),
-    accessUrlRow("Personal-key base", d.user_keys.base_url),
-    el("div", { class: "small muted", text: `Public origin: ${d.public_base} · internal: ${d.service.internal_url}` }),
-  );
+  const personalPanel = $("#ac-personal-panel");
+  if (personalPanel) personalPanel.style.display = d.user_keys?.billing_available === false ? "none" : "";
+
+  if (d.standalone) {
+    clear(baseHost).append(
+      accessUrlRow("Gateway API base (OpenAI)", d.service.base_url),
+      accessUrlRow("Anthropic / Claude Code", d.claude_code ? d.claude_code.base_url : d.public_base),
+      el("div", { class: "small muted", text: `Public origin: ${d.public_base} · local: ${d.service.internal_url}` }),
+    );
+    const hintEl = $("#ac-service-hint"), descEl = $("#ac-service-desc");
+    if (hintEl) hintEl.textContent = "optional client API key · /v1/*";
+    if (descEl) {
+      descEl.textContent = "Set CASCADE_API_KEY in .env to require a bearer token (or x-api-key for Anthropic SDKs) on all /v1/* inference routes.";
+    }
+  } else {
+    clear(baseHost).append(
+      accessUrlRow("Service-key base", d.service.base_url),
+      accessUrlRow("Personal-key base", d.user_keys.base_url),
+      el("div", { class: "small muted", text: `Public origin: ${d.public_base} · internal: ${d.service.internal_url}` }),
+    );
+  }
 
   const keySet = !!d.service.key_set;
   clear(svc).append(
     el("div", { class: "row", style: { display: "flex", alignItems: "center", gap: ".6rem", flexWrap: "wrap" } }, [
       el("span", { class: "small muted", style: { minWidth: "9rem" }, text: "Key" }),
       el("code", { class: "mono", id: "ac-service-key", text: keySet ? (d.service.key_masked || "set") : "not configured" }),
-      copyButton(d.service.key_masked || "", "Copy masked"),
+      keySet ? copyButton(d.service.key_masked || "", "Copy masked") : null,
       keySet ? el("button", { class: "btn sm", text: "Reveal", on: {
         click: async (ev) => {
           const btn = ev.currentTarget;
@@ -4766,7 +5298,7 @@ async function refreshDiagnostics() {
   const mx = $("#dx-metrics");
   loading(mx, "Loading metrics");
   try {
-    const r = await fetch(API.u("/web/metrics"));
+    const r = await fetch(API.u("/web/metrics"), { credentials: "same-origin" });
     const text = await r.text();
     const series = new Map();
     for (const line of text.split("\n")) {
@@ -4789,40 +5321,135 @@ async function refreshDiagnostics() {
   // are unreachable through Caddy's /cascade/* rewrite, so the console only ever
   // links the namespaced equivalents; the raw endpoints are still documented
   // here because they are the ones an operator pastes into curl on :3006.
-  [["/web/api/overview", "overview"], ["/web/api/dashboard", "dashboard counters"], ["/web/api/v1/admin/upstreams", "registry (admin)"],
+  const rawLinks = [["/web/api/overview", "overview"], ["/web/api/dashboard", "dashboard counters"], ["/web/api/v1/admin/upstreams", "registry (admin)"],
    ["/web/api/providers", "providers"], ["/web/api/active-models", "active models"], ["/web/api/settings", "settings"],
-   ["/web/api/provisioner/status", "provisioner status"], ["/web/api/health", "gateway health"], ["/web/metrics", "prometheus"],
+   ["/web/api/health", "gateway health"], ["/web/metrics", "prometheus"],
    ["/web/api/models", "advertised models"], ["/web/api/extraction-backends", "extraction backends"],
-  ].forEach(([path, label]) => links.append(el("a", { class: "btn sm", text: label, attrs: { href: API.u(path), target: "_blank", rel: "noopener" } }), " "));
+  ];
+  if (hasProvisioner()) rawLinks.splice(6, 0, ["/web/api/provisioner/status", "provisioner status"]);
+  rawLinks.forEach(([path, label]) => links.append(el("a", { class: "btn sm", text: label, attrs: { href: API.u(path), target: "_blank", rel: "noopener" } }), " "));
 }
 
 /* =========================================================================
- * BOOT
+ * BOOT & STANDALONE AUTH
  * ========================================================================= */
+function initFallbackThemeControls() {
+  const themeBtn = $("[data-theme-toggle]");
+  if (!window.NetAITheme && themeBtn) {
+    const applyTheme = (theme) => {
+      document.documentElement.setAttribute("data-theme", theme);
+      try { localStorage.setItem("cascade-theme", theme); } catch {}
+      themeBtn.textContent = theme === "light" ? "☀ Light" : "☾ Dark";
+    };
+    let saved = "dark";
+    try { saved = localStorage.getItem("cascade-theme") || "dark"; } catch {}
+    applyTheme(saved === "light" ? "light" : "dark");
+    themeBtn.addEventListener("click", () => {
+      const next = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";
+      applyTheme(next);
+    });
+  }
+  const langBtn = $("[data-lang-toggle]");
+  if (!window.NetAILang && langBtn) {
+    langBtn.style.display = "none";
+  }
+}
+
 $("#btn-refresh-all").addEventListener("click", async (e) => {
   const btn = e.currentTarget; btn.disabled = true; btn.textContent = "Refreshing…";
   cache.upstreams = null;
   await Promise.all([refreshOverview(), refreshBackends(), refreshModels()]);
-  if (activeView === "engine") await refreshEngine().catch(() => {});
-  if (activeView === "fleet") await refreshFleet().catch(() => {});
+  if (activeView === "engine" && hasHostEngine()) await refreshEngine().catch(() => {});
+  if (activeView === "fleet" && hasProvisioner()) await refreshFleet().catch(() => {});
   if (activeView === "providers") await refreshProviders().catch(() => {});
   if (activeView === "access") await refreshAccess().catch(() => {});
   btn.disabled = false; btn.textContent = t("cascade.btn.refreshAll", "Refresh all");
   toast("Refreshed.");
 });
 
-resetProviderForm();
-applyLocalI18n();
-showView(location.hash.slice(1) || "overview");
-// The overview header is cheap and always worth having, whatever section is open.
-refreshOverview().catch(() => {});
-startPolling();
+$("#auth-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = $("#auth-submit"), errEl = $("#auth-err");
+  btn.disabled = true; errEl.hidden = true; errEl.textContent = "";
+  try {
+    const body = authState.login_enabled
+      ? { username: $("#auth-user").value.trim(), password: $("#auth-pass").value }
+      : { admin_key: $("#auth-admin-key").value };
+    const res = await api("/web/api/auth/login", { method: "POST", body });
+    $("#auth-pass").value = "";
+    $("#auth-admin-key").value = "";
+    authState.authenticated = true;
+    authState.username = res.username || "admin";
+    authState.auth_method = "session";
+    closeAuthGate();
+    updateAuthBadge();
+    if (consoleStarted) {
+      startPolling();
+      refreshOverview().catch(() => {});
+      refreshView(activeView);
+    } else {
+      await startConsole();
+    }
+  } catch (err) {
+    errEl.textContent = err.message || "Sign in failed";
+    errEl.hidden = false;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("#btn-logout").addEventListener("click", async () => {
+  try { await api("/web/api/auth/logout", { method: "POST" }); } catch {}
+  stopPolling();
+  if (engineTimer) { clearInterval(engineTimer); engineTimer = null; }
+  consoleStarted = false;
+  cache.overview = null; cache.upstreams = null; cache.access = null;
+  authState.authenticated = false;
+  authState.username = null;
+  authState.auth_method = null;
+  updateAuthBadge();
+  openAuthGate();
+});
+
+async function startConsole() {
+  if (consoleStarted) return;
+  consoleStarted = true;
+  resetProviderForm();
+  applyLocalI18n();
+  try { await refreshOverview(); } catch {}
+  showView(location.hash.slice(1) || "overview");
+  loadRoleCatalog().catch(() => {});
+  if (hasProvisioner()) raLoadCatalog().catch(() => {});
+  startPolling();
+}
+
+async function bootConsole() {
+  initFallbackThemeControls();
+  try {
+    authState = await api("/web/api/auth/status");
+  } catch {
+    authState = { standalone: false, login_enabled: false, admin_key_configured: false, authenticated: true };
+  }
+  applyStandaloneChrome(!!authState.standalone);
+  updateAuthBadge();
+  const mustLogin = (authState.login_enabled || (authState.standalone && authState.admin_key_configured))
+    && !authState.authenticated;
+  if (mustLogin) {
+    openAuthGate();
+  } else {
+    await startConsole();
+  }
+}
+
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) { stopPolling(); if (engineTimer) { clearInterval(engineTimer); engineTimer = null; } }
-  else { startPolling(); armEnginePolling(); refreshView(activeView); }
+  else if (authState.authenticated || !(authState.login_enabled || (authState.standalone && authState.admin_key_configured))) {
+    startPolling(); armEnginePolling(); refreshView(activeView);
+  }
 });
 attachModelPicker($("#ra-model"), $("#ra-model-q"), $("#ra-model-list"));
-attachModelPicker($("#pe-model"), $("#pe-model-q"), $("#pe-model-list"));
+attachModelPicker($("#pe-model"), $("#pe-model-q"), $("#pe-model-list"), { allowFreeText: true });
+bootConsole();
 </script>
 </body>
 </html>

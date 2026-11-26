@@ -1,5 +1,90 @@
 use crate::types::*;
 
+/// Parses `.env`-style `KEY=VALUE` lines into `(key, value)` pairs.
+/// Supports blank lines, `#` comments, optional `export ` prefix, and single/double quotes.
+pub fn parse_dotenv(content: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let line = trimmed
+            .strip_prefix("export")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            continue;
+        }
+        let val_trimmed = raw_val.trim();
+        let value = if val_trimmed.len() >= 2
+            && val_trimmed.starts_with('"')
+            && val_trimmed.ends_with('"')
+        {
+            let inner = &val_trimmed[1..val_trimmed.len() - 1];
+            inner
+                .replace("\\n", "\n")
+                .replace("\\r", "\r")
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\")
+        } else if val_trimmed.len() >= 2
+            && val_trimmed.starts_with('\'')
+            && val_trimmed.ends_with('\'')
+        {
+            val_trimmed[1..val_trimmed.len() - 1].to_string()
+        } else {
+            // Strip inline `# comment` only when preceded by whitespace on unquoted values.
+            match val_trimmed.find(" #") {
+                Some(idx) => val_trimmed[..idx].trim_end().to_string(),
+                None => val_trimmed.to_string(),
+            }
+        };
+        pairs.push((key.to_string(), value));
+    }
+    pairs
+}
+
+/// Loads `.env`-format variables from `path` without overwriting existing env vars.
+pub fn load_dotenv_path(path: &std::path::Path) -> Option<usize> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut loaded = 0usize;
+    for (key, value) in parse_dotenv(&raw) {
+        if std::env::var_os(&key).is_none() {
+            std::env::set_var(&key, value);
+            loaded += 1;
+        }
+    }
+    Some(loaded)
+}
+
+/// Loads `.env` (or `CASCADE_ENV_FILE`) into process env without overriding existing env vars.
+/// Returns `Some((path, count))` if a file was read.
+pub fn load_dotenv() -> Option<(String, usize)> {
+    let path = std::env::var("CASCADE_ENV_FILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ".env".to_string());
+    let count = load_dotenv_path(std::path::Path::new(&path))?;
+    Some((path, count))
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub small_mllm_url: String,
@@ -65,6 +150,22 @@ pub struct AppConfig {
     pub extract_fallback_url: String,
     /// Shared secret guarding the upstream-override admin API (CASCADE_ADMIN_KEY).
     pub admin_key: Option<String>,
+    /// Standalone mode (CASCADE_STANDALONE): disables NetAI-Stack-only sidecar
+    /// defaults (provisioner, stack-health-api, billing) unless explicitly set
+    /// and configures standalone admin login + client API key guards.
+    pub standalone: bool,
+    /// Username accepted for standalone MD5 password login (CASCADE_ADMIN_USER).
+    pub admin_user: String,
+    /// Optional 32-char lowercase MD5 hex digest for admin console login
+    /// (CASCADE_ADMIN_PASSWORD_MD5).
+    pub admin_password_md5: Option<String>,
+    /// Admin session cookie lifetime in seconds (CASCADE_SESSION_TTL_SECS).
+    pub session_ttl_secs: u64,
+    /// Listen host (CASCADE_HOST, default 0.0.0.0) and port (CASCADE_PORT / PORT, default 3000).
+    pub listen_host: String,
+    pub listen_port: u16,
+    /// True if `MULTIMODAL_CAPABILITY_URL` was explicitly set in the environment.
+    pub multimodal_url_explicit: bool,
     /// Base URL of the stack's GPU provisioner (GPU_PROVISIONER_URL). The
     /// gateway proxies a small allowlist of its read/lifecycle endpoints to it
     /// so the GPU fleet is manageable from the same UI as the routing pool —
@@ -196,6 +297,9 @@ impl AppConfig {
         #[derive(serde::Deserialize)]
         struct ConfigFile {
             admin_key: Option<String>,
+            standalone: Option<bool>,
+            admin_user: Option<String>,
+            admin_password_md5: Option<String>,
             routing_strategy: Option<String>,
             health: Option<HealthBlock>,
             #[serde(default)]
@@ -219,6 +323,37 @@ impl AppConfig {
         if let Some(k) = file.admin_key {
             if !k.is_empty() && std::env::var("CASCADE_ADMIN_KEY").map(|v| v.is_empty()).unwrap_or(true) {
                 self.admin_key = Some(k);
+            }
+        }
+        if let Some(s) = file.standalone {
+            if std::env::var("CASCADE_STANDALONE").map(|v| v.is_empty()).unwrap_or(true) {
+                self.standalone = s;
+                if s {
+                    if std::env::var("GPU_PROVISIONER_URL").map(|v| v.trim().is_empty()).unwrap_or(true) {
+                        self.provisioner_url = None;
+                    }
+                    if std::env::var("STACK_HEALTH_URL").map(|v| v.trim().is_empty()).unwrap_or(true) {
+                        self.stack_health_url = None;
+                    }
+                    if std::env::var("BILLING_URL").map(|v| v.trim().is_empty()).unwrap_or(true) {
+                        self.billing_url = None;
+                    }
+                }
+            }
+        }
+        if let Some(u) = file.admin_user {
+            let u = u.trim().to_string();
+            if !u.is_empty() && std::env::var("CASCADE_ADMIN_USER").map(|v| v.trim().is_empty()).unwrap_or(true) {
+                self.admin_user = u;
+            }
+        }
+        if let Some(h) = file.admin_password_md5 {
+            if std::env::var("CASCADE_ADMIN_PASSWORD_MD5").map(|v| v.trim().is_empty()).unwrap_or(true) {
+                if let Some(norm) = crate::auth::normalize_md5_hex(&h) {
+                    self.admin_password_md5 = Some(norm);
+                } else if !h.trim().is_empty() {
+                    eprintln!("WARN: cascade config file admin_password_md5 invalid (expected 32 hex chars)");
+                }
             }
         }
         if let Some(s) = file.routing_strategy.as_deref().and_then(crate::registry::RoutingStrategy::parse) {
@@ -250,6 +385,27 @@ impl AppConfig {
     }
 
     fn from_env_base() -> Self {
+        let standalone = env_flag("CASCADE_STANDALONE");
+        let multimodal_url_explicit = std::env::var("MULTIMODAL_CAPABILITY_URL")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty());
+        let admin_password_md5 = match std::env::var("CASCADE_ADMIN_PASSWORD_MD5") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let parsed = crate::auth::normalize_md5_hex(&raw);
+                if parsed.is_none() {
+                    eprintln!("WARN: CASCADE_ADMIN_PASSWORD_MD5 is invalid (expected 32 hex chars) — MD5 login disabled");
+                }
+                parsed
+            }
+            _ => None,
+        };
+        let listen_port = std::env::var("CASCADE_PORT")
+            .ok()
+            .or_else(|| std::env::var("PORT").ok())
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|p| *p > 0)
+            .unwrap_or(3000);
+
         Self {
             small_mllm_url: std::env::var("SMALL_MLLM_URL")
                 .unwrap_or_else(|_| "http://auxiliary-server:8080/v1/chat/completions".to_string()),
@@ -325,10 +481,35 @@ impl AppConfig {
             extract_fallback_url: std::env::var("EXTRACT_FALLBACK_URL")
                 .unwrap_or_else(|_| "http://auxiliary-server:8080".to_string()),
             admin_key: std::env::var("CASCADE_ADMIN_KEY").ok().filter(|s| !s.is_empty()),
+            standalone,
+            admin_user: std::env::var("CASCADE_ADMIN_USER")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "admin".to_string()),
+            admin_password_md5,
+            session_ttl_secs: std::env::var("CASCADE_SESSION_TTL_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|v| v.clamp(60, 2_592_000))
+                .unwrap_or(86_400),
+            listen_host: std::env::var("CASCADE_HOST")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "0.0.0.0".to_string()),
+            listen_port,
+            multimodal_url_explicit,
             provisioner_url: std::env::var("GPU_PROVISIONER_URL")
                 .ok()
-                .filter(|s| !s.is_empty())
-                .or_else(|| Some("http://netai-gpu-provisioner:8091".to_string())),
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    if standalone {
+                        None
+                    } else {
+                        Some("http://netai-gpu-provisioner:8091".to_string())
+                    }
+                }),
             // `GPU_PROVISIONER_ADMIN_KEY` is required by gpu-provisioner mutating
             // routes; fall back to GPU_PROVISIONER_API_KEY / KNOWLEDGE_API_KEY
             // for read-only deployments. Proxy secret + admin role header are also
@@ -343,7 +524,13 @@ impl AppConfig {
             stack_health_url: std::env::var("STACK_HEALTH_URL")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
-                .or_else(|| Some("http://stack-health-api:8083".to_string())),
+                .or_else(|| {
+                    if standalone {
+                        None
+                    } else {
+                        Some("http://stack-health-api:8083".to_string())
+                    }
+                }),
             proxy_secret: std::env::var("KNOWLEDGE_PROXY_SECRET")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
@@ -371,8 +558,14 @@ impl AppConfig {
             public_url: std::env::var("CASCADE_PUBLIC_URL").ok().filter(|s| !s.is_empty()),
             billing_url: std::env::var("BILLING_URL")
                 .ok()
-                .filter(|s| !s.is_empty())
-                .or_else(|| Some("http://billing:8099".to_string())),
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    if standalone {
+                        None
+                    } else {
+                        Some("http://billing:8099".to_string())
+                    }
+                }),
             max_output_tokens: std::env::var("CASCADE_MAX_OUTPUT_TOKENS")
                 .ok()
                 .and_then(|v| v.trim().parse::<u32>().ok())
@@ -511,5 +704,39 @@ impl AppConfig {
             extract_fallback_url: Some(self.extract_fallback_url.clone()),
             routing_strategy: Some(self.routing_strategy.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_dotenv_handles_comments_quotes_and_export() {
+        let input = r#"
+# Full line comment
+CASCADE_STANDALONE=true
+export CASCADE_ADMIN_USER="admin"
+CASCADE_ADMIN_PASSWORD_MD5='21232f297a57a5a743894a0e4a801fc3'
+QUOTED_ESC="hello \"world\"\\ok"
+TRAILING_COMMENT=value_here # inline comment
+EMPTY=
+BAD LINE WITHOUT EQUALS
+"#;
+        let parsed = parse_dotenv(input);
+        assert_eq!(
+            parsed,
+            vec![
+                ("CASCADE_STANDALONE".to_string(), "true".to_string()),
+                ("CASCADE_ADMIN_USER".to_string(), "admin".to_string()),
+                (
+                    "CASCADE_ADMIN_PASSWORD_MD5".to_string(),
+                    "21232f297a57a5a743894a0e4a801fc3".to_string()
+                ),
+                ("QUOTED_ESC".to_string(), "hello \"world\"\\ok".to_string()),
+                ("TRAILING_COMMENT".to_string(), "value_here".to_string()),
+                ("EMPTY".to_string(), "".to_string()),
+            ]
+        );
     }
 }

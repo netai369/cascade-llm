@@ -7,6 +7,7 @@ pub mod access;
 pub mod anthropic;
 pub mod audio;
 pub mod audio_bridge;
+pub mod auth;
 pub mod cascade_features;
 pub mod config;
 pub mod db;
