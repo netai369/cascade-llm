@@ -457,11 +457,16 @@ async fn fetch_reported_model(
     client: &reqwest::Client,
     endpoint: &str,
     preferred: &str,
+    bearer_token: Option<&str>,
 ) -> Option<String> {
     let origin = crate::registry::origin_of(endpoint);
     for path in ["/v1/models", "/models"] {
         let url = format!("{}{}", origin, path);
-        let Ok(resp) = client.get(&url).send().await else {
+        let mut req = client.get(&url);
+        if let Some(tok) = bearer_token {
+            req = req.bearer_auth(tok);
+        }
+        let Ok(resp) = req.send().await else {
             continue;
         };
         if !resp.status().is_success() {
@@ -470,33 +475,33 @@ async fn fetch_reported_model(
         let Ok(val) = resp.json::<serde_json::Value>().await else {
             continue;
         };
-        let ids: Vec<String> = val
+        let raw_ids: Vec<String> = val
             .get("data")
             .and_then(|d| d.as_array())
-            .map(|a| a.iter().filter_map(|m| m.get("id").and_then(|i| i.as_str()).map(pretty_model_name)).collect())
+            .map(|a| a.iter().filter_map(|m| m.get("id").and_then(|i| i.as_str()).map(String::from)).collect())
             .or_else(|| {
                 val.get("models").and_then(|m| m.as_array()).map(|a| {
                     a.iter()
-                        .filter_map(|m| m.get("model").and_then(|i| i.as_str()).map(pretty_model_name))
+                        .filter_map(|m| m.get("model").and_then(|i| i.as_str()).map(String::from))
                         .collect()
                 })
             })
             .unwrap_or_default();
-        if ids.is_empty() {
+        if raw_ids.is_empty() {
             continue;
         }
         // Prefer the model this role is configured to serve.
-        //
-        // The old code returned `data[0]`, which on the live OVMS node is
-        // `bge-m3` — the console then reported the main chat model as an
-        // *embedding* model. A single OVMS process serves every graph from one
-        // port, so list order carries no meaning; membership does.
+        let preferred_pretty = pretty_model_name(preferred);
         if !preferred.is_empty() {
-            if let Some(hit) = ids.iter().find(|id| id.as_str() == preferred) {
-                return Some(hit.clone());
+            if let Some(hit) = raw_ids.iter().find(|id| {
+                id.as_str() == preferred
+                    || pretty_model_name(id) == preferred
+                    || pretty_model_name(id) == preferred_pretty
+            }) {
+                return Some(pretty_model_name(hit));
             }
         }
-        return Some(ids[0].clone());
+        return Some(pretty_model_name(&raw_ids[0]));
     }
     None
 }
@@ -521,16 +526,21 @@ async fn role_active_status(
             p.use_as.as_deref() == Some(role) && node.label.as_deref() == Some(p.name.as_str())
         })
     });
-    let reported = fetch_reported_model(client, &endpoint, preferred_model).await;
+    let bearer = node.and_then(|n| n.bearer_token.as_deref());
+    let reported = fetch_reported_model(client, &endpoint, preferred_model, bearer).await;
+    let fallback_choice = node
+        .and_then(|n| n.model.clone())
+        .map(|m| pretty_model_name(&m))
+        .unwrap_or_else(|| fallback_model.to_string());
     serde_json::json!({
         "role": role,
-        "model": reported.clone().unwrap_or_else(|| fallback_model.to_string()),
+        "model": reported.clone().unwrap_or(fallback_choice),
         "source": provider
             .map(|p| p.name.clone())
             .or_else(|| node.and_then(|n| n.label.clone()))
             .unwrap_or_else(|| "local".to_string()),
         "endpoint": endpoint,
-        "active": reported.is_some(),
+        "active": reported.is_some() || node.map(|n| n.active && n.healthy).unwrap_or(false),
         "provider": provider.is_some(),
     })
 }
@@ -657,6 +667,17 @@ pub async fn dashboard(_state: State<Arc<GatewayState>>) -> Response {
 /// bookmarks keep working.
 pub async fn settings_page(_state: State<Arc<GatewayState>>) -> Response {
     dashboard(_state).await
+}
+
+/// Persistent test audio fixture used by the HUD to test STT transcription and speaker diarization endpoints.
+pub async fn test_audio_wav(_state: State<Arc<GatewayState>>) -> Response {
+    let bytes: &'static [u8] = include_bytes!("web/test-ping.wav");
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "audio/wav")
+        .header("cache-control", "public, max-age=3600")
+        .body(Body::from(bytes))
+        .unwrap()
 }
 
 const DOCS: &[(&str, &str)] = &[

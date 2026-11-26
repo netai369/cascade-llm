@@ -53,6 +53,7 @@ fn allowed(method: &str, path: &str) -> bool {
         ("GET", "health")
         | ("GET", "instances")
         | ("GET", "inference-nodes")
+        | ("GET", "inference-nodes/telemetry")
         | ("GET", "budget")
         | ("GET", "costs")
         | ("GET", "costs/records")

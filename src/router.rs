@@ -182,6 +182,8 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/web/metrics", get(cascade_features::metrics_handler))
         .route("/", get(handlers::dashboard))
         .route("/web/", get(handlers::dashboard))
+        .route("/web/test-ping.wav", get(handlers::test_audio_wav))
+        .route("/test-ping.wav", get(handlers::test_audio_wav))
         .route("/web/settings", get(handlers::settings_page))
         .route("/web/docs/:name", get(handlers::docs_page))
         .route("/web/api/dashboard", get(handlers::dashboard_api))
@@ -213,6 +215,10 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         // Extraction pipeline (LightRAG / knowledge-engine)
         .route(
             "/extraction/v1/chat/completions",
+            post(handlers::extraction_completions),
+        )
+        .route(
+            "/web/extraction/v1/chat/completions",
             post(handlers::extraction_completions),
         )
         .route(

@@ -22,6 +22,7 @@ fn allowed(method: &str, path: &str) -> bool {
             | ("GET", "models")
             | ("GET", "models/active")
             | ("GET", "models/settings")
+            | ("GET", "hud")
             | ("POST", "models/select")
             | ("POST", "models/settings")
             | ("POST", "containers/restart")

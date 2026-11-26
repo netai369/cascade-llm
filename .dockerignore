@@ -1,0 +1,7 @@
+target
+.git
+.env
+*.db
+*.db-wal
+*.db-shm
+docs/assets

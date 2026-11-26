@@ -230,6 +230,66 @@
     .rules-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: .75rem; }
     footer.page { text-align: center; padding: 1.5rem; color: var(--text-faint); font-size: .78rem; }
 
+    /* --- HUD Topology View --------------------------------------------- */
+    #hud-canvas-wrap {
+      position: relative; width: 100%; border-radius: var(--radius-lg);
+      background: radial-gradient(circle at 45% 50%, rgba(18, 24, 38, 0.95) 0%, rgba(10, 14, 23, 0.98) 100%);
+      border: 1px solid var(--card-border); overflow: hidden;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35); margin-bottom: 1rem;
+    }
+    :root[data-theme='light'] #hud-canvas-wrap {
+      background: radial-gradient(circle at 45% 50%, #ffffff 0%, #f1f5f9 100%);
+      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08);
+    }
+    #cascade-hud-canvas { display: block; width: 100%; height: auto; cursor: grab; user-select: none; }
+    #cascade-hud-canvas:active { cursor: grabbing; }
+    #hud-live-output {
+      display: flex; align-items: center; justify-content: space-between; gap: .8rem;
+      padding: .5rem .85rem; margin-bottom: .6rem; border-radius: var(--radius);
+      background: var(--card); border: 1px solid var(--card-border);
+      font-family: var(--font-mono); font-size: .78rem; color: var(--text-muted);
+      min-height: 2.2rem;
+    }
+    #hud-live-output[hidden] { display: none; }
+    #hud-live-output strong { color: var(--text); }
+    #hud-tooltip {
+      position: absolute; pointer-events: none; opacity: 0;
+      background: rgba(15, 23, 42, 0.94); border: 1px solid var(--card-border);
+      backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+      border-radius: var(--radius); padding: .6rem .8rem;
+      font-size: .78rem; color: var(--text); box-shadow: 0 8px 24px rgba(0,0,0,.5);
+      z-index: 50; transition: opacity .15s ease; max-width: 290px;
+    }
+    :root[data-theme='light'] #hud-tooltip {
+      background: rgba(255, 255, 255, 0.96); color: #0f172a;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+    }
+    #hud-tooltip strong { color: var(--accent); display: block; margin-bottom: .2rem; font-size: .84rem; }
+    #hud-tooltip .tt-row { display: flex; justify-content: space-between; gap: .8rem; margin-top: .15rem; color: var(--text-muted); }
+    #hud-tooltip .tt-val { color: var(--text); font-weight: 500; }
+    :root[data-theme='light'] #hud-tooltip .tt-val { color: #0f172a; }
+    .hud-toolbar {
+      display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; margin-bottom: .8rem;
+    }
+    .hud-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: .75rem; margin-top: .8rem; }
+    .hud-card {
+      background: var(--card); border: 1px solid var(--card-border); border-radius: var(--radius);
+      padding: .75rem .9rem; display: flex; flex-direction: column; gap: .3rem;
+    }
+    .hud-card .hk { font-size: .7rem; text-transform: uppercase; letter-spacing: .05em; color: var(--text-faint); font-weight: 600; }
+    .hud-card .hv { font-size: 1.15rem; font-weight: 700; color: var(--text); }
+    .hud-card .hs { font-size: .74rem; color: var(--text-muted); }
+    .hud-live-tag {
+      display: inline-flex; align-items: center; gap: .35rem; font-size: .75rem;
+      padding: .2rem .5rem; border-radius: 999px; background: rgba(16, 185, 129, 0.15);
+      color: var(--success); font-weight: 600;
+    }
+    .hud-live-tag::before {
+      content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--success);
+      box-shadow: 0 0 6px var(--success); animation: pulse 1.5s infinite;
+    }
+    @keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .4; transform: scale(.8); } }
+
     @media (max-width: 900px) {
       .shell { grid-template-columns: 1fr; }
       .side { position: static; max-height: none; flex-direction: row; flex-wrap: wrap; border-right: 0; border-bottom: 1px solid var(--card-border); }
@@ -257,6 +317,7 @@
     <nav class="side" aria-label="Sections">
       <div class="grp" data-i18n="cascade.nav.operate">Operate</div>
       <button class="tab active" data-view="overview"><span class="ic">◈</span><span data-i18n="cascade.nav.overview">Overview</span></button>
+      <button class="tab" data-view="hud"><span class="ic">⚡</span><span data-i18n="cascade.nav.hud">HUD Topology</span></button>
       <button class="tab" data-view="backends"><span class="ic">▤</span><span data-i18n="cascade.nav.backends">Backends</span><span class="count" id="cnt-backends">–</span></button>
       <button class="tab" data-view="engine"><span class="ic">⚙</span><span data-i18n="cascade.nav.engine">Local engine</span></button>
       <button class="tab" data-view="fleet"><span class="ic">▣</span><span data-i18n="cascade.nav.fleet">GPU fleet</span><span class="count" id="cnt-fleet">–</span></button>
@@ -333,6 +394,86 @@
             <button class="btn" id="rt-complex">Complex prompt → main</button>
           </div>
           <div id="rt-out" class="mt" style="margin-top:.8rem"><div class="state">Not run yet.</div></div>
+        </div>
+      </section>
+
+      <!-- ============================ HUD TOPOLOGY ============================ -->
+      <section class="view" id="view-hud">
+        <h1 data-i18n="cascade.hud.title">Topology &amp; Data Flow</h1>
+        <p class="sub" data-i18n="cascade.hud.sub">Real-time system view from Cascade LLM's perspective: Ingress endpoints, router core, local models, GPUs, and external providers.</p>
+
+        <div class="hud-toolbar">
+          <span class="hud-live-tag" id="hud-live-status">LIVE</span>
+          <label class="row small muted" style="margin-left:.3rem">
+            <span>Refresh</span>
+            <select id="hud-refresh-rate" style="width:68px;padding:.18rem .3rem;font-size:.76rem">
+              <option value="1000">1s</option>
+              <option value="3000" selected>3s</option>
+              <option value="5000">5s</option>
+              <option value="10000">10s</option>
+            </select>
+          </label>
+          <span class="spacer"></span>
+          <label class="row small muted">
+            <span>Route</span>
+            <select id="hud-sim-route" style="min-width:170px">
+              <option value="chat-main">Chat → netai-hybrid (Main LLM)</option>
+              <option value="chat-aux">Chat/Vision → netai-aux (Aux VLM)</option>
+              <option value="messages-main">Anthropic /v1/messages → Main</option>
+              <option value="speech-voice">Text-to-Speech → OmniVoice</option>
+              <option value="stt-voice">Transcriptions (STT) → Parakeet TDT</option>
+              <option value="diarize-voice">Diarization → Parakeet TDT</option>
+              <option value="embeddings-embeddings">Embeddings → bge-m3 (CPU)</option>
+              <option value="rerank-embeddings">Reranker → bge-reranker (CPU)</option>
+              <option value="extract-ocr">Knowledge Extract → Extraction Pool</option>
+              <option value="models-main">Models Discovery → /v1/models</option>
+            </select>
+          </label>
+          <input type="text" id="hud-sim-prompt" value="Say only ping" placeholder="Prompt (e.g. Say only ping)" style="width:140px;padding:.2rem .45rem;font-size:.78rem">
+          <button class="btn primary sm" id="hud-btn-trigger">⚡ Send Ping</button>
+          <span class="row small muted" style="gap:.2rem;margin-left:.2rem">
+            <button class="btn sm" id="hud-btn-zoom-in" title="Zoom in" style="padding:.2rem .45rem;font-weight:bold">+</button>
+            <span id="hud-zoom-val" style="min-width:38px;text-align:center;font-family:var(--font-mono);font-size:.76rem">100%</span>
+            <button class="btn sm" id="hud-btn-zoom-out" title="Zoom out" style="padding:.2rem .45rem;font-weight:bold">−</button>
+          </span>
+          <button class="btn sm" id="hud-btn-recenter" title="Layout, Zoom &amp; Position zurücksetzen">⊙ Reset</button>
+        </div>
+
+        <div id="hud-live-output" hidden>
+          <span id="hud-live-status-text"></span>
+          <span class="row" style="gap:.6rem;margin-left:auto">
+            <span id="hud-live-audio"></span>
+            <span id="hud-live-meta" class="faint"></span>
+            <button class="btn sm" id="hud-live-close" title="Schließen" style="padding:.1rem .4rem;line-height:1.1">✕</button>
+          </span>
+        </div>
+
+        <div id="hud-canvas-wrap">
+          <canvas id="cascade-hud-canvas" width="1280" height="700"></canvas>
+          <div id="hud-tooltip"></div>
+        </div>
+
+        <div class="hud-grid" id="hud-stats-cards">
+          <div class="hud-card">
+            <div class="hk">Ingress Volume</div>
+            <div class="hv" id="hud-stat-ingress">—</div>
+            <div class="hs" id="hud-stat-ingress-sub">9 active endpoints</div>
+          </div>
+          <div class="hud-card">
+            <div class="hk">Cascade Core Strategy</div>
+            <div class="hv" id="hud-stat-strategy">—</div>
+            <div class="hs" id="hud-stat-strategy-sub">Port :3000 · Hybrid gateway</div>
+          </div>
+          <div class="hud-card">
+            <div class="hk">Local Intel Arc GPU</div>
+            <div class="hv" id="hud-stat-gpu">—</div>
+            <div class="hs" id="hud-stat-gpu-sub">Arc Pro B50 (Xe2) · VRAM</div>
+          </div>
+          <div class="hud-card">
+            <div class="hk">Upstream Backends</div>
+            <div class="hv" id="hud-stat-upstreams">—</div>
+            <div class="hs" id="hud-stat-upstreams-sub">Local graphs &amp; providers</div>
+          </div>
         </div>
       </section>
 
@@ -575,8 +716,8 @@
               <span class="h" id="ra-docs-wrap" style="display:none">Docs: <a id="ra-docs" href="#" target="_blank" rel="noopener">—</a></span>
             </label>
             <label class="f" id="ra-url-wrap"><span>Base URL</span><input type="text" id="ra-url" placeholder="https://api.example.com/v1"><span class="h" id="ra-url-hint"></span></label>
-            <label class="f" id="ra-key-wrap"><span>API key</span><input type="password" id="ra-key" placeholder="(empty for open endpoints)" autocomplete="off">
-              <span class="h">Write-only. Sent to the provisioner for storage; never displayed again.</span>
+            <label class="f" id="ra-key-wrap"><span>API key <span id="ra-key-badge" style="margin-left:.4rem"></span></span><input type="password" id="ra-key" placeholder="(empty for open endpoints)" autocomplete="off">
+              <span class="h" id="ra-key-hint">Write-only. Sent to the provisioner for storage; never displayed again.</span>
             </label>
           </div>
           <div class="btn-row"><button class="btn" id="ra-load">Load models</button><span class="small faint" id="ra-load-state"></span></div>
@@ -1179,7 +1320,7 @@ window.addEventListener("netai-lang-changed", () => {
 /* =========================================================================
  * NAVIGATION
  * ========================================================================= */
-const VIEWS = ["overview", "backends", "engine", "fleet", "providers", "models", "access", "routing", "diagnostics"];
+const VIEWS = ["overview", "hud", "backends", "engine", "fleet", "providers", "models", "access", "routing", "diagnostics"];
 let activeView = "overview";
 
 function showView(name) {
@@ -1189,6 +1330,7 @@ function showView(name) {
   $$(".side button.tab").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
   if (location.hash.slice(1) !== name) history.replaceState(null, "", "#" + name);
   armEnginePolling();
+  if (typeof armHudPolling === "function") armHudPolling();
   refreshView(name);
 }
 window.addEventListener("hashchange", () => showView(location.hash.slice(1) || "overview"));
@@ -1233,7 +1375,7 @@ function stamp() {
 
 async function refreshView(name) {
   const fn = ({
-    overview: refreshOverview, backends: refreshBackends, engine: refreshEngine,
+    overview: refreshOverview, hud: refreshHud, backends: refreshBackends, engine: refreshEngine,
     fleet: refreshFleet, providers: refreshProviders, models: refreshModels,
     access: refreshAccess, routing: refreshSettings, diagnostics: refreshDiagnostics,
   })[name];
@@ -1358,6 +1500,1363 @@ async function runRouteTest(prompt, hint) {
 $("#rt-run").addEventListener("click", () => runRouteTest($("#rt-prompt").value.trim() || "Say OK", $("#rt-hint").value));
 $("#rt-simple").addEventListener("click", () => { $("#rt-prompt").value = SIMPLE_PROMPT; $("#rt-hint").value = ""; runRouteTest(SIMPLE_PROMPT, ""); });
 $("#rt-complex").addEventListener("click", () => { $("#rt-prompt").value = COMPLEX_PROMPT; $("#rt-hint").value = ""; runRouteTest(COMPLEX_PROMPT, ""); });
+
+/* =========================================================================
+ * HUD TOPOLOGY & LIVE DATA FLOW
+ * ========================================================================= */
+const HUD_ENDPOINTS = [
+  { id: "chat", path: "/v1/chat/completions", label: "Chat Completions", method: "POST", cat: "llm", backend: "main" },
+  { id: "messages", path: "/v1/messages", label: "Anthropic Messages", method: "POST", cat: "llm", backend: "main" },
+  { id: "speech", path: "/v1/audio/speech", label: "Text-to-Speech", method: "POST", cat: "voice", backend: "voice" },
+  { id: "stt", path: "/v1/audio/transcriptions", label: "Transcriptions", method: "POST", cat: "voice", backend: "voice" },
+  { id: "diarize", path: "/v1/audio/diarize", label: "Diarization", method: "POST", cat: "voice", backend: "voice" },
+  { id: "embeddings", path: "/v1/embeddings", label: "Embeddings", method: "POST", cat: "rag", backend: "embeddings" },
+  { id: "rerank", path: "/v1/rerank", label: "Reranker", method: "POST", cat: "rag", backend: "embeddings" },
+  { id: "extract", path: "/extraction/v1", label: "Knowledge Extract", method: "POST", cat: "extract", backend: "ocr" },
+  { id: "models", path: "/v1/models", label: "Models Discovery", method: "GET", cat: "meta", backend: "main" },
+];
+
+const HUD_TARGETS = [
+  { id: "main", role: "main", title: "netai-hybrid", sub: "Main LLM", badge: "MAIN LLM", type: "model", onGpu: true },
+  { id: "aux", role: "auxiliary", title: "netai-aux", sub: "Aux LLM", badge: "AUX LLM", type: "model", onGpu: true },
+  { id: "gpu", role: "hardware", title: "Intel Arc Pro B50", sub: "Battlemage Xe2 · 16GB", badge: "HARDWARE GPU", type: "gpu", isGpuNode: true },
+  { id: "embeddings", role: "embeddings", title: "Embeddings & Rerank", sub: "bge-m3 (CPU)", badge: "VECTORS", type: "service" },
+  { id: "voice", role: "speech", title: "Voice Pipeline", sub: "OmniVoice TTS + Parakeet TDT", badge: "AUDIO", type: "service" },
+  { id: "ocr", role: "ocr", title: "Docling Server", sub: "PDF / Table OCR (:8082)", badge: "DOC OCR", type: "service" },
+  { id: "ext", role: "external", title: "External Providers", sub: "OpenRouter / NVIDIA NIM", badge: "API BRIDGE", type: "provider" },
+  { id: "fleet", role: "fleet", title: "GPU Fleet", sub: "Provisioner Pool / Cloud", badge: "ON-DEMAND", type: "fleet" },
+];
+
+let hudInitialized = false;
+let hudPulses = [];
+let hudLastMetrics = null;
+let hudGpuData = null;
+let hudEngineData = null;
+let hudHostModels = null;
+let hudFleetTelemetry = null;
+let hudAnimationId = null;
+let hudHoverNode = null;
+let hudDashOffset = 0;
+let hudNodePositions = { endpoints: {}, center: {}, targets: {} };
+let hudCustomPositions = {};
+let hudFlashTimers = {};
+let hudPollTimer = null;
+let hudPollingInFlight = false;
+let hudCurrentAudio = null;
+
+// Zoom, Pan & Node Drag state
+let hudZoom = 1.0;
+let hudPanX = 0;
+let hudPanY = 0;
+let hudIsPanning = false;
+let hudDraggedNode = null;
+let hudNodeDragOffX = 0;
+let hudNodeDragOffY = 0;
+let hudDragStartX = 0;
+let hudDragStartY = 0;
+let hudDidDrag = false;
+
+function armHudPolling() {
+  if (hudPollTimer) { clearTimeout(hudPollTimer); hudPollTimer = null; }
+  if (activeView !== "hud") return;
+  const ms = Math.max(1000, parseInt($("#hud-refresh-rate")?.value || "3000", 10));
+  const tick = async () => {
+    if (activeView !== "hud") return;
+    if (!document.hidden && !hudPollingInFlight) {
+      hudPollingInFlight = true;
+      try { await refreshHud(); } catch (e) {} finally { hudPollingInFlight = false; }
+    }
+    if (activeView === "hud") hudPollTimer = setTimeout(tick, Math.max(1000, parseInt($("#hud-refresh-rate")?.value || "3000", 10)));
+  };
+  hudPollTimer = setTimeout(tick, ms);
+}
+
+function getBezierPoint(p0, p1, p2, p3, t) {
+  const cX = 3 * (p1.x - p0.x);
+  const bX = 3 * (p2.x - p1.x) - cX;
+  const aX = p3.x - p0.x - cX - bX;
+  const cY = 3 * (p1.y - p0.y);
+  const bY = 3 * (p2.y - p1.y) - cY;
+  const aY = p3.y - p0.y - cY - bY;
+  const x = (aX * Math.pow(t, 3)) + (bX * Math.pow(t, 2)) + (cX * t) + p0.x;
+  const y = (aY * Math.pow(t, 3)) + (bY * Math.pow(t, 2)) + (cY * t) + p0.y;
+  return { x, y };
+}
+
+function initHudCanvas() {
+  if (hudInitialized) return;
+  const canvas = $("#cascade-hud-canvas");
+  if (!canvas) return;
+  hudInitialized = true;
+
+  function resize() {
+    const wrap = $("#hud-canvas-wrap");
+    if (!wrap) return;
+    const rect = wrap.getBoundingClientRect();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetWidth = Math.max(Math.floor(rect.width) || 960, 720);
+    const targetHeight = Math.min(Math.max(Math.floor(window.innerHeight * 0.62), 520), 620);
+
+    canvas.width = targetWidth * dpr;
+    canvas.height = targetHeight * dpr;
+    canvas.style.width = targetWidth + "px";
+    canvas.style.height = targetHeight + "px";
+
+    updateHudNodePositions(targetWidth, targetHeight);
+  }
+
+  window.addEventListener("resize", () => {
+    if (activeView === "hud") resize();
+  });
+  resize();
+
+  // Mouse Wheel Zoom (centered at mouse pointer)
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    const zoomFactor = e.deltaY < 0 ? 1.12 : 0.89;
+    const newZoom = Math.min(Math.max(hudZoom * zoomFactor, 0.4), 3.5);
+    hudPanX = mx - (mx - hudPanX) * (newZoom / hudZoom);
+    hudPanY = my - (my - hudPanY) * (newZoom / hudZoom);
+    hudZoom = newZoom;
+    const zv = $("#hud-zoom-val");
+    if (zv) zv.textContent = Math.round(hudZoom * 100) + "%";
+  }, { passive: false });
+
+  // Individual Node Drag OR Canvas Pan
+  canvas.addEventListener("mousedown", (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    const wx = (mx - hudPanX) / hudZoom;
+    const wy = (my - hudPanY) / hudZoom;
+    const hit = findHudNodeAt(mx, my);
+
+    hudDidDrag = false;
+    hudDragStartX = e.clientX;
+    hudDragStartY = e.clientY;
+
+    if (hit) {
+      hudDraggedNode = hit;
+      hudNodeDragOffX = wx - hit.x;
+      hudNodeDragOffY = wy - hit.y;
+      hudIsPanning = false;
+    } else {
+      hudDraggedNode = null;
+      hudIsPanning = true;
+    }
+  });
+
+  window.addEventListener("mousemove", (e) => {
+    if (!hudDraggedNode && !hudIsPanning) return;
+    const dist = Math.hypot(e.clientX - hudDragStartX, e.clientY - hudDragStartY);
+    if (dist > 3) hudDidDrag = true;
+
+    if (hudDraggedNode) {
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const wx = (mx - hudPanX) / hudZoom;
+      const wy = (my - hudPanY) / hudZoom;
+      const nx = Math.round(wx - hudNodeDragOffX);
+      const ny = Math.round(wy - hudNodeDragOffY);
+
+      if (hudDraggedNode.kind === "endpoint") {
+        const ref = hudNodePositions.endpoints[hudDraggedNode.data.id];
+        if (ref) { ref.x = nx; ref.y = ny; hudCustomPositions["ep:" + hudDraggedNode.data.id] = { x: nx, y: ny }; }
+      } else if (hudDraggedNode.kind === "target") {
+        const ref = hudNodePositions.targets[hudDraggedNode.data.id];
+        if (ref) { ref.x = nx; ref.y = ny; hudCustomPositions["tgt:" + hudDraggedNode.data.id] = { x: nx, y: ny }; }
+      } else if (hudDraggedNode.kind === "center") {
+        hudNodePositions.center.x = nx;
+        hudNodePositions.center.y = ny;
+        hudCustomPositions["center"] = { x: nx, y: ny };
+      }
+      const tt = $("#hud-tooltip");
+      if (tt) tt.style.opacity = "0";
+    } else if (hudIsPanning) {
+      hudPanX += e.clientX - hudDragStartX;
+      hudPanY += e.clientY - hudDragStartY;
+      hudDragStartX = e.clientX;
+      hudDragStartY = e.clientY;
+    }
+  });
+
+  window.addEventListener("mouseup", () => {
+    hudDraggedNode = null;
+    hudIsPanning = false;
+  });
+
+  // Double click resets zoom & custom node positions
+  canvas.addEventListener("dblclick", () => {
+    hudCustomPositions = {};
+    hudZoom = 1.0;
+    hudPanX = 0;
+    hudPanY = 0;
+    const zv = $("#hud-zoom-val");
+    if (zv) zv.textContent = "100%";
+    resize();
+  });
+
+  // Mouse Hover on Nodes
+  canvas.addEventListener("mousemove", (e) => {
+    if (hudDraggedNode || hudIsPanning) return;
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    const node = findHudNodeAt(mx, my);
+    hudHoverNode = node;
+    canvas.style.cursor = node ? (node.kind === "endpoint" ? "pointer" : "move") : "grab";
+
+    const tt = $("#hud-tooltip");
+    if (node && tt) {
+      tt.innerHTML = renderHudTooltip(node);
+      tt.style.left = Math.min(mx + 16, rect.width - 290) + "px";
+      tt.style.top = Math.max(my - 24, 10) + "px";
+      tt.style.opacity = "1";
+    } else if (tt) {
+      tt.style.opacity = "0";
+    }
+  });
+
+  canvas.addEventListener("mouseleave", () => {
+    hudHoverNode = null;
+    canvas.style.cursor = "grab";
+    const tt = $("#hud-tooltip");
+    if (tt) tt.style.opacity = "0";
+  });
+
+  // Click ONLY on left Ingress Endpoints executes a real test request
+  canvas.addEventListener("click", (e) => {
+    if (hudDidDrag) return;
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    const node = findHudNodeAt(mx, my);
+    if (!node) return;
+
+    if (node.kind === "endpoint") {
+      executeRealHudRequest(node.data.id, node.data.backend);
+    }
+  });
+
+  // Toolbar events
+  $("#hud-btn-trigger")?.addEventListener("click", () => {
+    const sel = $("#hud-sim-route")?.value || "chat-main";
+    const parts = sel.split("-");
+    const epId = parts[0] || "chat";
+    const tgtId = parts[1] || "main";
+    executeRealHudRequest(epId, tgtId);
+  });
+
+  $("#hud-refresh-rate")?.addEventListener("change", () => {
+    armHudPolling();
+    refreshHud().catch(() => {});
+  });
+
+  $("#hud-live-close")?.addEventListener("click", () => {
+    const box = $("#hud-live-output");
+    if (box) box.hidden = true;
+    if (hudCurrentAudio) { try { hudCurrentAudio.pause(); } catch {} hudCurrentAudio = null; }
+    const audioBox = $("#hud-live-audio");
+    if (audioBox) audioBox.innerHTML = "";
+  });
+
+  $("#hud-btn-zoom-in")?.addEventListener("click", () => {
+    const wrap = $("#hud-canvas-wrap");
+    const rect = wrap ? wrap.getBoundingClientRect() : { width: 960, height: 560 };
+    const mx = rect.width / 2, my = rect.height / 2;
+    const newZoom = Math.min(hudZoom * 1.2, 3.5);
+    hudPanX = mx - (mx - hudPanX) * (newZoom / hudZoom);
+    hudPanY = my - (my - hudPanY) * (newZoom / hudZoom);
+    hudZoom = newZoom;
+    const zv = $("#hud-zoom-val");
+    if (zv) zv.textContent = Math.round(hudZoom * 100) + "%";
+  });
+
+  $("#hud-btn-zoom-out")?.addEventListener("click", () => {
+    const wrap = $("#hud-canvas-wrap");
+    const rect = wrap ? wrap.getBoundingClientRect() : { width: 960, height: 560 };
+    const mx = rect.width / 2, my = rect.height / 2;
+    const newZoom = Math.max(hudZoom / 1.2, 0.4);
+    hudPanX = mx - (mx - hudPanX) * (newZoom / hudZoom);
+    hudPanY = my - (my - hudPanY) * (newZoom / hudZoom);
+    hudZoom = newZoom;
+    const zv = $("#hud-zoom-val");
+    if (zv) zv.textContent = Math.round(hudZoom * 100) + "%";
+  });
+
+  $("#hud-btn-recenter")?.addEventListener("click", () => {
+    hudCustomPositions = {};
+    hudZoom = 1.0;
+    hudPanX = 0;
+    hudPanY = 0;
+    const zv = $("#hud-zoom-val");
+    if (zv) zv.textContent = "100%";
+    resize();
+    hudHoverNode = null;
+    toast("HUD Layout & Zoom zurückgesetzt.", "ok", 2000);
+  });
+
+  // Watch for theme changes (Dark <-> Light) to re-render canvas immediately
+  window.addEventListener("netai-theme-changed", () => {
+    if (activeView === "hud") drawHudCanvas();
+  });
+  if (window.MutationObserver) {
+    new MutationObserver(() => {
+      if (activeView === "hud") drawHudCanvas();
+    }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  }
+
+  startHudAnimationLoop();
+  armHudPolling();
+}
+
+function updateHudNodePositions(w, h) {
+  hudNodePositions = { endpoints: {}, center: {}, targets: {} };
+
+  // Left Ingress Endpoints (compact, fits viewport)
+  const leftX = 112;
+  const numEps = HUD_ENDPOINTS.length;
+  const topPad = 40;
+  const botPad = 40;
+  const stepY = (h - topPad - botPad) / (numEps - 1);
+
+  HUD_ENDPOINTS.forEach((ep, i) => {
+    const custom = hudCustomPositions["ep:" + ep.id];
+    hudNodePositions.endpoints[ep.id] = {
+      x: custom ? custom.x : leftX,
+      y: custom ? custom.y : Math.round(topPad + (i * stepY)),
+      w: 186,
+      h: 34,
+      data: ep
+    };
+  });
+
+  // Center Cascade Core
+  const cCustom = hudCustomPositions["center"];
+  const centerX = cCustom ? cCustom.x : Math.round(w * 0.41);
+  const centerY = cCustom ? cCustom.y : Math.round(h * 0.5);
+  hudNodePositions.center = {
+    x: centerX,
+    y: centerY,
+    radius: 48,
+    w: 96,
+    h: 96
+  };
+
+  // Right Semicircle Targets (guaranteed to fit inside right viewport edge without overlap)
+  const tgtW = 194;
+  const tgtH = 40;
+  const maxRightCenter = w - (tgtW / 2) - 20;
+  const defaultCenterX = Math.round(w * 0.41);
+  const defaultCenterY = Math.round(h * 0.5);
+  const arcRadius = Math.max(180, Math.min(maxRightCenter - defaultCenterX, (h - 60) * 0.56));
+  const minAngle = -1.16;
+  const maxAngle = 1.16;
+  const numTgts = HUD_TARGETS.length;
+
+  HUD_TARGETS.forEach((tgt, i) => {
+    const angle = minAngle + (i * (maxAngle - minAngle) / (numTgts - 1));
+    const custom = hudCustomPositions["tgt:" + tgt.id];
+    const tx = custom ? custom.x : Math.round(defaultCenterX + (arcRadius * Math.cos(angle)));
+    const ty = custom ? custom.y : Math.round(defaultCenterY + (arcRadius * Math.sin(angle)));
+    hudNodePositions.targets[tgt.id] = {
+      x: tx,
+      y: ty,
+      w: tgtW,
+      h: tgt.isGpuNode ? 48 : tgtH,
+      angle: angle,
+      data: tgt
+    };
+  });
+}
+
+function findHudNodeAt(mx, my) {
+  const worldX = (mx - hudPanX) / hudZoom;
+  const worldY = (my - hudPanY) / hudZoom;
+
+  for (const ep of Object.values(hudNodePositions.endpoints)) {
+    if (worldX >= ep.x - (ep.w / 2) && worldX <= ep.x + (ep.w / 2) &&
+        worldY >= ep.y - (ep.h / 2) && worldY <= ep.y + (ep.h / 2)) {
+      return { kind: "endpoint", ...ep };
+    }
+  }
+
+  const c = hudNodePositions.center;
+  if (c && c.x) {
+    const dist = Math.hypot(worldX - c.x, worldY - c.y);
+    if (dist <= c.radius + 10) {
+      return { kind: "center", ...c };
+    }
+  }
+
+  for (const tgt of Object.values(hudNodePositions.targets)) {
+    if (worldX >= tgt.x - (tgt.w / 2) && worldX <= tgt.x + (tgt.w / 2) &&
+        worldY >= tgt.y - (tgt.h / 2) && worldY <= tgt.y + (tgt.h / 2)) {
+      return { kind: "target", ...tgt };
+    }
+  }
+
+  return null;
+}
+
+function renderHudTooltip(node) {
+  if (node.kind === "endpoint") {
+    const ep = node.data;
+    const reqs = cache.overview?.metrics?.requests_by_backend?.[ep.path] ||
+                 cache.overview?.metrics?.requests_by_backend?.[ep.backendKey] || 0;
+    return `<strong>${ep.label}</strong>
+      <div class="tt-row"><span>Method &amp; Path</span><span class="tt-val">${ep.method} ${ep.path}</span></div>
+      <div class="tt-row"><span>Category</span><span class="tt-val">${ep.cat.toUpperCase()}</span></div>
+      <div class="tt-row"><span>Total Ingress</span><span class="tt-val">${fmtInt(reqs)} reqs</span></div>
+      <div class="tt-row"><span>Target Route</span><span class="tt-val">${ep.backend}</span></div>
+      <div class="small faint" style="margin-top:.4rem">Klicken: Test-Request senden · Ziehen: Verschieben</div>`;
+  } else if (node.kind === "target") {
+    const tgt = node.data;
+    if (tgt.isGpuNode) {
+      const gpu = hudGpuData?.gpu || {};
+      return `<strong>${tgt.title}</strong>
+        <div class="tt-row"><span>Compute Load</span><span class="tt-val">${gpu.percent != null ? gpu.percent.toFixed(1) + "%" : "—"}</span></div>
+        <div class="tt-row"><span>VRAM Allocation</span><span class="tt-val">${gpu.used_mb ? (gpu.used_mb/1024).toFixed(1) + " / " + (gpu.total_mb/1024).toFixed(1) + " GB" : "—"}</span></div>
+        <div class="tt-row"><span>Memory Guard</span><span class="tt-val">${gpu.mem_percent ? gpu.mem_percent.toFixed(1) + "% (Limit 85%)" : "—"}</span></div>
+        <div class="tt-row"><span>Board Power</span><span class="tt-val">${gpu.power_w != null ? gpu.power_w + " W" : "—"}</span></div>
+        <div class="small faint" style="margin-top:.4rem">Ziehen zum Verschieben</div>`;
+    }
+    if (tgt.id === "fleet") {
+      const nodes = hudFleetTelemetry?.nodes || [];
+      return `<strong>${tgt.title}</strong>
+        <div class="tt-row"><span>Active Rented GPUs</span><span class="tt-val">${nodes.length}</span></div>
+        ${nodes.map((n) => `<div class="tt-row"><span>${n.gpu_name || n.provider}</span><span class="tt-val">${n.gpu_percent != null ? "GPU " + n.gpu_percent.toFixed(0) + "%" : (n.vram_percent != null ? "KV " + n.vram_percent + "%" : "active")}</span></div>`).join("")}
+        <div class="small faint" style="margin-top:.4rem">Ziehen zum Verschieben</div>`;
+    }
+    const upstreams = cache.upstreams?.backends || [];
+    const nodeMatch = upstreams.find((u) => u.role === tgt.role);
+    const activeSpec = tgt.id === "main"
+      ? (hudHostModels?.main || []).find((m) => m.active)
+      : tgt.id === "aux"
+      ? (hudHostModels?.aux || []).find((m) => m.active)
+      : null;
+    return `<strong>${tgt.title}</strong>
+      <div class="tt-row"><span>Role</span><span class="tt-val">${tgt.role}</span></div>
+      <div class="tt-row"><span>Model Spec</span><span class="tt-val">${activeSpec?.model_name || tgt.sub}</span></div>
+      ${activeSpec?.profile ? `<div class="tt-row"><span>Profile</span><span class="tt-val mono small">${activeSpec.profile}</span></div>` : ""}
+      ${activeSpec?.device ? `<div class="tt-row"><span>Device</span><span class="tt-val">${activeSpec.device}</span></div>` : ""}
+      <div class="tt-row"><span>Health</span><span class="tt-val">${nodeMatch?.healthy !== false ? "Healthy ✓" : "Offline ✗"}</span></div>
+      <div class="tt-row"><span>Endpoint URL</span><span class="tt-val mono small">${nodeMatch?.endpoint || "Internal local / shim"}</span></div>
+      <div class="small faint" style="margin-top:.4rem">Ziehen zum Verschieben</div>`;
+  } else if (node.kind === "center") {
+    const ov = cache.overview || {};
+    return `<strong>Cascade LLM Gateway (:3000)</strong>
+      <div class="tt-row"><span>Active Strategy</span><span class="tt-val">${(ov.routing?.strategy || "round_robin").toUpperCase()}</span></div>
+      <div class="tt-row"><span>Routed Total</span><span class="tt-val">${fmtInt(ov.metrics?.requests_total || 0)} requests</span></div>
+      <div class="tt-row"><span>Active Upstreams</span><span class="tt-val">${ov.registry?.serving || 3} nodes</span></div>
+      <div class="tt-row"><span>Uptime</span><span class="tt-val">${fmtUptime(ov.uptime_seconds)}</span></div>
+      <div class="small faint" style="margin-top:.4rem">Ziehen zum Verschieben</div>`;
+  }
+  return "";
+}
+
+/* --- Real Request Execution ---------------------------------------------- */
+async function executeRealHudRequest(endpointId, targetId, customPrompt) {
+  const prompt = customPrompt || $("#hud-sim-prompt")?.value.trim() || "Say only ping";
+  const box = $("#hud-live-output");
+  const statusEl = $("#hud-live-status-text");
+  const metaEl = $("#hud-live-meta");
+  const audioBox = $("#hud-live-audio");
+
+  if (box) box.hidden = false;
+  if (audioBox) audioBox.innerHTML = "";
+  if (hudCurrentAudio) { try { hudCurrentAudio.pause(); } catch {} hudCurrentAudio = null; }
+
+  let routeHint = "";
+  if (targetId === "main") routeHint = "inference-server";
+  else if (targetId === "aux") routeHint = "auxiliary-server";
+
+  const ep = HUD_ENDPOINTS.find((x) => x.id === endpointId) || HUD_ENDPOINTS[0];
+  const tgt = HUD_TARGETS.find((x) => x.id === targetId) || HUD_TARGETS[0];
+
+  if (statusEl) {
+    statusEl.innerHTML = `<span class="state loading" style="padding:0">Sende Request an <code>${ep.path}</code> (${tgt.title})…</span>`;
+  }
+  if (metaEl) metaEl.textContent = "In Bearbeitung…";
+
+  const pulse = createHudPulse(ep.id, tgt.id);
+
+  const t0 = performance.now();
+  let resp, json, text, latencyMs = 0;
+
+  try {
+    let headers = { "Content-Type": "application/json" };
+    if (routeHint && (ep.id === "chat" || ep.id === "messages")) headers["x-cascade-route"] = routeHint;
+
+    let targetUrl = ep.path;
+    let fetchMethod = "POST";
+    let fetchBody = null;
+    let isAudio = false;
+    let routeLabelFallback = tgt.title;
+
+    if (ep.id === "speech") {
+      targetUrl = "/v1/audio/speech";
+      const ttsInput = (prompt === "Say only ping" ? "Ping, OmniVoice ist bereit." : prompt);
+      fetchBody = JSON.stringify({ model: "omnivoice", input: ttsInput, response_format: "wav" });
+      isAudio = true;
+      routeLabelFallback = "OmniVoice (TTS)";
+    } else if (ep.id === "stt" || ep.id === "diarize") {
+      const wavResp = await fetch(API.u("/web/test-ping.wav"));
+      if (!wavResp.ok) throw new Error("test-ping.wav konnte nicht geladen werden");
+      const wavBlob = await wavResp.blob();
+      const fd = new FormData();
+      fd.append("file", wavBlob, "test-ping.wav");
+      fd.append("model", "parakeet-tdt-0.6b-v3");
+      targetUrl = ep.id === "stt" ? "/v1/audio/transcriptions" : "/v1/audio/diarize";
+      headers = {}; // let browser set multipart/form-data boundary
+      fetchBody = fd;
+      routeLabelFallback = ep.id === "stt" ? "Parakeet TDT (STT)" : "Parakeet TDT (Diarize)";
+    } else if (ep.id === "embeddings") {
+      targetUrl = "/v1/embeddings";
+      fetchBody = JSON.stringify({ model: "bge-m3", input: prompt });
+      routeLabelFallback = "Embeddings (bge-m3)";
+    } else if (ep.id === "rerank") {
+      targetUrl = "/v1/rerank";
+      fetchBody = JSON.stringify({ model: "bge-reranker-v2-m3", query: prompt, documents: ["ping test document", "unrelated text"] });
+      routeLabelFallback = "Reranker (bge-reranker-v2-m3)";
+    } else if (ep.id === "extract") {
+      targetUrl = "/web/extraction/v1/chat/completions";
+      fetchBody = JSON.stringify({ model: "netai-hybrid", messages: [{ role: "user", content: prompt }], max_tokens: 24, temperature: 0 });
+      routeLabelFallback = "Extraction Pool (/extraction/v1)";
+    } else if (ep.id === "models") {
+      targetUrl = "/v1/models";
+      fetchMethod = "GET";
+      routeLabelFallback = "Gateway Catalog (/v1/models)";
+    } else {
+      targetUrl = "/v1/chat/completions";
+      const model = (cache.overview && cache.overview.cascade_model) || "netai-hybrid";
+      fetchBody = JSON.stringify({ model, messages: [{ role: "user", content: prompt }], max_tokens: 24, temperature: 0 });
+    }
+
+    resp = await fetch(API.u(targetUrl), {
+      method: fetchMethod,
+      headers,
+      body: fetchBody || undefined
+    });
+
+    latencyMs = Math.round(performance.now() - t0);
+    const actualRoute = resp.headers.get("x-cascade-route") || resp.headers.get("x-model-name") || routeLabelFallback;
+
+    if (resp.ok && isAudio) {
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      hudCurrentAudio = audio;
+      audio.play().catch(() => {});
+
+      if (audioBox) {
+        const ctrl = document.createElement("audio");
+        ctrl.controls = true;
+        ctrl.src = url;
+        ctrl.style.height = "26px";
+        ctrl.style.verticalAlign = "middle";
+        audioBox.appendChild(ctrl);
+      }
+      if (statusEl) {
+        statusEl.innerHTML = `<strong style="color:var(--success)">🔊 200 OK</strong> · Route: <span style="color:var(--accent);font-weight:600">${actualRoute}</span> · <strong>${latencyMs} ms</strong> · Audio (${(blob.size / 1024).toFixed(1)} KB)`;
+      }
+      if (metaEl) metaEl.textContent = new Date().toLocaleTimeString();
+      finishHudPulseWithResponse(pulse, tgt.id, ep.id, true);
+      toast(`OmniVoice Audio empfangen (${latencyMs} ms)`, "ok", 3500);
+      return;
+    }
+
+    text = await resp.text();
+    try { json = JSON.parse(text); } catch { json = null; }
+
+    if (resp.ok) {
+      let answer = "";
+      if (json?.choices?.[0]?.message?.content) {
+        answer = json.choices[0].message.content.trim();
+      } else if (typeof json?.text === "string") {
+        answer = json.text.trim();
+      } else if (Array.isArray(json?.speakers)) {
+        answer = `${json.num_speakers ?? json.speakers.length} Sprecher (${json.speakers.join(", ")}) · ${json.duration ?? "?"}s`;
+      } else if (Array.isArray(json?.results)) {
+        answer = `Top-Score: ${Number(json.results[0]?.relevance_score ?? 0).toFixed(4)} (${json.results.length} Docs)`;
+      } else if (json?.data && Array.isArray(json.data)) {
+        answer = json.data[0]?.embedding ? `Vektor (${json.data[0].embedding.length}d)` : `${json.data.length} Modelle`;
+      } else if (text) {
+        answer = text.slice(0, 100);
+      } else {
+        answer = "OK";
+      }
+
+      if (statusEl) {
+        statusEl.innerHTML = `<strong style="color:var(--success)">🟢 200 OK</strong> · Route: <span style="color:var(--accent);font-weight:600">${actualRoute}</span> · <strong>${latencyMs} ms</strong> · Antwort: <span style="color:var(--text);font-weight:bold">"${answer}"</span>`;
+      }
+      if (metaEl) metaEl.textContent = new Date().toLocaleTimeString();
+
+      finishHudPulseWithResponse(pulse, tgt.id, ep.id, true);
+      toast(`Anfrage erfolgreich (${latencyMs} ms): "${answer}"`, "ok", 3500);
+    } else {
+      const errDetail = json?.error?.message || json?.error || (text ? text.slice(0, 100) : `HTTP ${resp.status}`);
+      if (statusEl) {
+        statusEl.innerHTML = `<strong style="color:var(--error)">🔴 HTTP ${resp.status}</strong> (${latencyMs} ms): <code>${errDetail}</code>`;
+      }
+      if (metaEl) metaEl.textContent = new Date().toLocaleTimeString();
+      finishHudPulseWithResponse(pulse, tgt.id, ep.id, false);
+      toast(`Fehler HTTP ${resp.status}: ${errDetail}`, "err", 5000);
+    }
+  } catch (err) {
+    latencyMs = Math.round(performance.now() - t0);
+    if (statusEl) {
+      statusEl.innerHTML = `<strong style="color:var(--error)">🔴 Netzwerkfehler</strong> (${latencyMs} ms): <code>${err.message}</code>`;
+    }
+    if (metaEl) metaEl.textContent = new Date().toLocaleTimeString();
+    finishHudPulseWithResponse(pulse, tgt.id, ep.id, false);
+    toast(`Netzwerkfehler: ${err.message}`, "err", 5000);
+  }
+}
+
+function createHudPulse(endpointId, targetId) {
+  const pulseId = "p_" + Date.now() + "_" + Math.floor(Math.random() * 1000);
+  const pulse = {
+    id: pulseId,
+    endpointId: endpointId || "chat",
+    targetId: targetId || "main",
+    stage: "req_in",
+    t: 0,
+    speed: 0.04,
+    networkResolved: false,
+    networkSuccess: true,
+  };
+  hudPulses.push(pulse);
+  const isLight = document.documentElement.getAttribute("data-theme") === "light";
+  hudFlashTimers[endpointId] = { time: Date.now(), color: isLight ? "rgba(2, 132, 199, 0.9)" : "rgba(0, 229, 255, 0.9)" };
+  return pulse;
+}
+
+function finishHudPulseWithResponse(pulse, targetId, endpointId, success) {
+  if (!pulse) return;
+  pulse.networkResolved = true;
+  pulse.networkSuccess = success;
+  const isLight = document.documentElement.getAttribute("data-theme") === "light";
+  const okColor = isLight ? "rgba(5, 150, 105, 0.95)" : "rgba(16, 185, 129, 0.95)";
+  const errColor = "rgba(239, 68, 68, 0.95)";
+
+  if (pulse.stage === "waiting_network" || pulse.stage === "wait") {
+    pulse.stage = "res_in";
+    pulse.t = 0;
+    hudFlashTimers[targetId] = { time: Date.now(), color: success ? okColor : errColor };
+  }
+}
+
+function triggerHudPulse(endpointId, targetId) {
+  const pulse = createHudPulse(endpointId, targetId);
+  setTimeout(() => {
+    finishHudPulseWithResponse(pulse, targetId, endpointId, true);
+  }, 240);
+}
+
+function startHudAnimationLoop() {
+  if (hudAnimationId) return;
+
+  function frame() {
+    if (activeView === "hud") {
+      drawHudCanvas();
+    }
+    hudAnimationId = requestAnimationFrame(frame);
+  }
+  hudAnimationId = requestAnimationFrame(frame);
+}
+
+function drawHudCanvas() {
+  const canvas = $("#cascade-hud-canvas");
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = canvas.width / dpr;
+  const h = canvas.height / dpr;
+  const isLight = document.documentElement.getAttribute("data-theme") === "light";
+
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, w, h);
+
+  hudDashOffset = (hudDashOffset + 0.35) % 30;
+
+  // Apply User Zoom & Pan Transformation
+  ctx.save();
+  ctx.translate(hudPanX, hudPanY);
+  ctx.scale(hudZoom, hudZoom);
+
+  // Background radial grid glow
+  const center = hudNodePositions.center;
+  if (center && center.x) {
+    const radGlow = ctx.createRadialGradient(center.x, center.y, 10, center.x, center.y, w * 0.55);
+    if (isLight) {
+      radGlow.addColorStop(0, "rgba(37, 99, 235, 0.05)");
+      radGlow.addColorStop(0.5, "rgba(56, 189, 248, 0.02)");
+      radGlow.addColorStop(1, "rgba(241, 245, 249, 0)");
+    } else {
+      radGlow.addColorStop(0, "rgba(99, 102, 241, 0.08)");
+      radGlow.addColorStop(0.5, "rgba(56, 189, 248, 0.03)");
+      radGlow.addColorStop(1, "rgba(10, 14, 23, 0)");
+    }
+    ctx.fillStyle = radGlow;
+    ctx.fillRect(-w * 2, -h * 2, w * 5, h * 5);
+  }
+
+  // Draw Semicircle orbital guide arc (only when center isn't custom-dragged away)
+  if (!hudCustomPositions["center"] && center && center.x) {
+    const maxRightCenter = w - (194 / 2) - 20;
+    const arcRadius = Math.max(180, Math.min(maxRightCenter - center.x, (h - 60) * 0.56));
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(center.x, center.y, arcRadius, -1.18, 1.18);
+    ctx.strokeStyle = isLight ? "rgba(100, 116, 139, 0.22)" : "rgba(148, 163, 184, 0.12)";
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([4, 6]);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Hardware bus line: from netai-hybrid & netai-aux to Arc Pro B50 GPU
+  const hybridPos = hudNodePositions.targets["main"];
+  const auxPos = hudNodePositions.targets["aux"];
+  const gpuPos = hudNodePositions.targets["gpu"];
+  if (hybridPos && gpuPos && auxPos) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(hybridPos.x - 30, hybridPos.y + (hybridPos.h / 2));
+    ctx.bezierCurveTo(hybridPos.x - 30, gpuPos.y, gpuPos.x - 40, gpuPos.y - 10, gpuPos.x - (gpuPos.w / 2), gpuPos.y);
+    ctx.moveTo(auxPos.x - 20, auxPos.y + (auxPos.h / 2));
+    ctx.bezierCurveTo(auxPos.x - 20, gpuPos.y, gpuPos.x - 30, gpuPos.y - 5, gpuPos.x - (gpuPos.w / 2), gpuPos.y);
+    ctx.strokeStyle = isLight ? "rgba(2, 132, 199, 0.35)" : "rgba(0, 229, 255, 0.22)";
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([3, 4]);
+    ctx.lineDashOffset = -hudDashOffset;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Draw Connections & Glowing Lines from Endpoints to Center
+  HUD_ENDPOINTS.forEach((ep) => {
+    const epPos = hudNodePositions.endpoints[ep.id];
+    if (!epPos || !center.x) return;
+
+    const activeReq = hudPulses.some((p) => p.endpointId === ep.id && (p.stage === "req_in" || p.stage === "res_out"));
+    const activeRes = hudPulses.some((p) => p.endpointId === ep.id && p.stage === "res_out");
+    const isHovered = hudHoverNode?.kind === "endpoint" && hudHoverNode.data.id === ep.id;
+
+    const p0 = { x: epPos.x + (epPos.w / 2), y: epPos.y };
+    const p3 = { x: center.x - center.radius, y: center.y };
+    const p1 = { x: p0.x + Math.max((p3.x - p0.x) * 0.45, 40), y: p0.y };
+    const p2 = { x: p3.x - Math.max((p3.x - p0.x) * 0.45, 40), y: p3.y };
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(p0.x, p0.y);
+    ctx.bezierCurveTo(p1.x, p1.y, p2.x, p2.y, p3.x, p3.y);
+
+    if (activeRes) {
+      const resCol = isLight ? "#059669" : "#10b981";
+      ctx.strokeStyle = resCol;
+      ctx.lineWidth = 3.5;
+      ctx.shadowColor = resCol;
+      ctx.shadowBlur = 16;
+      ctx.stroke();
+    } else if (activeReq) {
+      const reqCol = isLight ? "#0284c7" : "#00e5ff";
+      ctx.strokeStyle = reqCol;
+      ctx.lineWidth = 3.5;
+      ctx.shadowColor = reqCol;
+      ctx.shadowBlur = 14;
+      ctx.stroke();
+    } else if (isHovered) {
+      const hovCol = isLight ? "rgba(37, 99, 235, 0.75)" : "rgba(129, 140, 248, 0.75)";
+      ctx.strokeStyle = hovCol;
+      ctx.lineWidth = 2.5;
+      ctx.shadowColor = hovCol;
+      ctx.shadowBlur = 10;
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = isLight ? "rgba(148, 163, 184, 0.35)" : "rgba(148, 163, 184, 0.16)";
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([4, 6]);
+      ctx.lineDashOffset = -hudDashOffset;
+      ctx.stroke();
+    }
+    ctx.restore();
+  });
+
+  // Draw Connections from Cascade Center to Right Semicircle Targets
+  HUD_TARGETS.forEach((tgt) => {
+    const tgtPos = hudNodePositions.targets[tgt.id];
+    if (!tgtPos || !center.x) return;
+
+    const activeReq = hudPulses.some((p) => p.targetId === tgt.id && (p.stage === "req_out" || p.stage === "waiting_network" || p.stage === "wait"));
+    const activeRes = hudPulses.some((p) => p.targetId === tgt.id && p.stage === "res_in");
+    const isHovered = hudHoverNode?.kind === "target" && hudHoverNode.data.id === tgt.id;
+
+    const p0 = { x: center.x + center.radius, y: center.y };
+    const p3 = { x: tgtPos.x - (tgtPos.w / 2), y: tgtPos.y };
+    const p1 = { x: p0.x + Math.max((p3.x - p0.x) * 0.45, 50), y: p0.y + ((p3.y - p0.y) * 0.2) };
+    const p2 = { x: p3.x - Math.max((p3.x - p0.x) * 0.35, 40), y: p3.y };
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(p0.x, p0.y);
+    ctx.bezierCurveTo(p1.x, p1.y, p2.x, p2.y, p3.x, p3.y);
+
+    if (activeRes) {
+      const resCol = isLight ? "#059669" : "#10b981";
+      ctx.strokeStyle = resCol;
+      ctx.lineWidth = 3.5;
+      ctx.shadowColor = resCol;
+      ctx.shadowBlur = 16;
+      ctx.stroke();
+    } else if (activeReq) {
+      const reqCol = isLight ? "#0284c7" : "#00e5ff";
+      ctx.strokeStyle = reqCol;
+      ctx.lineWidth = 3.5;
+      ctx.shadowColor = reqCol;
+      ctx.shadowBlur = 14;
+      ctx.stroke();
+    } else if (isHovered) {
+      const hovCol = isLight ? "rgba(37, 99, 235, 0.75)" : "rgba(129, 140, 248, 0.75)";
+      ctx.strokeStyle = hovCol;
+      ctx.lineWidth = 2.5;
+      ctx.shadowColor = hovCol;
+      ctx.shadowBlur = 10;
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = isLight ? "rgba(148, 163, 184, 0.35)" : "rgba(148, 163, 184, 0.16)";
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([4, 6]);
+      ctx.lineDashOffset = -hudDashOffset;
+      ctx.stroke();
+    }
+    ctx.restore();
+  });
+
+  renderHudParticles(ctx, isLight);
+  renderHudEndpoints(ctx, isLight);
+  renderHudCenterCore(ctx, isLight);
+  renderHudTargets(ctx, isLight);
+
+  ctx.restore(); // restore zoom & pan
+  ctx.restore(); // restore dpr
+}
+
+function renderHudParticles(ctx, isLight) {
+  const center = hudNodePositions.center;
+  const now = Date.now();
+
+  for (let i = hudPulses.length - 1; i >= 0; i--) {
+    const p = hudPulses[i];
+    const epPos = hudNodePositions.endpoints[p.endpointId];
+    const tgtPos = hudNodePositions.targets[p.targetId];
+    if (!epPos || !tgtPos || !center.x) continue;
+
+    let p0, p1, p2, p3, tVal, pt, isResponse = false;
+
+    if (p.stage === "req_in") {
+      p0 = { x: epPos.x + (epPos.w / 2), y: epPos.y };
+      p3 = { x: center.x - center.radius, y: center.y };
+      p1 = { x: p0.x + Math.max((p3.x - p0.x) * 0.45, 40), y: p0.y };
+      p2 = { x: p3.x - Math.max((p3.x - p0.x) * 0.45, 40), y: p3.y };
+      tVal = p.t;
+      pt = getBezierPoint(p0, p1, p2, p3, tVal);
+
+      p.t += p.speed;
+      if (p.t >= 1) {
+        p.stage = "req_out";
+        p.t = 0;
+        hudFlashTimers["center"] = { time: now, color: isLight ? "rgba(2, 132, 199, 0.9)" : "rgba(0, 229, 255, 0.9)" };
+      }
+    } else if (p.stage === "req_out") {
+      p0 = { x: center.x + center.radius, y: center.y };
+      p3 = { x: tgtPos.x - (tgtPos.w / 2), y: tgtPos.y };
+      p1 = { x: p0.x + Math.max((p3.x - p0.x) * 0.45, 50), y: p0.y + ((p3.y - p0.y) * 0.2) };
+      p2 = { x: p3.x - Math.max((p3.x - p0.x) * 0.35, 40), y: p3.y };
+      tVal = p.t;
+      pt = getBezierPoint(p0, p1, p2, p3, tVal);
+
+      p.t += p.speed;
+      if (p.t >= 1) {
+        if (p.networkResolved) {
+          p.stage = "res_in";
+          p.t = 0;
+          hudFlashTimers[p.targetId] = { time: now, color: p.networkSuccess ? (isLight ? "rgba(5, 150, 105, 0.95)" : "rgba(16, 185, 129, 0.95)") : "rgba(239, 68, 68, 0.95)" };
+        } else {
+          p.stage = "waiting_network";
+          hudFlashTimers[p.targetId] = { time: now, color: isLight ? "rgba(2, 132, 199, 0.95)" : "rgba(0, 229, 255, 0.95)" };
+        }
+        if (tgtPos.data.onGpu) {
+          hudFlashTimers["gpu"] = { time: now, color: isLight ? "rgba(2, 132, 199, 0.75)" : "rgba(0, 229, 255, 0.75)" };
+        }
+      }
+    } else if (p.stage === "waiting_network") {
+      if (p.networkResolved) {
+        p.stage = "res_in";
+        p.t = 0;
+        hudFlashTimers[p.targetId] = { time: now, color: p.networkSuccess ? (isLight ? "rgba(5, 150, 105, 0.95)" : "rgba(16, 185, 129, 0.95)") : "rgba(239, 68, 68, 0.95)" };
+      }
+      continue;
+    } else if (p.stage === "res_in") {
+      isResponse = true;
+      p0 = { x: tgtPos.x - (tgtPos.w / 2), y: tgtPos.y };
+      p3 = { x: center.x + center.radius, y: center.y };
+      p1 = { x: p0.x - Math.max((p0.x - p3.x) * 0.35, 40), y: p0.y };
+      p2 = { x: p3.x + Math.max((p0.x - p3.x) * 0.45, 50), y: p3.y + ((p0.y - p3.y) * 0.2) };
+      tVal = p.t;
+      pt = getBezierPoint(p0, p1, p2, p3, tVal);
+
+      p.t += p.speed * 1.15;
+      if (p.t >= 1) {
+        p.stage = "res_out";
+        p.t = 0;
+        hudFlashTimers["center"] = { time: now, color: isLight ? "rgba(5, 150, 105, 0.9)" : "rgba(16, 185, 129, 0.9)" };
+      }
+    } else if (p.stage === "res_out") {
+      isResponse = true;
+      p0 = { x: center.x - center.radius, y: center.y };
+      p3 = { x: epPos.x + (epPos.w / 2), y: epPos.y };
+      p1 = { x: p0.x - Math.max((p0.x - p3.x) * 0.45, 40), y: p0.y };
+      p2 = { x: p3.x + Math.max((p0.x - p3.x) * 0.45, 40), y: p3.y };
+      tVal = p.t;
+      pt = getBezierPoint(p0, p1, p2, p3, tVal);
+
+      p.t += p.speed * 1.15;
+      if (p.t >= 1) {
+        hudFlashTimers[p.endpointId] = { time: now, color: isLight ? "rgba(5, 150, 105, 0.95)" : "rgba(16, 185, 129, 0.95)" };
+        hudPulses.splice(i, 1);
+        continue;
+      }
+    }
+
+    if (!pt) continue;
+
+    ctx.save();
+    const pColor = isResponse
+      ? (isLight ? "#059669" : "#10b981")
+      : (isLight ? "#0284c7" : "#00e5ff");
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, isResponse ? 5.5 : 5, 0, Math.PI * 2);
+    ctx.fillStyle = pColor;
+    ctx.shadowColor = pColor;
+    ctx.shadowBlur = isLight ? 12 : 18;
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = "#ffffff";
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function renderHudEndpoints(ctx, isLight) {
+  const now = Date.now();
+  HUD_ENDPOINTS.forEach((ep) => {
+    const pos = hudNodePositions.endpoints[ep.id];
+    if (!pos) return;
+
+    const isHovered = hudHoverNode?.kind === "endpoint" && hudHoverNode.data.id === ep.id;
+    const flash = hudFlashTimers[ep.id];
+    const flashAge = flash ? now - flash.time : 9999;
+    const isFlashing = flashAge < 450;
+
+    const x = pos.x - (pos.w / 2);
+    const y = pos.y - (pos.h / 2);
+
+    ctx.save();
+
+    ctx.beginPath();
+    roundRect(ctx, x, y, pos.w, pos.h, 7);
+    if (isFlashing) {
+      ctx.fillStyle = flash.color;
+      ctx.shadowColor = flash.color;
+      ctx.shadowBlur = 16;
+    } else if (isHovered) {
+      ctx.fillStyle = isLight ? "#f8fafc" : "rgba(30, 41, 59, 0.95)";
+      ctx.shadowColor = isLight ? "rgba(37, 99, 235, 0.25)" : "rgba(129, 140, 248, 0.4)";
+      ctx.shadowBlur = 12;
+    } else {
+      ctx.fillStyle = isLight ? "#ffffff" : "rgba(15, 23, 42, 0.85)";
+      if (isLight) {
+        ctx.shadowColor = "rgba(0, 0, 0, 0.05)";
+        ctx.shadowBlur = 6;
+      }
+    }
+    ctx.fill();
+
+    ctx.strokeStyle = isFlashing
+      ? "#ffffff"
+      : isHovered
+      ? (isLight ? "#2563eb" : "var(--accent, #6366f1)")
+      : (isLight ? "rgba(203, 213, 225, 0.85)" : "rgba(148, 163, 184, 0.22)");
+    ctx.lineWidth = isHovered ? 1.8 : 1;
+    ctx.stroke();
+
+    const mColor = ep.method === "POST" ? "#0284c7" : "#059669";
+    ctx.beginPath();
+    roundRect(ctx, x + 7, y + 8, 36, 18, 4);
+    ctx.fillStyle = mColor;
+    ctx.fill();
+
+    ctx.font = "bold 8.5px var(--font-mono, monospace)";
+    ctx.fillStyle = "#ffffff";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(ep.method, x + 25, y + 17);
+
+    ctx.font = "600 11px var(--font-sans, sans-serif)";
+    ctx.fillStyle = isFlashing ? "#ffffff" : isLight ? "#0f172a" : "#f1f5f9";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(ep.label, x + 48, y + 17);
+
+    ctx.beginPath();
+    ctx.arc(x + pos.w - 11, y + 17, 3.2, 0, Math.PI * 2);
+    ctx.fillStyle = isFlashing ? "#ffffff" : isLight ? "#2563eb" : "var(--accent, #38bdf8)";
+    ctx.fill();
+
+    ctx.restore();
+  });
+}
+
+function renderHudCenterCore(ctx, isLight) {
+  const c = hudNodePositions.center;
+  if (!c || !c.x) return;
+
+  const now = Date.now();
+  const isHovered = hudHoverNode?.kind === "center";
+  const flash = hudFlashTimers["center"];
+  const flashAge = flash ? now - flash.time : 9999;
+  const isFlashing = flashAge < 400;
+
+  ctx.save();
+
+  const rot = (now * 0.001) % (Math.PI * 2);
+  ctx.save();
+  ctx.translate(c.x, c.y);
+  ctx.rotate(rot);
+  ctx.beginPath();
+  ctx.arc(0, 0, c.radius + 12, 0, Math.PI * 2);
+  ctx.strokeStyle = isLight ? "rgba(2, 132, 199, 0.45)" : "rgba(56, 189, 248, 0.35)";
+  ctx.lineWidth = 1.8;
+  ctx.setLineDash([8, 12]);
+  ctx.stroke();
+
+  ctx.rotate(-rot * 2);
+  ctx.beginPath();
+  ctx.arc(0, 0, c.radius + 7, 0, Math.PI * 2);
+  ctx.strokeStyle = isLight ? "rgba(37, 99, 235, 0.3)" : "rgba(129, 140, 248, 0.25)";
+  ctx.lineWidth = 1.2;
+  ctx.setLineDash([4, 8]);
+  ctx.stroke();
+  ctx.restore();
+
+  ctx.beginPath();
+  ctx.arc(c.x, c.y, c.radius, 0, Math.PI * 2);
+  if (isFlashing) {
+    ctx.fillStyle = flash.color;
+    ctx.shadowColor = flash.color;
+    ctx.shadowBlur = 24;
+  } else {
+    const radGrad = ctx.createRadialGradient(c.x, c.y, 4, c.x, c.y, c.radius);
+    if (isLight) {
+      radGrad.addColorStop(0, "#3b82f6");
+      radGrad.addColorStop(0.7, "#1d4ed8");
+      radGrad.addColorStop(1, "#1e3a8a");
+    } else {
+      radGrad.addColorStop(0, "#2563eb");
+      radGrad.addColorStop(0.7, "#1e1b4b");
+      radGrad.addColorStop(1, "#0f172a");
+    }
+    ctx.fillStyle = radGrad;
+    ctx.shadowColor = isHovered ? "rgba(56, 189, 248, 0.7)" : "rgba(37, 99, 235, 0.4)";
+    ctx.shadowBlur = isHovered ? 20 : 12;
+  }
+  ctx.fill();
+
+  ctx.strokeStyle = isHovered ? "#38bdf8" : "#818cf8";
+  ctx.lineWidth = 2.2;
+  ctx.stroke();
+
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  ctx.font = "16px sans-serif";
+  ctx.fillText("⚡", c.x, c.y - 16);
+
+  ctx.font = "bold 11.5px var(--font-sans, sans-serif)";
+  ctx.fillStyle = "#ffffff";
+  ctx.fillText("Cascade LLM", c.x, c.y - 1);
+
+  const backendActive = hudGpuData?.gpu?.inference_activity?.active_requests ?? hudGpuData?.loads?.["netai-ovms"]?.busy ?? 0;
+  const activeCount = Math.max(hudPulses.length, backendActive);
+  ctx.font = "bold 9.5px var(--font-mono, monospace)";
+  ctx.fillStyle = activeCount > 0 ? "#38bdf8" : "#cbd5e1";
+  ctx.fillText(activeCount + " aktiv", c.x, c.y + 15);
+
+  ctx.restore();
+}
+
+function renderHudTargets(ctx, isLight) {
+  const now = Date.now();
+  HUD_TARGETS.forEach((tgt) => {
+    const pos = hudNodePositions.targets[tgt.id];
+    if (!pos) return;
+
+    const isHovered = hudHoverNode?.kind === "target" && hudHoverNode.data.id === tgt.id;
+    const flash = hudFlashTimers[tgt.id];
+    const flashAge = flash ? now - flash.time : 9999;
+    const isFlashing = flashAge < 450;
+
+    const x = pos.x - (pos.w / 2);
+    const y = pos.y - (pos.h / 2);
+
+    ctx.save();
+
+    ctx.beginPath();
+    roundRect(ctx, x, y, pos.w, pos.h, 8);
+    if (isFlashing) {
+      ctx.fillStyle = flash.color;
+      ctx.shadowColor = flash.color;
+      ctx.shadowBlur = 18;
+    } else if (isHovered) {
+      ctx.fillStyle = isLight ? "#f8fafc" : "rgba(30, 41, 59, 0.95)";
+      ctx.shadowColor = isLight ? "rgba(37, 99, 235, 0.25)" : "rgba(129, 140, 248, 0.4)";
+      ctx.shadowBlur = 14;
+    } else {
+      if (tgt.isGpuNode) {
+        ctx.fillStyle = isLight ? "#eff6ff" : "rgba(23, 37, 84, 0.88)";
+      } else {
+        ctx.fillStyle = isLight ? "#ffffff" : "rgba(15, 23, 42, 0.88)";
+      }
+      if (isLight) {
+        ctx.shadowColor = "rgba(0, 0, 0, 0.05)";
+        ctx.shadowBlur = 6;
+      }
+    }
+    ctx.fill();
+
+    ctx.strokeStyle = isFlashing
+      ? "#ffffff"
+      : isHovered
+      ? (isLight ? "#2563eb" : "var(--accent, #6366f1)")
+      : tgt.isGpuNode
+      ? (isLight ? "rgba(59, 130, 246, 0.5)" : "rgba(56, 189, 248, 0.4)")
+      : (isLight ? "rgba(203, 213, 225, 0.85)" : "rgba(148, 163, 184, 0.22)");
+    ctx.lineWidth = isHovered || tgt.isGpuNode ? 1.8 : 1;
+    ctx.stroke();
+
+    let bColor = "#334155";
+    if (tgt.type === "model") bColor = "#4338ca";
+    else if (tgt.type === "gpu") bColor = "#0284c7";
+    else if (tgt.type === "provider") bColor = "#b45309";
+    else if (tgt.type === "fleet") bColor = "#047857";
+
+    ctx.font = "bold 7.5px var(--font-sans, sans-serif)";
+    const badgeW = Math.max(66, Math.ceil(ctx.measureText(tgt.badge).width) + 12);
+    ctx.beginPath();
+    roundRect(ctx, x + 7, y + 6, badgeW, 14, 3);
+    ctx.fillStyle = bColor;
+    ctx.fill();
+
+    ctx.fillStyle = "#ffffff";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(tgt.badge, x + 7 + badgeW / 2, y + 13);
+
+    // Live GPU Utilization Badge on Arc GPU or Fleet node
+    if (tgt.isGpuNode) {
+      const gpu = hudGpuData?.gpu || {};
+      const util = gpu.percent != null ? gpu.percent.toFixed(0) + "%" : "—";
+      ctx.font = "bold 8.5px var(--font-mono, monospace)";
+      ctx.fillStyle = isLight ? "#0284c7" : "#38bdf8";
+      ctx.textAlign = "right";
+      ctx.fillText("GPU " + util + " · " + (gpu.power_w != null ? gpu.power_w + "W" : "—"), x + pos.w - 20, y + 13);
+    } else if (tgt.id === "fleet") {
+      const fNodes = hudFleetTelemetry?.nodes || [];
+      if (fNodes.length > 0) {
+        const first = fNodes[0];
+        const fTxt = first.gpu_percent != null ? `GPU ${first.gpu_percent.toFixed(0)}%` : (first.vram_percent != null ? `KV ${first.vram_percent}%` : `${fNodes.length} aktiv`);
+        ctx.font = "bold 8.5px var(--font-mono, monospace)";
+        ctx.fillStyle = isLight ? "#059669" : "#10b981";
+        ctx.textAlign = "right";
+        ctx.fillText(fTxt, x + pos.w - 20, y + 13);
+      }
+    }
+
+    // Status indicator dot
+    ctx.beginPath();
+    ctx.arc(x + pos.w - 11, y + 13, 3.2, 0, Math.PI * 2);
+    ctx.fillStyle = isFlashing ? "#ffffff" : tgt.isGpuNode ? (isLight ? "#0284c7" : "#00e5ff") : (isLight ? "#059669" : "#10b981");
+    ctx.fill();
+
+    // Title
+    ctx.font = "bold 10.5px var(--font-sans, sans-serif)";
+    ctx.fillStyle = isFlashing ? "#ffffff" : isLight ? "#0f172a" : "#f8fafc";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(tgt.title, x + 7, tgt.isGpuNode ? y + 32 : y + 29);
+
+    // Subtitle / Load VU-Meter + VRAM meter
+    if (tgt.isGpuNode) {
+      const gpu = hudGpuData?.gpu || {};
+      const loadPct = Math.max(0, Math.min(100, gpu.percent || 0));
+      const memPct = Math.max(0, Math.min(100, gpu.mem_percent || 0));
+      const wBar = 78;
+      const barX = x + 106;
+
+      // 1) Load VU-Meter (Mischpult dB-VU Stil: Grün -> Gelb -> Rot, 15 Segmente)
+      const vuY = y + 21;
+      const segCount = 15;
+      const gap = 1.5;
+      const segW = (wBar - (segCount - 1) * gap) / segCount;
+      const litCount = Math.round((loadPct / 100) * segCount);
+      for (let s = 0; s < segCount; s++) {
+        const sx = barX + s * (segW + gap);
+        const isLit = s < litCount;
+        const ratio = s / (segCount - 1);
+        let segCol;
+        if (ratio < 0.6) segCol = isLit ? "#22c55e" : (isLight ? "rgba(34, 197, 94, 0.2)" : "rgba(34, 197, 94, 0.16)");
+        else if (ratio < 0.85) segCol = isLit ? "#eab308" : (isLight ? "rgba(234, 179, 8, 0.24)" : "rgba(234, 179, 8, 0.16)");
+        else segCol = isLit ? "#ef4444" : (isLight ? "rgba(239, 68, 68, 0.24)" : "rgba(239, 68, 68, 0.16)");
+        ctx.save();
+        ctx.fillStyle = segCol;
+        if (isLit) {
+          ctx.shadowColor = segCol;
+          ctx.shadowBlur = 4;
+        }
+        ctx.fillRect(sx, vuY, segW, 5.5);
+        ctx.restore();
+      }
+
+      // 2) Memory (VRAM) bar below Load VU-Meter
+      const memY = y + 30;
+      ctx.fillStyle = isLight ? "rgba(203, 213, 225, 0.7)" : "rgba(148, 163, 184, 0.2)";
+      roundRect(ctx, barX, memY, wBar, 5, 2.5);
+      ctx.fill();
+
+      ctx.fillStyle = memPct > 80 ? "#f59e0b" : (isLight ? "#0284c7" : "#00e5ff");
+      roundRect(ctx, barX, memY, Math.round(wBar * (memPct / 100)), 5, 2.5);
+      ctx.fill();
+
+      ctx.font = "8px var(--font-mono, monospace)";
+      ctx.fillStyle = isLight ? "#475569" : "#94a3b8";
+      ctx.textAlign = "left";
+      ctx.fillText("VRAM " + memPct.toFixed(0) + "%", barX, y + 41);
+    } else {
+      ctx.font = "9px var(--font-mono, monospace)";
+      ctx.fillStyle = isFlashing ? "#e2e8f0" : isLight ? "#475569" : "#94a3b8";
+      ctx.fillText(tgt.sub, x + 7, y + 38);
+    }
+
+    ctx.restore();
+  });
+}
+
+function roundRect(ctx, x, y, width, height, radius) {
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + width - radius, y);
+  ctx.quadraticCurveTo(x + width, y, x + width, y + radius);
+  ctx.lineTo(x + width, y + height - radius);
+  ctx.quadraticCurveTo(x + width, y + height, x + width - radius, y + height);
+  ctx.lineTo(x + radius, y + height);
+  ctx.quadraticCurveTo(x, y + height, x, y + height - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
+  ctx.closePath();
+}
+
+/* --- HUD Data Refresh & Delta Tracking ----------------------------------- */
+async function refreshHud() {
+  initHudCanvas();
+
+  const [ovR, gpuR, engR, modelsR, fleetR] = await Promise.allSettled([
+    api("/web/api/overview"),
+    api("/web/api/host-engine/hud"),
+    api("/web/api/host-engine/engine"),
+    api("/web/api/host-engine/models"),
+    prov("inference-nodes/telemetry"),
+  ]);
+
+  const ov = ovR.status === "fulfilled" ? (cache.overview = ovR.value) : (cache.overview || {});
+  const gpu = gpuR.status === "fulfilled" ? (hudGpuData = gpuR.value) : (hudGpuData || {});
+  const eng = engR.status === "fulfilled" ? (hudEngineData = engR.value) : (hudEngineData || {});
+  const hModels = modelsR.status === "fulfilled" ? (hudHostModels = cache.hostModels = modelsR.value) : (hudHostModels || {});
+  if (fleetR.status === "fulfilled") hudFleetTelemetry = fleetR.value;
+
+  const activeMain = (hModels?.main || []).find((m) => m.active);
+  if (activeMain) {
+    HUD_TARGETS[0].title = activeMain.slot || "netai-hybrid";
+    HUD_TARGETS[0].sub = activeMain.model_name || activeMain.profile;
+    const optMain = $("#hud-sim-route option[value='chat-main']");
+    if (optMain) optMain.textContent = `Chat → ${HUD_TARGETS[0].title} (${HUD_TARGETS[0].sub})`;
+  }
+  const activeAux = (hModels?.aux || []).find((m) => m.active);
+  if (activeAux) {
+    HUD_TARGETS[1].title = activeAux.slot || "netai-aux";
+    HUD_TARGETS[1].sub = activeAux.model_name || activeAux.profile;
+    const optAux = $("#hud-sim-route option[value='chat-aux']");
+    if (optAux) optAux.textContent = `Chat/Aux → ${HUD_TARGETS[1].title} (${HUD_TARGETS[1].sub})`;
+  }
+  const activeEmb = (hModels?.embedding || []).find((m) => m.active);
+  if (activeEmb) {
+    HUD_TARGETS[3].sub = `${activeEmb.model_name || activeEmb.slot} (${activeEmb.device || "CPU"})`;
+  }
+
+  const fNodes = hudFleetTelemetry?.nodes || [];
+  if (fNodes.length > 0) {
+    HUD_TARGETS[7].sub = fNodes.map((n) => `${n.gpu_name || n.provider}: ${n.gpu_percent != null ? n.gpu_percent.toFixed(0) + "%" : "aktiv"}`).join(", ").slice(0, 30);
+  } else {
+    HUD_TARGETS[7].sub = "Provisioner Pool (standby)";
+  }
+
+  const totalReqs = ov.metrics?.requests_total ?? 0;
+  $("#hud-stat-ingress").textContent = fmtInt(totalReqs);
+  $("#hud-stat-ingress-sub").textContent = `${endpointRows(ov.metrics?.requests_by_backend || {}).filter((r) => r.value > 0).length} of 9 endpoints active`;
+
+  const strat = ov.routing?.strategy || "round_robin";
+  $("#hud-stat-strategy").textContent = strat.toUpperCase();
+  $("#hud-stat-strategy-sub").textContent = `Port :3000 · ${ov.large_model_multimodal ? "Multimodal Main" : "Hybrid Text+VLM"}`;
+
+  const gpuObj = gpu.gpu || {};
+  if (gpuObj.mem_percent != null) {
+    const utilStr = gpuObj.percent != null ? `${gpuObj.percent.toFixed(0)}% Load · ` : "";
+    $("#hud-stat-gpu").textContent = `${utilStr}${gpuObj.mem_percent.toFixed(1)}% VRAM`;
+    $("#hud-stat-gpu-sub").textContent = `${(gpuObj.used_mb / 1024).toFixed(1)} / ${(gpuObj.total_mb / 1024).toFixed(1)} GB · ${gpuObj.power_w ?? "—"}W (${gpuObj.device || "Arc Pro B50"})`;
+  } else {
+    $("#hud-stat-gpu").textContent = "—";
+    $("#hud-stat-gpu-sub").textContent = "Arc Pro B50 (Xe2)";
+  }
+
+  const nodesCount = ov.registry?.nodes || 3;
+  const servingCount = ov.registry?.serving || 3;
+  $("#hud-stat-upstreams").textContent = `${servingCount} / ${nodesCount} Serving`;
+  $("#hud-stat-upstreams-sub").textContent = `${ov.providers?.total || 0} external providers · ${ov.extraction_backends || 1} extraction backend`;
+
+  // Detect real counter deltas & fire pulses ONLY when real traffic occurred
+  if (hudLastMetrics && ov.metrics?.requests_by_backend) {
+    const cur = ov.metrics.requests_by_backend;
+    const old = hudLastMetrics;
+
+    HUD_ENDPOINTS.forEach((ep) => {
+      const curVal = cur[ep.path] || cur[ep.backendKey] || 0;
+      const oldVal = old[ep.path] || old[ep.backendKey] || 0;
+      if (curVal > oldVal) {
+        triggerHudPulse(ep.id, ep.backend);
+      }
+    });
+  }
+  hudLastMetrics = { ...(ov.metrics?.requests_by_backend || {}) };
+}
 
 /* =========================================================================
  * BACKENDS (registry)
@@ -2549,10 +4048,11 @@ function fillRoleSelect(sel, allowed) {
 function modelsForRole(models, role) {
   const r = (roleCatalog || []).find((x) => x.role === role);
   const kinds = r ? (r.kinds || []) : [];
+  const normKind = (k) => (k === "text" ? "chat" : k);
   return {
-    matching: models.filter((m) => m.kind && kinds.includes(m.kind)),
+    matching: models.filter((m) => m.kind && kinds.includes(normKind(m.kind))),
     unknown: models.filter((m) => !m.kind),
-    hidden: models.filter((m) => m.kind && !kinds.includes(m.kind)).length,
+    hidden: models.filter((m) => m.kind && !kinds.includes(normKind(m.kind))).length,
   };
 }
 const raProvider = () => $("#ra-provider").value;
@@ -2591,7 +4091,10 @@ async function raLoadCatalog() {
     const items = (raCatalog.providers || []).filter((p) => p.group === g);
     if (!items.length) return;
     const og = el("optgroup", { attrs: { label } });
-    items.forEach((p) => og.append(el("option", { attrs: { value: p.id }, text: p.name })));
+    items.forEach((p) => og.append(el("option", {
+      attrs: { value: p.id },
+      text: p.name + (p.has_key ? " — ✓ Key (…" + (p.key_last4 || "set") + ")" : "")
+    })));
     sel.append(og);
   });
   if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
@@ -2736,6 +4239,18 @@ function raSyncForm() {
   const docs = entry && entry.docs_url;
   $("#ra-docs-wrap").style.display = docs ? "" : "none";
   if (docs) { const a = $("#ra-docs"); a.href = docs; a.textContent = docs; }
+  const kb = $("#ra-key-badge"), kh = $("#ra-key-hint"), ki = $("#ra-key");
+  if (kb && kh && ki) {
+    if (entry && entry.has_key) {
+      kb.innerHTML = `<span class="badge ok">✓ gespeichert (…${entry.key_last4 || "set"}${entry.key_source === "env" ? " · .env" : ""})</span>`;
+      ki.placeholder = "Gespeicherter Key aktiv (leer lassen zum Verwenden)";
+      kh.textContent = "Ein API-Key ist bereits hinterlegt. Leer lassen, um ihn zu verwenden, oder neuen Key eingeben.";
+    } else {
+      kb.innerHTML = `<span class="badge idle">kein Key</span>`;
+      ki.placeholder = "(empty for open endpoints)";
+      kh.textContent = "Write-only. Sent to the provisioner for storage; never displayed again.";
+    }
+  }
   fillRoleSelect("#ra-role", pol ? ["main", "auxiliary", "image"] : null);
   raRoleHint();
   raModels = [];
@@ -2967,8 +4482,13 @@ async function refreshModels() {
   loading(roles, "Probing active models");
   loading(table, "Loading models");
 
-  const settled = await Promise.allSettled([api("/web/api/active-models"), api("/web/api/models")]);
-  const [am, mm] = settled;
+  const settled = await Promise.allSettled([
+    api("/web/api/active-models"),
+    api("/web/api/models"),
+    api("/web/api/host-engine/models"),
+  ]);
+  const [am, mm, hm] = settled;
+  const hostModels = hm.status === "fulfilled" ? (cache.hostModels = hm.value) : (cache.hostModels || {});
 
   if (am.status === "fulfilled") {
     const rolesHost = clear(roles);
@@ -2978,9 +4498,17 @@ async function refreshModels() {
     const tb = el("tbody");
     ["main", "auxiliary"].forEach((role) => {
       const m = (am.value || {})[role] || {};
+      let modelDisplay = m.model || "not configured";
+      if ((m.source || "local") === "local" && hostModels) {
+        const list = role === "main" ? (hostModels.main || []) : (hostModels.aux || []);
+        const activeLocal = list.find((x) => x.active);
+        if (activeLocal?.model_name) {
+          modelDisplay = (m.model ? m.model + " — " : "") + activeLocal.model_name;
+        }
+      }
       tb.append(el("tr", {}, [
         el("td", {}, [badge(role, "info")]),
-        el("td", { class: "mono small", text: m.model || "not configured" }),
+        el("td", { class: "mono small", text: modelDisplay }),
         el("td", { class: "small mono faint", text: m.endpoint || "—" }),
         el("td", { class: "small muted", text: m.source || "local" }),
         el("td", {}, [m.active ? badge("reachable", "ok") : badge("unreachable", "err")]),
