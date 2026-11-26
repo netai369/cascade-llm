@@ -779,6 +779,7 @@ pub fn build_model_info(id: &str) -> ModelInfo {
 pub struct ProviderConfig {
     pub id: String,
     pub name: String,
+    #[serde(deserialize_with = "deserialize_provider_type")]
     pub provider_type: ProviderType,
     pub base_url: String,
     #[serde(default)]
@@ -810,6 +811,88 @@ pub enum ProviderType {
     Custom,
 }
 
+impl ProviderType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::OpenAi => "open_ai",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::Ollama => "ollama",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "local" => Some(Self::Local),
+            "open_ai" | "openai" => Some(Self::OpenAi),
+            "anthropic" => Some(Self::Anthropic),
+            "gemini" => Some(Self::Gemini),
+            "ollama" => Some(Self::Ollama),
+            "custom" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+}
+
+pub fn deserialize_provider_type<'de, D>(deserializer: D) -> Result<ProviderType, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    parse_provider_type_value(&val).map_err(serde::de::Error::custom)
+}
+
+pub fn deserialize_optional_provider_type<'de, D>(
+    deserializer: D,
+) -> Result<Option<ProviderType>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<Value>::deserialize(deserializer)?;
+    match opt {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => parse_provider_type_value(&val)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
+fn parse_provider_type_value(val: &Value) -> Result<ProviderType, String> {
+    match val {
+        Value::String(s) => ProviderType::from_str_loose(s)
+            .ok_or_else(|| format!("unknown provider_type '{}'", s)),
+        Value::Object(map) => {
+            let tag = map
+                .get("type")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "provider_type object must have string field 'type'".to_string())?;
+            ProviderType::from_str_loose(tag)
+                .ok_or_else(|| format!("unknown provider_type '{}'", tag))
+        }
+        _ => Err("provider_type must be a string or {\"type\": ...} object".to_string()),
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProviderUpdate {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_provider_type")]
+    pub provider_type: Option<ProviderType>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub models: Option<Vec<String>>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub use_as: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProviderCapabilities {
     #[serde(default)]
@@ -828,7 +911,8 @@ pub struct ProviderCapabilities {
     pub video: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     /// Persisted settings intentionally store only `{routing, audio}` — the
     /// provider list is written by the tested provider endpoint, never by the
@@ -836,7 +920,6 @@ pub struct Settings {
     /// `#[serde(default)]` the boot-time restore of that partial blob fails
     /// with "missing field `providers`" and EVERY persisted setting is
     /// silently dropped — the DB then overrides nothing and the env wins.
-    #[serde(default)]
     pub providers: Vec<ProviderConfig>,
     pub routing: RoutingSettings,
     pub audio: AudioSettings,
@@ -861,12 +944,12 @@ pub struct Settings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RoutingSettings {
     pub router_threshold: f64,
     pub confidence_threshold: f64,
     pub route_tools_to_large: bool,
     /// Deterministic short-circuit applied before content detection.
-    #[serde(default)]
     pub default_route: Option<String>,
     /// Hybrid complexity router for the default ("auto") route: a short, plain,
     /// text-only, tool-less FIRST turn goes to the auxiliary (fast) model
@@ -877,16 +960,28 @@ pub struct RoutingSettings {
     /// let a settings file written before this field existed silently reset
     /// `CASCADE_HYBRID_AUTO` back to off — the env value would look like it
     /// "does nothing". `None` = never persisted = keep whatever env said.
-    #[serde(default)]
     pub hybrid_auto: Option<bool>,
     /// Max length of the last user message that still counts as a "simple"
     /// prompt. 0 disables the length gate. `None` = keep the env default.
-    #[serde(default)]
     pub hybrid_aux_max_chars: Option<usize>,
     /// How DOC/COMPRESSION markers are matched in system messages:
     /// "substring" (legacy, compatible) or "prefix" (strict).
     #[serde(default = "default_marker_mode")]
     pub marker_mode: String,
+}
+
+impl Default for RoutingSettings {
+    fn default() -> Self {
+        Self {
+            router_threshold: 0.5,
+            confidence_threshold: 0.7,
+            route_tools_to_large: true,
+            default_route: None,
+            hybrid_auto: None,
+            hybrid_aux_max_chars: None,
+            marker_mode: default_marker_mode(),
+        }
+    }
 }
 
 fn default_marker_mode() -> String {
@@ -909,7 +1004,8 @@ pub struct RuntimeSettings {
     pub providers: Vec<ProviderConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AudioSettings {
     pub tts_url: Option<String>,
     pub stt_url: Option<String>,
@@ -928,4 +1024,40 @@ pub struct DashboardMetrics {
     /// total, which cannot distinguish "the primary was briefly busy" from
     /// "the primary is gone and everything is failing over".
     pub fallback_by_reason: std::collections::HashMap<String, u64>,
+}
+
+#[cfg(test)]
+mod settings_and_provider_type_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn partial_settings_deserializes_without_audio_or_providers() {
+        let s: Settings = serde_json::from_value(json!({
+            "routing": {
+                "router_threshold": 0.65,
+                "hybrid_auto": true
+            }
+        }))
+        .unwrap();
+        assert!((s.routing.router_threshold - 0.65).abs() < 1e-9);
+        assert_eq!(s.routing.hybrid_auto, Some(true));
+        assert!(s.audio.tts_url.is_none());
+        assert!(s.audio.stt_url.is_none());
+        assert!(s.providers.is_empty());
+    }
+
+    #[test]
+    fn provider_update_accepts_object_string_and_null_provider_type() {
+        let obj: ProviderUpdate =
+            serde_json::from_value(json!({"provider_type": {"type": "anthropic"}})).unwrap();
+        assert_eq!(obj.provider_type, Some(ProviderType::Anthropic));
+
+        let str_loose: ProviderUpdate =
+            serde_json::from_value(json!({"provider_type": "openai"})).unwrap();
+        assert_eq!(str_loose.provider_type, Some(ProviderType::OpenAi));
+
+        let empty: ProviderUpdate = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(empty.provider_type, None);
+    }
 }

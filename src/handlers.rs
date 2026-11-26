@@ -81,13 +81,19 @@ pub async fn chat_completions(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("standard");
 
+    let permit = match state.tenant_limiter.acquire(&headers).await {
+        Ok(permit) => permit,
+        Err(rej) => return crate::tenant_limit::rejection_response(rej),
+    };
+
     // ★ Audio bridge: the models behind this gateway are text-only, so an
     // `input_audio` part cannot reach them. Transcribe it with the stack's
     // own STT service FIRST and hand the model the transcript as text. Without
     // this the main model rejects the request with "This servable supports
     // only text input" and the aux model silently drops the clip and claims
-    // it cannot hear. Runs before routing, so the payload is text-only
-    // afterwards and takes the normal text route (main).
+    // it cannot hear. Runs before routing (and after tenant fair-share
+    // acquisition), so throttled tenants cannot flood STT and the payload is
+    // text-only afterwards.
     let mut json = json;
     {
         let stt_url = state.runtime.read().await.stt_url.clone();
@@ -99,11 +105,6 @@ pub async fn chat_completions(
         )
         .await;
     }
-
-    let permit = match state.tenant_limiter.acquire(&headers).await {
-        Ok(permit) => permit,
-        Err(rej) => return crate::tenant_limit::rejection_response(rej),
-    };
 
     match state
         .route_request_with_fallback(json, is_streaming, tier, &headers, origin)
@@ -545,7 +546,10 @@ async fn role_active_status(
     })
 }
 
-pub async fn health_check(State(state): State<Arc<GatewayState>>) -> Response {
+pub async fn health_check(
+    State(state): State<Arc<GatewayState>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
     let extract_backends = state.extraction_backends.read().await;
     let extract_summary: Vec<serde_json::Value> = extract_backends
         .iter()
@@ -559,6 +563,7 @@ pub async fn health_check(State(state): State<Arc<GatewayState>>) -> Response {
             })
         })
         .collect();
+    drop(extract_backends);
 
     // Lightweight liveness probe so /health reflects a dead backend instead
     // of always reporting "ok" (the compose healthcheck would otherwise never
@@ -601,29 +606,37 @@ pub async fn health_check(State(state): State<Arc<GatewayState>>) -> Response {
         "degraded"
     };
 
-    json_response(
-        serde_json::json!({
-            "status": status,
-            "standalone": state.config.standalone,
-            "large_model_multimodal": state.config.large_model_multimodal,
-            "router_threshold": state.config.router_threshold,
-            "confidence_threshold": state.config.confidence_threshold,
-            "ocr_server_url": state.config.ocr_server_url,
-            "auxiliary_server_url": state.config.small_mllm_url,
-            "inference_server_url": state.config.large_text_url,
-            "inference_reachable": large_up,
-            "auxiliary_reachable": small_up,
-            "extract_fallback_url": state.config.extract_fallback_url,
-            "session_cache_entries": state.session_cache.entry_count(),
-            "uptime_seconds": state.start_time.elapsed().as_secs(),
-            // The runtime list, not `config.providers` — that vec is initialised
-            // empty and never written, so reading it reported "0 providers" on
-            // every healthy install with providers registered.
-            "providers": state.runtime.read().await.providers.len(),
-            "extraction_backends": extract_summary,
-        }),
-        StatusCode::OK,
-    )
+    // Keep HTTP 200 on `/health` even when `status == "degraded"`, because
+    // integration tests (`standalone_md5_login_session_lifecycle`,
+    // `gateway_paths_the_console_needs_exist_under_the_web_namespace`) and
+    // console diagnostics expect 200 OK with JSON `"status": "degraded"`.
+    // Omit internal upstream URLs unless the caller is admin-authorized so
+    // unauthenticated `/health` probes never leak internal topology URLs.
+    let is_admin = admin_authorized(&state, &headers);
+    let mut payload = serde_json::json!({
+        "status": status,
+        "standalone": state.config.standalone,
+        "inference_reachable": large_up,
+        "auxiliary_reachable": small_up,
+        "uptime_seconds": state.start_time.elapsed().as_secs(),
+    });
+    if is_admin || !state.config.standalone {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("large_model_multimodal".into(), serde_json::json!(state.config.large_model_multimodal));
+            obj.insert("router_threshold".into(), serde_json::json!(state.config.router_threshold));
+            obj.insert("confidence_threshold".into(), serde_json::json!(state.config.confidence_threshold));
+            obj.insert("session_cache_entries".into(), serde_json::json!(state.session_cache.entry_count()));
+            obj.insert("providers".into(), serde_json::json!(state.runtime.read().await.providers.len()));
+            obj.insert("extraction_backends".into(), serde_json::json!(extract_summary));
+            if is_admin {
+                obj.insert("ocr_server_url".into(), serde_json::json!(state.config.ocr_server_url));
+                obj.insert("auxiliary_server_url".into(), serde_json::json!(state.config.small_mllm_url));
+                obj.insert("inference_server_url".into(), serde_json::json!(state.config.large_text_url));
+                obj.insert("extract_fallback_url".into(), serde_json::json!(state.config.extract_fallback_url));
+            }
+        }
+    }
+    json_response(payload, StatusCode::OK)
 }
 
 pub async fn tts(State(state): State<Arc<GatewayState>>, req: Request<Body>) -> Response {
@@ -862,67 +875,242 @@ pub async fn get_settings(State(state): State<Arc<GatewayState>>) -> Response {
     json_response(serde_json::to_value(s).unwrap(), StatusCode::OK)
 }
 
+fn is_http_url(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with("http://") || t.starts_with("https://")
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct RoutingPatch {
+    router_threshold: Option<f64>,
+    confidence_threshold: Option<f64>,
+    route_tools_to_large: Option<bool>,
+    #[serde(deserialize_with = "deserialize_double_option_str")]
+    default_route: Option<Option<String>>,
+    hybrid_auto: Option<bool>,
+    hybrid_aux_max_chars: Option<usize>,
+    marker_mode: Option<String>,
+}
+
+fn deserialize_double_option_str<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(<Option<String> as serde::Deserialize>::deserialize(
+        deserializer,
+    )?))
+}
+
 pub async fn update_settings(
     State(state): State<Arc<GatewayState>>,
     headers: axum::http::HeaderMap,
-    Json(settings): Json<Settings>,
+    Json(body): Json<serde_json::Value>,
 ) -> Response {
     if admin_forbidden(&state, &headers) {
         return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
     }
-    // Apply to the live runtime…
+    let Some(obj) = body.as_object() else {
+        return json_response(
+            serde_json::json!({"error": "settings payload must be a JSON object"}),
+            StatusCode::BAD_REQUEST,
+        );
+    };
+
+    let routing_patch: Option<RoutingPatch> = match obj.get("routing") {
+        Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                return json_response(
+                    serde_json::json!({"error": format!("invalid routing settings: {}", e)}),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                )
+            }
+        },
+        _ => None,
+    };
+
+    if let Some(ref patch) = routing_patch {
+        if let Some(v) = patch.router_threshold {
+            if !v.is_finite() {
+                return json_response(
+                    serde_json::json!({"error": "router_threshold must be finite"}),
+                    StatusCode::BAD_REQUEST,
+                );
+            }
+        }
+        if let Some(v) = patch.confidence_threshold {
+            if !v.is_finite() {
+                return json_response(
+                    serde_json::json!({"error": "confidence_threshold must be finite"}),
+                    StatusCode::BAD_REQUEST,
+                );
+            }
+        }
+    }
+
+    let audio_obj = obj.get("audio").and_then(|v| v.as_object());
+    for key in ["tts_url", "stt_url"] {
+        if let Some(val) = audio_obj.and_then(|a| a.get(key)) {
+            if let Some(s) = val.as_str() {
+                let t = s.trim();
+                if !t.is_empty() && !is_http_url(t) {
+                    return json_response(
+                        serde_json::json!({"error": format!("{} must start with http:// or https://", key)}),
+                        StatusCode::BAD_REQUEST,
+                    );
+                }
+            } else if !val.is_null() {
+                return json_response(
+                    serde_json::json!({"error": format!("{} must be a string or null", key)}),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                );
+            }
+        }
+    }
+
+    for key in ["small_mllm_url", "large_text_url"] {
+        if let Some(val) = obj.get(key) {
+            if let Some(s) = val.as_str() {
+                let t = s.trim();
+                if !t.is_empty() && !is_http_url(t) {
+                    return json_response(
+                        serde_json::json!({"error": format!("{} must start with http:// or https://", key)}),
+                        StatusCode::BAD_REQUEST,
+                    );
+                }
+            } else if !val.is_null() {
+                return json_response(
+                    serde_json::json!({"error": format!("{} must be a string or null", key)}),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                );
+            }
+        }
+    }
+
+    // Read any prior persisted audio overrides so partial updates (e.g. `{ routing: ... }`)
+    // preserve saved audio overrides instead of wiping or fabricating them.
+    let prev_persisted_audio = state
+        .db
+        .load_config("settings")
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Settings>(&raw).ok())
+        .map(|s| s.audio)
+        .unwrap_or(AudioSettings {
+            tts_url: None,
+            stt_url: None,
+        });
+
+    let (persisted_routing, persisted_tts, persisted_stt);
     {
         let mut rt = state.runtime.write().await;
-        rt.router_threshold = settings.routing.router_threshold.clamp(0.0, 1.0);
-        rt.confidence_threshold = settings.routing.confidence_threshold.clamp(0.0, 1.0);
-        rt.route_tools_to_large = settings.routing.route_tools_to_large;
-        rt.default_route = settings
-            .routing
-            .default_route
-            .as_deref()
-            .map(|s| s.to_lowercase())
-            .filter(|s| matches!(s.as_str(), "inference" | "auxiliary" | "auto" | ""));  // ocr retired
-        if rt.default_route.as_deref() == Some("") {
-            rt.default_route = None;
+        if let Some(patch) = routing_patch {
+            if let Some(v) = patch.router_threshold {
+                rt.router_threshold = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = patch.confidence_threshold {
+                rt.confidence_threshold = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = patch.route_tools_to_large {
+                rt.route_tools_to_large = v;
+            }
+            if let Some(dr_opt) = patch.default_route {
+                rt.default_route = dr_opt
+                    .as_deref()
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| matches!(s.as_str(), "inference" | "auxiliary" | "auto"));
+            }
+            if let Some(v) = patch.hybrid_auto {
+                rt.hybrid_auto = v;
+            }
+            if let Some(n) = patch.hybrid_aux_max_chars {
+                rt.hybrid_aux_max_chars = n.min(100_000);
+            }
+            if let Some(mode) = patch.marker_mode {
+                rt.marker_mode = match mode.as_str() {
+                    "prefix" => "prefix".to_string(),
+                    _ => "substring".to_string(),
+                };
+            }
         }
-        // `None` = field not submitted (e.g. an API caller that doesn't know about
-        // it): keep the current value instead of silently resetting it.
-        if let Some(v) = settings.routing.hybrid_auto {
-            rt.hybrid_auto = v;
-        }
-        // 0 means "no length gate"; anything else is clamped so a typo in the
-        // settings page cannot turn a 4 kB paste into a "simple" prompt.
-        if let Some(n) = settings.routing.hybrid_aux_max_chars {
-            rt.hybrid_aux_max_chars = n.min(100_000);
-        }
-        rt.marker_mode = match settings.routing.marker_mode.as_str() {
-            "prefix" => "prefix".to_string(),
-            _ => "substring".to_string(),
+
+        // Clamp/normalize runtime thresholds unconditionally before persisting.
+        rt.router_threshold = if rt.router_threshold.is_finite() {
+            rt.router_threshold.clamp(0.0, 1.0)
+        } else {
+            0.5
         };
-        if let Some(u) = &settings.audio.tts_url {
-            rt.tts_url = u.clone();
-        }
-        if let Some(u) = &settings.audio.stt_url {
-            rt.stt_url = u.clone();
-        }
-        // Providers are managed through the tested provider endpoint. Do not
-        // replace stored credentials with the redacted settings-page copy.
+        rt.confidence_threshold = if rt.confidence_threshold.is_finite() {
+            rt.confidence_threshold.clamp(0.0, 1.0)
+        } else {
+            0.7
+        };
+        rt.hybrid_aux_max_chars = rt.hybrid_aux_max_chars.min(100_000);
+
+        persisted_tts = match audio_obj.and_then(|a| a.get("tts_url")) {
+            Some(v) => {
+                let s = v.as_str().map(str::trim).unwrap_or("");
+                if s.is_empty() {
+                    rt.tts_url = state.config.tts_url.clone();
+                    None
+                } else {
+                    rt.tts_url = s.to_string();
+                    Some(rt.tts_url.clone())
+                }
+            }
+            None => prev_persisted_audio.tts_url,
+        };
+
+        persisted_stt = match audio_obj.and_then(|a| a.get("stt_url")) {
+            Some(v) => {
+                let s = v.as_str().map(str::trim).unwrap_or("");
+                if s.is_empty() {
+                    rt.stt_url = state.config.stt_url.clone();
+                    None
+                } else {
+                    rt.stt_url = s.to_string();
+                    Some(rt.stt_url.clone())
+                }
+            }
+            None => prev_persisted_audio.stt_url,
+        };
+
+        persisted_routing = RoutingSettings {
+            router_threshold: rt.router_threshold,
+            confidence_threshold: rt.confidence_threshold,
+            route_tools_to_large: rt.route_tools_to_large,
+            default_route: rt.default_route.clone(),
+            hybrid_auto: Some(rt.hybrid_auto),
+            hybrid_aux_max_chars: Some(rt.hybrid_aux_max_chars),
+            marker_mode: rt.marker_mode.clone(),
+        };
     }
-    // …chat URLs additionally flow into the dynamic registry as manual nodes
-    // so the routing layer actually uses them.
-    //
-    // Reconciled in both directions: previously only the "create" branch
-    // existed, so a user could set an override, clear the field and never get
-    // the old node back out of the pool — the override was write-only.
-    for (role, url_opt, default) in [
-        ("auxiliary", &settings.small_mllm_url, &state.config.small_mllm_url),
-        ("main", &settings.large_text_url, &state.config.large_text_url),
+
+    // Only reconcile `manual-main` / `manual-auxiliary` when those fields were
+    // actually present in the payload. Partial `{ routing: ... }` updates must
+    // not wipe existing manual overrides.
+    for (role, field, default) in [
+        ("auxiliary", "small_mllm_url", &state.config.small_mllm_url),
+        ("main", "large_text_url", &state.config.large_text_url),
     ] {
+        let Some(raw_val) = obj.get(field) else {
+            continue;
+        };
         let node_id = format!("manual-{}", role);
-        let wanted = url_opt
-            .as_deref()
+        let wanted = raw_val
+            .as_str()
             .map(str::trim)
-            .filter(|u| !u.is_empty() && u.starts_with("http"));
+            .filter(|u| !u.is_empty() && is_http_url(u));
         match wanted {
             Some(url) if url != default => {
                 let req = RegisterUpstreamRequest {
@@ -933,40 +1121,43 @@ pub async fn update_settings(
                 state.registry.write().await.upsert(role, req);
             }
             _ => {
-                // Back to the default (or explicitly cleared): drop the override.
                 state.registry.write().await.remove_id(&node_id);
             }
         }
     }
-    // TTS/STT overrides are registry nodes too (`manual-speech` /
-    // `manual-transcription`), so a changed URL takes effect without a restart.
-    // An explicit empty value drops the node and falls back to the static URL.
-    // The node carries its role's service key, exactly like the static fallback
-    // would (`audio.rs::select_audio_upstream`).
-    for (role, base) in [("speech", &settings.audio.tts_url), ("transcription", &settings.audio.stt_url)] {
-        let Some(base) = base else { continue };
-        let bearer = if role == "speech" {
-            state.config.tts_api_key.clone()
-        } else {
-            state.config.stt_api_key.clone()
+
+    // Reconcile `manual-speech` / `manual-transcription` only when `audio.tts_url`
+    // or `audio.stt_url` was explicitly present in this update.
+    for (role, field, bearer) in [
+        ("speech", "tts_url", &state.config.tts_api_key),
+        ("transcription", "stt_url", &state.config.stt_api_key),
+    ] {
+        let Some(raw_val) = audio_obj.and_then(|a| a.get(field)) else {
+            continue;
         };
-        match crate::registry::audio_override_request(role, base, bearer) {
+        let base = raw_val.as_str().map(str::trim).unwrap_or("");
+        match crate::registry::audio_override_request(role, base, bearer.clone()) {
             Some((_, req)) => {
                 state.registry.write().await.upsert(role, req);
             }
             None => {
-                let id = if role == "speech" { "manual-speech" } else { "manual-transcription" };
+                let id = if role == "speech" {
+                    "manual-speech"
+                } else {
+                    "manual-transcription"
+                };
                 state.registry.write().await.remove_id(id);
             }
         }
     }
-    // Persist only the runtime-owned subset. Sending the whole `Settings`
-    // back would overwrite the stored providers list with the settings page's
-    // *redacted* copy (api_key: null), i.e. a read would silently delete every
-    // stored credential.
+
+    let persisted_audio = AudioSettings {
+        tts_url: persisted_tts,
+        stt_url: persisted_stt,
+    };
     let persisted = serde_json::json!({
-        "routing": settings.routing,
-        "audio": settings.audio,
+        "routing": persisted_routing,
+        "audio": persisted_audio,
     });
     if let Err(e) = state
         .db
@@ -1007,44 +1198,194 @@ pub async fn list_providers(State(state): State<Arc<GatewayState>>) -> Response 
     )
 }
 
+fn normalize_provider_base_url(raw: &str) -> String {
+    let mut b = raw.trim().trim_end_matches('/').to_string();
+    loop {
+        let lower = b.to_ascii_lowercase();
+        let stripped = if lower.ends_with("/chat/completions") {
+            Some(b.len() - "/chat/completions".len())
+        } else if lower.ends_with("/messages") {
+            Some(b.len() - "/messages".len())
+        } else if lower.ends_with("/models") {
+            Some(b.len() - "/models".len())
+        } else {
+            None
+        };
+        if let Some(new_len) = stripped {
+            b.truncate(new_len);
+            b = b.trim_end_matches('/').to_string();
+        } else {
+            break;
+        }
+    }
+    b
+}
+
+fn resolve_provider_url(raw: &str) -> String {
+    let normalized = normalize_provider_base_url(raw);
+    let host_gateway = std::env::var("CASCADE_HOST_GATEWAY")
+        .is_ok_and(|v| v.eq_ignore_ascii_case("true"));
+    crate::registry::resolve_host_gateway_url(&normalized, host_gateway)
+}
+
+fn url_has_path(url: &str) -> bool {
+    if let Some(idx) = url.find("://") {
+        let rest = &url[idx + 3..];
+        if let Some(slash) = rest.find('/') {
+            return !rest[slash + 1..].trim_matches('/').is_empty();
+        }
+    }
+    false
+}
+
+fn anthropic_messages_url(base: &str) -> String {
+    let b = normalize_provider_base_url(base);
+    if b.to_ascii_lowercase().ends_with("/v1") {
+        format!("{}/messages", b)
+    } else {
+        format!("{}/v1/messages", b)
+    }
+}
+
+fn anthropic_models_url(base: &str) -> String {
+    let b = normalize_provider_base_url(base);
+    if b.to_ascii_lowercase().ends_with("/v1") {
+        format!("{}/models", b)
+    } else {
+        format!("{}/v1/models", b)
+    }
+}
+
+fn gemini_chat_completions_url(base: &str) -> String {
+    let b = normalize_provider_base_url(base);
+    let lower = b.to_ascii_lowercase();
+    if lower.ends_with("/openai") {
+        format!("{}/chat/completions", b)
+    } else if lower.ends_with("/v1beta") || lower.ends_with("/v1") {
+        format!("{}/openai/chat/completions", b)
+    } else {
+        format!("{}/v1beta/openai/chat/completions", b)
+    }
+}
+
+fn gemini_native_generate_url(base: &str, model: &str) -> String {
+    let b = normalize_provider_base_url(base);
+    let b_trimmed = if b.to_ascii_lowercase().ends_with("/openai") {
+        b[..b.len() - "/openai".len()].trim_end_matches('/')
+    } else {
+        b.as_str()
+    };
+    let lower = b_trimmed.to_ascii_lowercase();
+    let m = model.trim().strip_prefix("models/").unwrap_or(model.trim());
+    if lower.ends_with("/v1beta") || lower.ends_with("/v1") {
+        format!("{}/models/{}:generateContent", b_trimmed, m)
+    } else {
+        format!("{}/v1beta/models/{}:generateContent", b_trimmed, m)
+    }
+}
+
+fn openai_chat_completions_url(base: &str, is_ollama: bool) -> String {
+    let b = normalize_provider_base_url(base);
+    let lower = b.to_ascii_lowercase();
+    if lower.ends_with("/v1")
+        || lower.ends_with("/v2")
+        || lower.ends_with("/v3")
+        || lower.ends_with("/v4")
+        || lower.ends_with("/v1beta")
+        || lower.ends_with("/openai")
+    {
+        format!("{}/chat/completions", b)
+    } else if !url_has_path(&b) || is_ollama {
+        format!("{}/v1/chat/completions", b)
+    } else {
+        format!("{}/chat/completions", b)
+    }
+}
+
+fn provider_endpoint_url(provider_type: &ProviderType, base_url: &str) -> String {
+    match provider_type {
+        ProviderType::Anthropic => anthropic_messages_url(base_url),
+        ProviderType::Gemini => gemini_chat_completions_url(base_url),
+        ProviderType::Ollama => openai_chat_completions_url(base_url, true),
+        ProviderType::OpenAi | ProviderType::Local | ProviderType::Custom => {
+            openai_chat_completions_url(base_url, false)
+        }
+    }
+}
+
 pub async fn add_provider(
     State(state): State<Arc<GatewayState>>,
     headers: axum::http::HeaderMap,
-    Json(provider): Json<ProviderConfig>,
+    Json(mut provider): Json<ProviderConfig>,
 ) -> Response {
     if admin_forbidden(&state, &headers) {
         return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
     }
-    let role = match provider.use_as.as_deref() {
-        Some("main") | Some("auxiliary") => provider.use_as.clone().unwrap(),
-        Some(_) => return json_response(serde_json::json!({"error": "use_as must be main or auxiliary"}), StatusCode::BAD_REQUEST),
-        None => return json_response(serde_json::json!({"error": "Choose whether this provider is used as main or auxiliary"}), StatusCode::BAD_REQUEST),
+    let role = match provider
+        .use_as
+        .as_deref()
+        .and_then(crate::registry::canonical_role)
+    {
+        Some(r) if matches!(r, "main" | "auxiliary") => r.to_string(),
+        Some(r) => {
+            return json_response(
+                serde_json::json!({"error": format!(
+                    "providers back the main/auxiliary chat roles only (got '{}')",
+                    r
+                )}),
+                StatusCode::BAD_REQUEST,
+            )
+        }
+        None if provider.use_as.is_some() => {
+            return json_response(
+                serde_json::json!({"error": "use_as must be main or auxiliary"}),
+                StatusCode::BAD_REQUEST,
+            )
+        }
+        None => {
+            return json_response(
+                serde_json::json!({"error": "Choose whether this provider is used as main or auxiliary"}),
+                StatusCode::BAD_REQUEST,
+            )
+        }
     };
+    provider.use_as = Some(role);
+    if !is_http_url(&provider.base_url) {
+        return json_response(
+            serde_json::json!({"error": "base_url must start with http:// or https://"}),
+            StatusCode::BAD_REQUEST,
+        );
+    }
+    provider.base_url = normalize_provider_base_url(&provider.base_url);
+    provider.api_key = provider
+        .api_key
+        .take()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty());
+    provider.models = provider
+        .models
+        .into_iter()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .collect();
     let model = provider.models.first().cloned().unwrap_or_default();
     if model.is_empty() {
-        return json_response(serde_json::json!({"error": "At least one model is required"}), StatusCode::BAD_REQUEST);
+        return json_response(
+            serde_json::json!({"error": "At least one model is required"}),
+            StatusCode::BAD_REQUEST,
+        );
     }
     let (_, answer) = match probe_provider(&state.http_client, &provider, &model).await {
         Ok(ok) => ok,
         Err((status, body)) => return json_response(body, status),
     };
-    let endpoint = format!("{}/chat/completions", provider.base_url.trim_end_matches('/'));
-    let register = RegisterUpstreamRequest {
-        endpoint_url: Some(endpoint),
-        bearer_token: provider.api_key.clone(),
-        id: Some(format!("provider-{}", provider.id)),
-        label: Some(provider.name.clone()),
-        model: Some(model),
-        enabled: Some(true),
-        ..Default::default()
-    };
-    state.registry.write().await.upsert(&role, register);
     if let Err(e) = state.db.save_provider(&provider) {
         return json_response(
             serde_json::json!({"error": format!("Failed to save: {}", e)}),
             StatusCode::INTERNAL_SERVER_ERROR,
         );
     }
+    sync_provider_node(&state, &provider).await;
     {
         let mut rt = state.runtime.write().await;
         rt.providers.retain(|p| p.id != provider.id);
@@ -1069,6 +1410,64 @@ pub async fn get_provider(
     }
 }
 
+fn extract_upstream_error_detail(body: &serde_json::Value, raw_text: &str) -> String {
+    let from_json = body
+        .pointer("/error/message")
+        .or_else(|| body.get("error").filter(|v| v.is_string()))
+        .or_else(|| body.get("detail"))
+        .or_else(|| body.get("message"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if let Some(msg) = from_json {
+        return truncate_chars(&msg, 300).to_string();
+    }
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        truncate_chars(trimmed, 300).to_string()
+    }
+}
+
+fn extract_openai_probe_answer(body: &serde_json::Value) -> (String, bool) {
+    let answer = body
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            body.pointer("/choices/0/message/reasoning_content")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            body.pointer("/choices/0/message/reasoning")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            body.pointer("/choices/0/text")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let finish_reason = body
+        .pointer("/choices/0/finish_reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !answer.is_empty() {
+        (answer, true)
+    } else if !finish_reason.is_empty() {
+        (format!("(ok, finish_reason={})", finish_reason), true)
+    } else {
+        (String::new(), false)
+    }
+}
+
 /// Live chat probe against a provider's own endpoint, using a caller-supplied
 /// model. Reused by `add_provider` and exposed standalone so an *existing*
 /// provider can be tested — previously "test" only happened as a side effect of
@@ -1079,16 +1478,88 @@ async fn probe_provider(
     provider: &ProviderConfig,
     model: &str,
 ) -> Result<(StatusCode, String), (StatusCode, serde_json::Value)> {
-    let endpoint = format!("{}/chat/completions", provider.base_url.trim_end_matches('/'));
+    let resolved_base = resolve_provider_url(&provider.base_url);
+    let key_opt = provider
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty());
+
+    if provider.provider_type == ProviderType::Anthropic {
+        let endpoint = anthropic_messages_url(&resolved_base);
+        let mut request = client
+            .post(&endpoint)
+            .header("anthropic-version", "2023-06-01")
+            .json(&serde_json::json!({
+                "model": model,
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "Hello, are you there? respond with yes"}],
+            }));
+        if let Some(key) = key_opt {
+            request = request.header("x-api-key", key);
+        }
+        let response = match request.send().await {
+            Ok(r) => r,
+            Err(error) => {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    serde_json::json!({"error": format!("Provider is unreachable: {}", error)}),
+                ))
+            }
+        };
+        let status = response.status();
+        let raw_text = response.text().await.unwrap_or_default();
+        let body: serde_json::Value = serde_json::from_str(&raw_text).unwrap_or_default();
+        let answer = body
+            .get("content")
+            .and_then(|c| c.as_array())
+            .and_then(|arr| {
+                arr.iter().find_map(|item| {
+                    item.get("text")
+                        .or_else(|| item.get("thinking"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                })
+            })
+            .unwrap_or_default();
+        let stop_reason = body
+            .get("stop_reason")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if status.is_success() && (!answer.is_empty() || !stop_reason.is_empty()) {
+            let reply = if answer.is_empty() {
+                format!("(ok, stop_reason={})", stop_reason)
+            } else {
+                answer
+            };
+            return Ok((status, reply));
+        }
+        let detail = extract_upstream_error_detail(&body, &raw_text);
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            serde_json::json!({
+                "error": if detail.is_empty() {
+                    format!("Anthropic provider returned HTTP {} without a valid message response", status.as_u16())
+                } else {
+                    format!("Anthropic error (HTTP {}): {}", status.as_u16(), detail)
+                },
+                "upstream_status": status.as_u16(),
+            }),
+        ));
+    }
+
+    let endpoint = provider_endpoint_url(&provider.provider_type, &resolved_base);
     let mut request = client
         .post(&endpoint)
         .json(&serde_json::json!({
             "model": model,
             "messages": [{"role": "user", "content": "Hello, are you there? respond with yes"}],
-            "max_tokens": 16,
-            "temperature": 0
+            "max_tokens": 64
         }));
-    if let Some(key) = &provider.api_key {
+    if let Some(key) = key_opt {
         request = request.bearer_auth(key);
     }
     let response = match request.send().await {
@@ -1101,23 +1572,74 @@ async fn probe_provider(
         }
     };
     let status = response.status();
-    let body = response.json::<serde_json::Value>().await.unwrap_or_default();
-    let answer = body
-        .pointer("/choices/0/message/content")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if !status.is_success() || answer.is_empty() {
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            serde_json::json!({
-                "error": "Provider did not return a valid chat response",
-                "upstream_status": status.as_u16(),
-            }),
-        ));
+    let raw_text = response.text().await.unwrap_or_default();
+    let body: serde_json::Value = serde_json::from_str(&raw_text).unwrap_or_default();
+    let (answer, valid) = extract_openai_probe_answer(&body);
+    if status.is_success() && valid {
+        return Ok((status, answer));
     }
-    Ok((status, answer))
+
+    // Native Gemini fallback when caller points `ProviderType::Gemini` at a
+    // native REST endpoint without `/openai` compat.
+    if provider.provider_type == ProviderType::Gemini && status == reqwest::StatusCode::NOT_FOUND {
+        let native_url = gemini_native_generate_url(&resolved_base, model);
+        let mut native_req = client.post(&native_url).json(&serde_json::json!({
+            "contents": [{"parts": [{"text": "Hello, are you there? respond with yes"}]}],
+            "generationConfig": {"maxOutputTokens": 64}
+        }));
+        if let Some(key) = key_opt {
+            native_req = native_req.header("x-goog-api-key", key);
+        }
+        if let Ok(native_resp) = native_req.send().await {
+            let n_status = native_resp.status();
+            let n_raw = native_resp.text().await.unwrap_or_default();
+            let n_body: serde_json::Value = serde_json::from_str(&n_raw).unwrap_or_default();
+            let n_answer = n_body
+                .pointer("/candidates/0/content/parts/0/text")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let n_finish = n_body
+                .pointer("/candidates/0/finishReason")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if n_status.is_success() && (!n_answer.is_empty() || !n_finish.is_empty()) {
+                let reply = if n_answer.is_empty() {
+                    format!("(ok, finishReason={})", n_finish)
+                } else {
+                    n_answer
+                };
+                return Ok((n_status, reply));
+            }
+            let detail = extract_upstream_error_detail(&n_body, &n_raw);
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                serde_json::json!({
+                    "error": if detail.is_empty() {
+                        format!("Gemini error (HTTP {})", n_status.as_u16())
+                    } else {
+                        format!("Gemini error (HTTP {}): {}", n_status.as_u16(), detail)
+                    },
+                    "upstream_status": n_status.as_u16(),
+                }),
+            ));
+        }
+    }
+
+    let detail = extract_upstream_error_detail(&body, &raw_text);
+    Err((
+        StatusCode::BAD_GATEWAY,
+        serde_json::json!({
+            "error": if detail.is_empty() {
+                format!("Provider did not return a valid chat response (HTTP {})", status.as_u16())
+            } else {
+                format!("Provider error (HTTP {}): {}", status.as_u16(), detail)
+            },
+            "upstream_status": status.as_u16(),
+        }),
+    ))
 }
 
 /// Test body. Either a bare `{"model": …}` against a stored provider, or the
@@ -1127,6 +1649,8 @@ async fn probe_provider(
 pub struct ProviderTestBody {
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default, deserialize_with = "crate::types::deserialize_optional_provider_type")]
+    pub provider_type: Option<ProviderType>,
     #[serde(default)]
     pub base_url: Option<String>,
     #[serde(default)]
@@ -1155,30 +1679,73 @@ pub async fn test_provider(
         .cloned();
 
     let provider = match stored {
-        Some(p) => {
-            // A posted key wins over the stored one — that is how a user verifies
-            // a *new* key before committing it.
-            let mut p = p;
+        Some(mut p) => {
+            // A posted override wins over the stored value without mutating DB —
+            // that is how a user verifies edited fields/keys before committing.
             if let Some(k) = &body.api_key {
-                p.api_key = if k.is_empty() { None } else { Some(k.clone()) };
+                let trimmed = k.trim();
+                p.api_key = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
             }
-            if body.base_url.is_some() {
-                p.base_url = body.base_url.clone().unwrap_or(p.base_url);
+            if let Some(ref u) = body.base_url {
+                let trimmed = u.trim();
+                if !trimmed.is_empty() {
+                    if !is_http_url(trimmed) {
+                        return json_response(
+                            serde_json::json!({"error": "base_url must start with http:// or https://"}),
+                            StatusCode::BAD_REQUEST,
+                        );
+                    }
+                    p.base_url = normalize_provider_base_url(trimmed);
+                }
+            }
+            if let Some(pt) = body.provider_type {
+                p.provider_type = pt;
+            }
+            let override_models: Vec<String> = body
+                .models
+                .iter()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .collect();
+            if !override_models.is_empty() {
+                p.models = override_models;
             }
             p
         }
-        None if body.base_url.is_some() => ProviderConfig {
-            id: id.clone(),
-            name: id.clone(),
-            provider_type: ProviderType::Custom,
-            base_url: body.base_url.clone().unwrap_or_default(),
-            api_key: body.api_key.clone().filter(|k| !k.is_empty()),
-            models: body.models.clone(),
-            enabled: true,
-            priority: 10,
-            capabilities: Default::default(),
-            use_as: None,
-        },
+        None if body.base_url.as_deref().is_some_and(|u| !u.trim().is_empty()) => {
+            let raw_url = body.base_url.as_deref().unwrap_or_default().trim();
+            if !is_http_url(raw_url) {
+                return json_response(
+                    serde_json::json!({"error": "base_url must start with http:// or https://"}),
+                    StatusCode::BAD_REQUEST,
+                );
+            }
+            ProviderConfig {
+                id: id.clone(),
+                name: id.clone(),
+                provider_type: body.provider_type.unwrap_or(ProviderType::Custom),
+                base_url: normalize_provider_base_url(raw_url),
+                api_key: body
+                    .api_key
+                    .clone()
+                    .map(|k| k.trim().to_string())
+                    .filter(|k| !k.is_empty()),
+                models: body
+                    .models
+                    .into_iter()
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty())
+                    .collect(),
+                enabled: true,
+                priority: 10,
+                capabilities: Default::default(),
+                use_as: None,
+            }
+        }
         None => {
             return json_response(
                 serde_json::json!({"error": "Provider not found"}),
@@ -1189,6 +1756,7 @@ pub async fn test_provider(
 
     let model = body
         .model
+        .map(|m| m.trim().to_string())
         .filter(|m| !m.is_empty())
         .or_else(|| provider.models.first().cloned())
         .unwrap_or_default();
@@ -1205,31 +1773,6 @@ pub async fn test_provider(
         ),
         Err((status, body)) => json_response(body, status),
     }
-}
-
-/// Partial update. `api_key` semantics are the only subtle part:
-/// * omitted / null → keep the stored key;
-/// * `""` → clear it;
-/// * anything else → replace it.
-///
-/// Every change that moves the upstream (base_url / models / role / enabled)
-/// re-registers or withdraws the registry node, because a provider that is not
-/// in the pool is a provider that never receives traffic no matter what the
-/// settings page says.
-#[derive(serde::Deserialize)]
-pub struct ProviderUpdate {
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub base_url: Option<String>,
-    #[serde(default)]
-    pub api_key: Option<String>,
-    #[serde(default)]
-    pub models: Option<Vec<String>>,
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    #[serde(default)]
-    pub use_as: Option<String>,
 }
 
 pub async fn update_provider(
@@ -1259,28 +1802,36 @@ pub async fn update_provider(
     if let Some(v) = update.name {
         provider.name = v;
     }
+    if let Some(pt) = update.provider_type {
+        provider.provider_type = pt;
+    }
     if let Some(v) = update.base_url {
-        if !v.starts_with("http") {
+        if !is_http_url(&v) {
             return json_response(
-                serde_json::json!({"error": "base_url must be http(s)"}),
+                serde_json::json!({"error": "base_url must start with http:// or https://"}),
                 StatusCode::BAD_REQUEST,
             );
         }
-        provider.base_url = v;
+        provider.base_url = normalize_provider_base_url(&v);
     }
     match update.api_key {
-        Some(ref k) if k.is_empty() => provider.api_key = None,
-        Some(k) => provider.api_key = Some(k),
+        Some(ref k) if k.trim().is_empty() => provider.api_key = None,
+        Some(k) => provider.api_key = Some(k.trim().to_string()),
         None => {}
     }
     if let Some(v) = update.models {
-        if v.is_empty() {
+        let cleaned: Vec<String> = v
+            .into_iter()
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .collect();
+        if cleaned.is_empty() {
             return json_response(
                 serde_json::json!({"error": "At least one model is required"}),
                 StatusCode::BAD_REQUEST,
             );
         }
-        provider.models = v;
+        provider.models = cleaned;
     }
     if let Some(v) = update.enabled {
         provider.enabled = v;
@@ -1339,31 +1890,42 @@ pub async fn sync_provider_node(state: &Arc<GatewayState>, provider: &ProviderCo
     let role = match provider.use_as.as_deref().and_then(crate::registry::canonical_role) {
         Some(r) => r.to_string(),
         None => {
-            state.registry.write().await.remove_id(&node_id);
+            let mut reg = state.registry.write().await;
+            while reg.remove_id(&node_id).is_some() {}
             return;
         }
     };
     if !provider.enabled {
-        state.registry.write().await.remove_id(&node_id);
+        let mut reg = state.registry.write().await;
+        while reg.remove_id(&node_id).is_some() {}
         return;
     }
     let Some(model) = provider.models.first().cloned() else {
-        state.registry.write().await.remove_id(&node_id);
+        let mut reg = state.registry.write().await;
+        while reg.remove_id(&node_id).is_some() {}
         return;
     };
+    let resolved_base = resolve_provider_url(&provider.base_url);
+    let endpoint = provider_endpoint_url(&provider.provider_type, &resolved_base);
     let register = RegisterUpstreamRequest {
-        endpoint_url: Some(format!(
-            "{}/chat/completions",
-            provider.base_url.trim_end_matches('/')
-        )),
-        bearer_token: provider.api_key.clone(),
-        id: Some(node_id),
+        endpoint_url: Some(endpoint),
+        // Pass `Some("")` when cleared so `upsert` overwrites and clears any
+        // previously stored token instead of retaining the old key.
+        bearer_token: Some(provider.api_key.clone().unwrap_or_default()),
+        id: Some(node_id.clone()),
         label: Some(provider.name.clone()),
+        provider: Some(provider.provider_type.as_str().to_string()),
         model: Some(model),
         enabled: Some(true),
         ..Default::default()
     };
-    state.registry.write().await.upsert(&role, register);
+    let mut reg = state.registry.write().await;
+    // If role (`use_as`) changed (e.g. main <-> auxiliary), remove the old
+    // role's node first so no ghost duplicate stays behind in the old pool.
+    if reg.get(&node_id).is_some_and(|n| n.role != role) {
+        while reg.remove_id(&node_id).is_some() {}
+    }
+    reg.upsert(&role, register);
 }
 
 pub async fn delete_provider(
@@ -1374,13 +1936,31 @@ pub async fn delete_provider(
     if admin_forbidden(&state, &headers) {
         return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
     }
+    let existed = {
+        let mut rt = state.runtime.write().await;
+        let before = rt.providers.len();
+        rt.providers.retain(|p| p.id != id);
+        rt.providers.len() < before
+    };
+    if !existed {
+        return json_response(
+            serde_json::json!({"error": "Provider not found"}),
+            StatusCode::NOT_FOUND,
+        );
+    }
     state.db.delete_provider(&id);
-    state.runtime.write().await.providers.retain(|p| p.id != id);
     // The registry node created when the provider was added has its own id and
     // was never tied to the provider row, so deleting the provider used to leave
     // a live node in the pool pointing at a removed provider — traffic kept
     // going to it until the gateway restarted.
-    state.registry.write().await.remove_id(&format!("provider-{}", id));
+    {
+        let mut reg = state.registry.write().await;
+        while reg.remove_id(&format!("provider-{}", id)).is_some() {}
+    }
+    // Re-persist upstreams cleanly (with `provider-*` filtered out) so a
+    // previously stored `provider-*` row in SQLite `upstreams` can never
+    // resurrect the deleted provider on restart.
+    persist_upstream_registry(&state).await;
     json_response(
         serde_json::json!({"status": "deleted", "id": id}),
         StatusCode::OK,
@@ -1492,10 +2072,11 @@ pub fn admin_authorized(state: &GatewayState, headers: &axum::http::HeaderMap) -
     state.admin_sessions.validate_headers(headers).is_some()
 }
 
-/// True when a mutating route must be rejected: admin auth is configured
-/// but the request did not present a valid admin key or session cookie.
+/// True when a mutating route must be rejected: fail closed whenever admin auth
+/// is not configured OR the request did not present a valid admin key or session
+/// cookie (matches `main.rs` "admin API endpoints are disabled until configured").
 pub fn admin_forbidden(state: &GatewayState, headers: &axum::http::HeaderMap) -> bool {
-    admin_auth_configured(state) && !admin_authorized(state, headers)
+    !admin_auth_configured(state) || !admin_authorized(state, headers)
 }
 
 /// Route-level guard for the mutating dashboard/pipeline endpoints. Runs
@@ -1512,16 +2093,17 @@ pub async fn require_admin(
     next.run(req).await
 }
 
-/// Standalone console read-guard: when `CASCADE_STANDALONE=true` and
-/// `CASCADE_ADMIN_PASSWORD_MD5` is configured, console read endpoints require
-/// an authenticated session cookie or `x-cascade-admin-key`.
+/// Standalone console read-guard: when `CASCADE_STANDALONE=true` and admin auth
+/// is configured (`CASCADE_ADMIN_PASSWORD_MD5` or `CASCADE_ADMIN_KEY`), console
+/// read endpoints require an authenticated session cookie or `x-cascade-admin-key`,
+/// returning `401 Unauthorized` so the UI cleanly re-opens `#auth-gate`.
 pub async fn require_standalone_session(
     State(state): State<Arc<GatewayState>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     if state.config.standalone
-        && state.config.admin_password_md5.is_some()
+        && admin_auth_configured(&state)
         && !admin_authorized(&state, req.headers())
     {
         return json_response(
@@ -1532,10 +2114,30 @@ pub async fn require_standalone_session(
     next.run(req).await
 }
 
+fn percent_decode_query_val(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Standalone client API-key guard: when `CASCADE_STANDALONE=true` and
 /// `CASCADE_API_KEY` is configured, `/v1/*` and `/extraction/v1/*` require a
-/// matching Bearer token, `x-api-key`, `?api_key=` query param, or a logged-in
-/// admin session (so console self-tests continue working).
+/// matching Bearer token, `x-api-key`, `?api_key=` query param (strictly on
+/// `/v1/realtime` for browser WebSockets), or a logged-in admin session.
 pub async fn require_standalone_api_key(
     State(state): State<Arc<GatewayState>>,
     req: axum::extract::Request,
@@ -1560,16 +2162,18 @@ pub async fn require_standalone_api_key(
                 .get("x-api-key")
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|tok| crate::auth::ct_eq(tok.trim().as_bytes(), expected.as_bytes()));
-            let query_ok = req
-                .uri()
-                .query()
-                .and_then(|q| {
-                    q.split('&')
-                        .filter_map(|p| p.split_once('='))
-                        .find(|(k, _)| *k == "api_key")
-                        .map(|(_, v)| v)
-                })
-                .is_some_and(|tok| crate::auth::ct_eq(tok.as_bytes(), expected.as_bytes()));
+            let is_realtime = req.uri().path().trim_end_matches('/') == "/v1/realtime";
+            let query_ok = is_realtime
+                && req
+                    .uri()
+                    .query()
+                    .and_then(|q| {
+                        q.split('&')
+                            .filter_map(|p| p.split_once('='))
+                            .find(|(k, _)| *k == "api_key")
+                            .map(|(_, v)| percent_decode_query_val(v))
+                    })
+                    .is_some_and(|tok| crate::auth::ct_eq(tok.as_bytes(), expected.as_bytes()));
             let session_ok = admin_authorized(&state, headers);
 
             if !(bearer_ok || x_api_key_ok || query_ok || session_ok) {
@@ -1593,7 +2197,8 @@ fn request_is_https(headers: &axum::http::HeaderMap) -> bool {
     headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+        .and_then(|v| v.split(',').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
 }
 
 pub async fn auth_status(
@@ -1647,6 +2252,14 @@ pub async fn auth_login(
     headers: axum::http::HeaderMap,
     Json(body): Json<AuthLoginBody>,
 ) -> Response {
+    if !admin_auth_configured(&state) {
+        return json_response(
+            serde_json::json!({
+                "error": "Admin login is not configured (set CASCADE_ADMIN_PASSWORD_MD5 or CASCADE_ADMIN_KEY in .env)"
+            }),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+    }
     if !state.admin_sessions.check_rate_limit() {
         return json_response(
             serde_json::json!({"error": "Too many failed login attempts, please wait a minute"}),
@@ -1655,8 +2268,8 @@ pub async fn auth_login(
     }
     let secure = request_is_https(&headers);
 
-    if let Some(expected_md5) = state.config.admin_password_md5.as_deref() {
-        if let Some(password) = body.password.as_deref() {
+    if let Some(password) = body.password.as_deref() {
+        if let Some(expected_md5) = state.config.admin_password_md5.as_deref() {
             let username = body.username.as_deref().unwrap_or("").trim();
             let user_ok = crate::auth::ct_eq(
                 username.as_bytes(),
@@ -1686,39 +2299,43 @@ pub async fn auth_login(
                 }
                 return resp;
             }
-            state.admin_sessions.record_failure();
-            return json_response(
-                serde_json::json!({"error": "Invalid username or password"}),
-                StatusCode::UNAUTHORIZED,
-            );
         }
+        state.admin_sessions.record_failure();
+        return json_response(
+            serde_json::json!({"error": "Invalid username or password"}),
+            StatusCode::UNAUTHORIZED,
+        );
     }
 
-    if let (Some(expected_key), Some(provided_key)) = (
-        state.config.admin_key.as_deref(),
-        body.admin_key.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-    ) {
-        if crate::auth::ct_eq(provided_key.as_bytes(), expected_key.as_bytes()) {
-            let token = state.admin_sessions.create(
-                "admin",
-                Duration::from_secs(state.config.session_ttl_secs),
-            );
-            let cookie = crate::auth::session_cookie_header(
-                &token,
-                state.config.session_ttl_secs,
-                secure,
-            );
-            let mut resp = json_response(
-                serde_json::json!({
-                    "ok": true,
-                    "username": "admin",
-                }),
-                StatusCode::OK,
-            );
-            if let Ok(val) = HeaderValue::from_str(&cookie) {
-                resp.headers_mut().insert(axum::http::header::SET_COOKIE, val);
+    if let Some(provided_key) = body
+        .admin_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(expected_key) = state.config.admin_key.as_deref() {
+            if crate::auth::ct_eq(provided_key.as_bytes(), expected_key.as_bytes()) {
+                let token = state.admin_sessions.create(
+                    "admin",
+                    Duration::from_secs(state.config.session_ttl_secs),
+                );
+                let cookie = crate::auth::session_cookie_header(
+                    &token,
+                    state.config.session_ttl_secs,
+                    secure,
+                );
+                let mut resp = json_response(
+                    serde_json::json!({
+                        "ok": true,
+                        "username": "admin",
+                    }),
+                    StatusCode::OK,
+                );
+                if let Ok(val) = HeaderValue::from_str(&cookie) {
+                    resp.headers_mut().insert(axum::http::header::SET_COOKIE, val);
+                }
+                return resp;
             }
-            return resp;
         }
         state.admin_sessions.record_failure();
         return json_response(
@@ -1729,7 +2346,7 @@ pub async fn auth_login(
 
     json_response(
         serde_json::json!({
-            "error": "Admin login is not configured (set CASCADE_ADMIN_PASSWORD_MD5 in .env)"
+            "error": "Missing credentials (provide username/password or admin_key)"
         }),
         StatusCode::BAD_REQUEST,
     )
@@ -1755,10 +2372,19 @@ pub struct DiscoverProviderBody {
     pub base_url: String,
     #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default, deserialize_with = "crate::types::deserialize_optional_provider_type")]
+    pub provider_type: Option<ProviderType>,
 }
 
-/// Gateway-native OpenAI/Ollama model discovery used by standalone provider setup
-/// (replaces the GPU-provisioner `external-llms/discover` endpoint when absent).
+enum DiscoverAuth {
+    Bearer,
+    Anthropic,
+    GeminiNative,
+}
+
+/// Gateway-native OpenAI/Ollama/Anthropic/Gemini model discovery used by
+/// standalone provider setup (replaces GPU-provisioner `external-llms/discover`
+/// when absent).
 pub async fn discover_provider_models(
     State(state): State<Arc<GatewayState>>,
     headers: axum::http::HeaderMap,
@@ -1768,32 +2394,71 @@ pub async fn discover_provider_models(
         return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
     }
     let raw = body.base_url.trim().trim_end_matches('/');
-    if !(raw.starts_with("http://") || raw.starts_with("https://")) {
+    if !is_http_url(raw) {
         return json_response(
             serde_json::json!({"ok": false, "error": "base_url must start with http:// or https://"}),
             StatusCode::BAD_REQUEST,
         );
     }
-    let normalized = raw
-        .strip_suffix("/chat/completions")
-        .or_else(|| raw.strip_suffix("/models"))
-        .unwrap_or(raw)
-        .trim_end_matches('/')
-        .to_string();
+    let normalized = normalize_provider_base_url(raw);
+    let probe_base = resolve_provider_url(&normalized);
+    let probe_lower = probe_base.to_ascii_lowercase();
 
-    let mut candidate_urls = vec![format!("{}/models", normalized)];
-    if !normalized.ends_with("/v1") {
-        candidate_urls.push(format!("{}/v1/models", normalized));
+    let is_anthropic = matches!(body.provider_type, Some(ProviderType::Anthropic))
+        || probe_lower.contains("api.anthropic.com");
+    let is_gemini = matches!(body.provider_type, Some(ProviderType::Gemini))
+        || probe_lower.contains("generativelanguage.googleapis.com");
+
+    let mut candidates: Vec<(String, DiscoverAuth)> = Vec::new();
+    if is_anthropic {
+        candidates.push((anthropic_models_url(&probe_base), DiscoverAuth::Anthropic));
+    } else if is_gemini {
+        if probe_lower.ends_with("/openai") {
+            candidates.push((format!("{}/models", probe_base), DiscoverAuth::Bearer));
+        } else if probe_lower.ends_with("/v1beta") || probe_lower.ends_with("/v1") {
+            candidates.push((format!("{}/openai/models", probe_base), DiscoverAuth::Bearer));
+            candidates.push((format!("{}/models", probe_base), DiscoverAuth::GeminiNative));
+        } else {
+            candidates.push((format!("{}/v1beta/openai/models", probe_base), DiscoverAuth::Bearer));
+            candidates.push((format!("{}/v1beta/models", probe_base), DiscoverAuth::GeminiNative));
+        }
+    } else if probe_lower.ends_with("/v1") || probe_lower.ends_with("/openai") {
+        candidates.push((format!("{}/models", probe_base), DiscoverAuth::Bearer));
+    } else {
+        candidates.push((format!("{}/v1/models", probe_base), DiscoverAuth::Bearer));
+        candidates.push((format!("{}/models", probe_base), DiscoverAuth::Bearer));
+        candidates.push((format!("{}/api/tags", probe_base), DiscoverAuth::Bearer));
     }
 
+    let api_key = body
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty());
+
     let mut last_error = String::from("no models endpoint responded");
-    for probe_url in candidate_urls {
+    for (probe_url, auth_kind) in candidates {
         let mut req = state
             .http_client
             .get(&probe_url)
             .timeout(Duration::from_secs(15));
-        if let Some(key) = body.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
-            req = req.bearer_auth(key);
+        match auth_kind {
+            DiscoverAuth::Anthropic => {
+                req = req.header("anthropic-version", "2023-06-01");
+                if let Some(key) = api_key {
+                    req = req.header("x-api-key", key);
+                }
+            }
+            DiscoverAuth::GeminiNative => {
+                if let Some(key) = api_key {
+                    req = req.header("x-goog-api-key", key);
+                }
+            }
+            DiscoverAuth::Bearer => {
+                if let Some(key) = api_key {
+                    req = req.bearer_auth(key);
+                }
+            }
         }
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
@@ -1819,7 +2484,7 @@ pub async fn discover_provider_models(
                                                 .or_else(|| item.get("name"))
                                                 .or_else(|| item.get("model"))
                                                 .and_then(|v| v.as_str())
-                                                .map(String::from)
+                                                .map(|s| s.strip_prefix("models/").unwrap_or(s).to_string())
                                         })
                                         .collect()
                                 })
@@ -1862,14 +2527,26 @@ pub async fn discover_provider_models(
 }
 
 fn mask_bearer(b: &Option<String>) -> Option<String> {
-    b.as_ref().map(|k| {
-        let tail: String = k.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
-        format!("***{tail}")
-    })
+    b.as_deref()
+        .filter(|k| !k.is_empty())
+        .map(|k| {
+            let tail: String = k.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+            format!("***{tail}")
+        })
 }
 
 async fn persist_upstream_registry(state: &Arc<GatewayState>) {
-    let nodes: Vec<_> = state.registry.read().await.nodes().into_iter().cloned().collect();
+    // Skip `provider-*` nodes: the `providers` table is their source of truth
+    // and boot restores them via `sync_provider_node`.
+    let nodes: Vec<_> = state
+        .registry
+        .read()
+        .await
+        .nodes()
+        .into_iter()
+        .filter(|n| !n.id.starts_with("provider-"))
+        .cloned()
+        .collect();
     if let Err(e) = state.db.save_upstreams(&nodes) {
         warn!("Could not persist upstream registry: {}", e);
     }
@@ -1879,7 +2556,8 @@ async fn persist_upstream_registry(state: &Arc<GatewayState>) {
 fn node_view(node: &crate::registry::UpstreamNode) -> serde_json::Value {
     let mut v = serde_json::to_value(node).unwrap_or(serde_json::Value::Null);
     if let Some(obj) = v.as_object_mut() {
-        obj.insert("bearer_set".into(), serde_json::json!(node.bearer_token.is_some()));
+        let has_token = node.bearer_token.as_deref().is_some_and(|t| !t.is_empty());
+        obj.insert("bearer_set".into(), serde_json::json!(has_token));
         obj.insert("bearer_masked".into(), serde_json::json!(mask_bearer(&node.bearer_token)));
     }
     v
@@ -2333,7 +3011,7 @@ pub async fn overview(
             "admin_key_required": admin_auth_configured(&state),
             // Whether *this* caller may write. Through Caddy the key is injected
             // after forward_auth; standalone uses an HttpOnly MD5 session cookie.
-            "caller_is_admin": admin_authorized(&state, &headers) || !admin_auth_configured(&state),
+            "caller_is_admin": admin_authorized(&state, &headers),
             "routing": {
                 "strategy": routing_strategy,
                 "default_route": state.runtime.read().await.default_route,
@@ -2538,5 +3216,463 @@ mod tests {
         let snapshot = dashboard_metrics(&state);
         assert_eq!(snapshot.fallback_count, 2);
         assert_eq!(snapshot.fallback_by_reason.len(), 2);
+    }
+
+    fn test_state_with(tweak: impl FnOnce(&mut crate::config::AppConfig)) -> Arc<GatewayState> {
+        let mut cfg = crate::config::AppConfig::from_env();
+        cfg.admin_key = None;
+        cfg.admin_password_md5 = None;
+        cfg.service_api_key = None;
+        tweak(&mut cfg);
+        Arc::new(GatewayState::new(
+            cfg,
+            Arc::new(crate::cascade_features::MetricsRegistry::init()),
+            Arc::new(crate::db::Db::new_in_memory().unwrap()),
+        ))
+    }
+
+    #[test]
+    fn admin_forbidden_fails_closed_when_unconfigured() {
+        let state = test_state_with(|c| c.standalone = true);
+        let headers = axum::http::HeaderMap::new();
+        assert!(admin_forbidden(&state, &headers));
+
+        let non_standalone = test_state_with(|c| c.standalone = false);
+        assert!(admin_forbidden(&non_standalone, &headers));
+    }
+
+    async fn spawn_test_router(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{}", addr)
+    }
+
+    #[tokio::test]
+    async fn standalone_session_guard_requires_auth_in_admin_key_only_mode() {
+        use axum::routing::get;
+
+        let state = test_state_with(|c| {
+            c.standalone = true;
+            c.admin_key = Some("adm-secret".to_string());
+        });
+        let app = axum::Router::new()
+            .route("/web/api/settings", get(|| async { "ok" }))
+            .route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                require_standalone_session,
+            ))
+            .with_state(state);
+        let base = spawn_test_router(app).await;
+        let client = reqwest::Client::new();
+
+        let unauth = client
+            .get(format!("{}/web/api/settings", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let authed = client
+            .get(format!("{}/web/api/settings", base))
+            .header("x-cascade-admin-key", "adm-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn standalone_api_key_query_param_restricted_to_realtime() {
+        use axum::routing::get;
+
+        let state = test_state_with(|c| {
+            c.standalone = true;
+            c.service_api_key = Some("svc+key=1".to_string());
+        });
+        let app = axum::Router::new()
+            .route("/v1/chat/completions", get(|| async { "ok" }))
+            .route("/v1/realtime", get(|| async { "ok" }))
+            .route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                require_standalone_api_key,
+            ))
+            .with_state(state);
+        let base = spawn_test_router(app).await;
+        let client = reqwest::Client::new();
+
+        let chat_query = client
+            .get(format!("{}/v1/chat/completions?api_key=svc%2Bkey%3D1", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chat_query.status(), StatusCode::UNAUTHORIZED);
+
+        let realtime_query = client
+            .get(format!("{}/v1/realtime?api_key=svc%2Bkey%3D1", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(realtime_query.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn auth_login_handles_unconfigured_and_empty_json() {
+        let unconf_state = test_state_with(|c| c.standalone = true);
+        let resp = auth_login(
+            State(unconf_state),
+            axum::http::HeaderMap::new(),
+            Json(AuthLoginBody {
+                username: None,
+                password: None,
+                admin_key: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let md5_state = test_state_with(|c| {
+            c.standalone = true;
+            c.admin_password_md5 = Some(crate::auth::md5_hex(b"pw"));
+        });
+        let resp = auth_login(
+            State(md5_state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(AuthLoginBody {
+                username: None,
+                password: None,
+                admin_key: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(!body["error"].as_str().unwrap().contains("not configured"));
+
+        let bad_creds = auth_login(
+            State(md5_state),
+            axum::http::HeaderMap::new(),
+            Json(AuthLoginBody {
+                username: Some("admin".into()),
+                password: Some("wrong".into()),
+                admin_key: None,
+            }),
+        )
+        .await;
+        assert_eq!(bad_creds.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn health_check_omits_internal_urls_when_unauthenticated() {
+        let state = test_state_with(|c| {
+            c.standalone = true;
+            c.admin_key = Some("adm".into());
+            c.large_text_url = "http://secret-internal:8000/v1/chat/completions".into();
+        });
+        let anon_resp = health_check(State(state.clone()), axum::http::HeaderMap::new()).await;
+        assert_eq!(anon_resp.status(), StatusCode::OK);
+        let anon_json: serde_json::Value = serde_json::from_slice(
+            &anon_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(anon_json.get("inference_server_url").is_none());
+        assert!(anon_json.get("auxiliary_server_url").is_none());
+
+        let mut admin_h = axum::http::HeaderMap::new();
+        admin_h.insert("x-cascade-admin-key", "adm".parse().unwrap());
+        let admin_resp = health_check(State(state), admin_h).await;
+        let admin_json: serde_json::Value = serde_json::from_slice(
+            &admin_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            admin_json["inference_server_url"],
+            "http://secret-internal:8000/v1/chat/completions"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_settings_preserves_manual_nodes_and_resets_empty_audio() {
+        let state = test_state_with(|c| {
+            c.admin_key = Some("adm".into());
+            c.tts_url = "http://default-tts:8800/v1/audio".into();
+            c.stt_url = "http://default-stt:8802/v1/audio".into();
+        });
+        state.registry.write().await.upsert(
+            "main",
+            RegisterUpstreamRequest {
+                endpoint_url: Some("http://manual-main:9000/v1/chat/completions".into()),
+                id: Some("manual-main".into()),
+                ..Default::default()
+            },
+        );
+        let mut admin_h = axum::http::HeaderMap::new();
+        admin_h.insert("x-cascade-admin-key", "adm".parse().unwrap());
+
+        // Partial routing-only update must succeed (200) and NOT drop `manual-main`.
+        let res = update_settings(
+            State(state.clone()),
+            admin_h.clone(),
+            Json(serde_json::json!({
+                "routing": { "router_threshold": 1.7, "hybrid_auto": true }
+            })),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(state.registry.read().await.get("manual-main").is_some());
+        assert_eq!(state.runtime.read().await.router_threshold, 1.0);
+        assert!(state.runtime.read().await.hybrid_auto);
+
+        // Set audio override, then clear it with `""` -> restores config URL & drops node.
+        let set_audio = update_settings(
+            State(state.clone()),
+            admin_h.clone(),
+            Json(serde_json::json!({
+                "audio": { "tts_url": "http://custom-tts:8800/v1/audio" }
+            })),
+        )
+        .await;
+        assert_eq!(set_audio.status(), StatusCode::OK);
+        assert!(state.registry.read().await.get("manual-speech").is_some());
+        assert_eq!(state.runtime.read().await.tts_url, "http://custom-tts:8800/v1/audio");
+
+        let clear_audio = update_settings(
+            State(state.clone()),
+            admin_h,
+            Json(serde_json::json!({
+                "audio": { "tts_url": "" }
+            })),
+        )
+        .await;
+        assert_eq!(clear_audio.status(), StatusCode::OK);
+        assert!(state.registry.read().await.get("manual-speech").is_none());
+        assert_eq!(state.runtime.read().await.tts_url, "http://default-tts:8800/v1/audio");
+    }
+
+    #[tokio::test]
+    async fn provider_lifecycle_disabled_create_role_change_key_clear_and_delete() {
+        use axum::routing::post;
+
+        let upstream = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                axum::Json(serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": null, "reasoning_content": "yes"}, "finish_reason": "stop"}]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let state = test_state_with(|c| c.admin_key = Some("adm".into()));
+        let mut admin_h = axum::http::HeaderMap::new();
+        admin_h.insert("x-cascade-admin-key", "adm".parse().unwrap());
+
+        // Disabled-on-create must probe OK, save to DB, and NOT register active node.
+        let res = add_provider(
+            State(state.clone()),
+            admin_h.clone(),
+            Json(ProviderConfig {
+                id: "p_ollama".into(),
+                name: "Ollama".into(),
+                provider_type: ProviderType::Ollama,
+                base_url: origin.clone(),
+                api_key: Some("".into()),
+                models: vec!["llama3.2".into()],
+                enabled: false,
+                priority: 10,
+                capabilities: Default::default(),
+                use_as: Some("main".into()),
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::CREATED);
+        assert!(state.registry.read().await.get("provider-p_ollama").is_none());
+        assert!(state.runtime.read().await.providers[0].api_key.is_none());
+
+        // Enable on main with key, then move to auxiliary and clear key.
+        let res = update_provider(
+            State(state.clone()),
+            admin_h.clone(),
+            Path("p_ollama".into()),
+            Json(ProviderUpdate {
+                enabled: Some(true),
+                api_key: Some("sk-secret".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        {
+            let reg = state.registry.read().await;
+            let node = reg.get("provider-p_ollama").unwrap();
+            assert_eq!(node.role, "main");
+            assert_eq!(node.endpoint_url, format!("{}/v1/chat/completions", origin));
+            assert_eq!(node.provider.as_deref(), Some("ollama"));
+            assert_eq!(node.bearer_token.as_deref(), Some("sk-secret"));
+        }
+
+        let res = update_provider(
+            State(state.clone()),
+            admin_h.clone(),
+            Path("p_ollama".into()),
+            Json(ProviderUpdate {
+                use_as: Some("auxiliary".into()),
+                api_key: Some("".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        {
+            let reg = state.registry.read().await;
+            let matches: Vec<_> = reg
+                .nodes()
+                .into_iter()
+                .filter(|n| n.id == "provider-p_ollama")
+                .collect();
+            assert_eq!(matches.len(), 1, "role change must not leave ghost duplicate");
+            assert_eq!(matches[0].role, "auxiliary");
+            assert!(matches[0].bearer_token.as_deref().unwrap_or("").is_empty());
+        }
+
+        // Persist upstreams must skip `provider-*` nodes.
+        persist_upstream_registry(&state).await;
+        let persisted_ups = state.db.load_upstreams().unwrap();
+        assert!(persisted_ups.is_empty());
+
+        // Delete removes node; second delete returns 404.
+        let del = delete_provider(
+            State(state.clone()),
+            admin_h.clone(),
+            Path("p_ollama".into()),
+        )
+        .await;
+        assert_eq!(del.status(), StatusCode::OK);
+        assert!(state.registry.read().await.get("provider-p_ollama").is_none());
+
+        let del_missing = delete_provider(
+            State(state),
+            admin_h,
+            Path("p_ollama".into()),
+        )
+        .await;
+        assert_eq!(del_missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn provider_url_normalization_handles_anthropic_gemini_and_ollama() {
+        assert_eq!(
+            anthropic_messages_url("https://api.anthropic.com"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            anthropic_messages_url("https://api.anthropic.com/v1"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            anthropic_messages_url("https://api.anthropic.com/v1/messages/"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            openai_chat_completions_url("http://localhost:11434", true),
+            "http://localhost:11434/v1/chat/completions"
+        );
+        assert_eq!(
+            openai_chat_completions_url("https://api.openai.com/v1/chat/completions", false),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            gemini_chat_completions_url("https://generativelanguage.googleapis.com/v1beta/openai"),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+        assert_eq!(
+            gemini_chat_completions_url("https://generativelanguage.googleapis.com"),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_probe_and_discover_send_anthropic_headers() {
+        use axum::routing::{get, post};
+
+        let mock = axum::Router::new()
+            .route(
+                "/v1/models",
+                get(|headers: axum::http::HeaderMap| async move {
+                    let key = headers.get("x-api-key").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    let ver = headers.get("anthropic-version").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    assert_eq!(key, "sk-ant-test");
+                    assert_eq!(ver, "2023-06-01");
+                    axum::Json(serde_json::json!({
+                        "data": [{"id": "claude-sonnet-4-5", "type": "model"}]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/messages",
+                post(|headers: axum::http::HeaderMap| async move {
+                    let key = headers.get("x-api-key").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    let ver = headers.get("anthropic-version").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    assert_eq!(key, "sk-ant-test");
+                    assert_eq!(ver, "2023-06-01");
+                    axum::Json(serde_json::json!({
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "yes"}],
+                        "stop_reason": "end_turn"
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let state = test_state_with(|c| c.admin_key = Some("adm".into()));
+        let mut admin_h = axum::http::HeaderMap::new();
+        admin_h.insert("x-cascade-admin-key", "adm".parse().unwrap());
+
+        let disc = discover_provider_models(
+            State(state.clone()),
+            admin_h.clone(),
+            Json(DiscoverProviderBody {
+                base_url: origin.clone(),
+                api_key: Some("sk-ant-test".into()),
+                provider_type: Some(ProviderType::Anthropic),
+            }),
+        )
+        .await;
+        assert_eq!(disc.status(), StatusCode::OK);
+        let disc_json: serde_json::Value = serde_json::from_slice(
+            &disc.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(disc_json["models"][0]["id"], "claude-sonnet-4-5");
+
+        let add = add_provider(
+            State(state.clone()),
+            admin_h,
+            Json(ProviderConfig {
+                id: "p_ant".into(),
+                name: "Anthropic".into(),
+                provider_type: ProviderType::Anthropic,
+                base_url: origin.clone(),
+                api_key: Some("sk-ant-test".into()),
+                models: vec!["claude-sonnet-4-5".into()],
+                enabled: true,
+                priority: 10,
+                capabilities: Default::default(),
+                use_as: Some("main".into()),
+            }),
+        )
+        .await;
+        assert_eq!(add.status(), StatusCode::CREATED);
+        let reg = state.registry.read().await;
+        let node = reg.get("provider-p_ant").unwrap();
+        assert_eq!(node.endpoint_url, format!("{}/v1/messages", origin));
+        assert_eq!(node.provider.as_deref(), Some("anthropic"));
     }
 }
