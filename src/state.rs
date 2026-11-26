@@ -392,6 +392,33 @@ fn clamp_max_output_tokens(body_json: &mut serde_json::Value, max_output_tokens:
     }
 }
 
+fn clamp_request_max_output_tokens(
+    payload: &mut ChatCompletionRequest,
+    max_output_tokens: Option<u32>,
+) {
+    let Some(limit) = max_output_tokens else { return };
+    if let Some(requested) = payload.max_tokens {
+        if requested > limit {
+            info!(
+                "MAX_TOKENS_CLAMP: requested={} limit={} (engine graph ceiling)",
+                requested, limit
+            );
+            payload.max_tokens = Some(limit);
+        }
+    }
+    if let Some(val) = payload.extra.get_mut("max_completion_tokens") {
+        if let Some(requested) = val.as_u64() {
+            if requested > u64::from(limit) {
+                info!(
+                    "MAX_TOKENS_CLAMP: max_completion_tokens={} limit={} (engine graph ceiling)",
+                    requested, limit
+                );
+                *val = serde_json::json!(limit);
+            }
+        }
+    }
+}
+
 fn prepare_openai_upstream_body(
     clean: &ChatCompletionRequest,
     top_p: Option<f32>,
@@ -624,6 +651,7 @@ impl GatewayState {
                                 MessageContentPart::File { .. } => {
                                     total_chars += 300;
                                 }
+                                MessageContentPart::Other(_) => {}
                             }
                         }
                     }
@@ -874,6 +902,7 @@ impl GatewayState {
         aux.metadata = None;
         aux.route_hint = None;
         aux.max_tokens = Some(768);
+        aux.extra.remove("max_completion_tokens");
 
         let mut chosen_msg = base
             .messages
@@ -890,9 +919,7 @@ impl GatewayState {
             .unwrap_or_else(|| ChatMessage {
                 role: "user".to_string(),
                 content: Some(MessageContent::Parts(Vec::new())),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
+                ..Default::default()
             });
         chosen_msg.role = "user".to_string();
         chosen_msg.tool_calls = None;
@@ -908,6 +935,7 @@ impl GatewayState {
             let img_part = kept_image.unwrap_or_else(|| MessageContentPart::ImageUrl {
                 image_url: ImageUrlTarget {
                     url: image_url.to_string(),
+                    ..Default::default()
                 },
             });
             *parts = vec![
@@ -921,6 +949,7 @@ impl GatewayState {
                 MessageContentPart::ImageUrl {
                     image_url: ImageUrlTarget {
                         url: image_url.to_string(),
+                        ..Default::default()
                     },
                 },
                 MessageContentPart::Text {
@@ -1119,9 +1148,7 @@ impl GatewayState {
             ChatMessage {
                 role: "system".to_string(),
                 content: Some(MessageContent::Text(rule.to_string())),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
+                ..Default::default()
             },
         );
     }
@@ -2134,15 +2161,7 @@ impl GatewayState {
         headers: &HeaderMap,
         _origin: &str,
     ) -> Result<(HeaderMap, Body), ProxyError> {
-        if let (Some(limit), Some(requested)) = (self.config.max_output_tokens, payload.max_tokens) {
-            if requested > limit {
-                info!(
-                    "MAX_TOKENS_CLAMP: requested={} limit={} (engine graph ceiling)",
-                    requested, limit
-                );
-                payload.max_tokens = Some(limit);
-            }
-        }
+        clamp_request_max_output_tokens(&mut payload, self.config.max_output_tokens);
         let mut decision = self.inspect_route(&payload, headers).await;
         // Explicit aux header OR explicit `default_route = "auxiliary"` pin
         // (when not overridden by a header) must not be silently hijacked back
@@ -2802,7 +2821,9 @@ impl GatewayState {
         let mut small_payload = injected_payload.clone();
         self.apply_node_model(&mut small_payload, &target_node).await;
         self.retarget_aux_model(&mut small_payload).await;
-        if small_payload.max_tokens.is_none() {
+        if small_payload.max_tokens.is_none()
+            && !small_payload.extra.contains_key("max_completion_tokens")
+        {
             small_payload.max_tokens = Some(4096);
         }
         // Small model gets the cascade fallback instruction: emit
@@ -3218,11 +3239,7 @@ impl GatewayState {
         let mut base_clean = payload.clone();
         base_clean.metadata = None;
         base_clean.route_hint = None;
-        if let (Some(limit), Some(requested)) = (self.config.max_output_tokens, base_clean.max_tokens) {
-            if requested > limit {
-                base_clean.max_tokens = Some(limit);
-            }
-        }
+        clamp_request_max_output_tokens(&mut base_clean, self.config.max_output_tokens);
         base_clean.stream_options = if is_streaming {
             Some(serde_json::json!({"include_usage": true}))
         } else {
@@ -5300,6 +5317,23 @@ mod p2_core_routing_tests {
         clamp_max_output_tokens(&mut body, Some(2048));
         assert_eq!(body["max_tokens"], 2048);
         assert_eq!(body["max_completion_tokens"], 2048);
+
+        let mut req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "top_p": 0.85,
+            "seed": 7,
+            "reasoning_effort": "low",
+            "max_completion_tokens": 8192
+        }))
+        .unwrap();
+        clamp_request_max_output_tokens(&mut req, Some(2048));
+        assert_eq!(req.extra.get("max_completion_tokens"), Some(&json!(2048)));
+        let prepared = prepare_openai_upstream_body(&req, None, None, Some(2048));
+        assert_eq!(prepared["max_completion_tokens"], 2048);
+        assert_eq!(prepared["top_p"], 0.85);
+        assert_eq!(prepared["seed"], 7);
+        assert_eq!(prepared["reasoning_effort"], "low");
 
         let state = GatewayState::new(
             AppConfig::from_env(),

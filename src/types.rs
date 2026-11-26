@@ -81,8 +81,7 @@ impl ExtractionBackendEntry {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Debug, Clone)]
 pub enum MessageContentPart {
     Text { text: String },
     ImageUrl { image_url: ImageUrlTarget },
@@ -90,7 +89,73 @@ pub enum MessageContentPart {
     /// File attachment (PDF, image, office docs). Kept tolerant to any shape so
     /// requests with uploads never fail deserialization. Inspected by the router
     /// to detect vision / document-parsing payloads.
+    File { file: Value },
+    /// Unknown content-part `type` preserved verbatim so newer OpenAI/client
+    /// content blocks (e.g. `input_text`, `refusal`, `video_url`) do not 400.
+    Other(Value),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum KnownMessageContentPart {
+    Text { text: String },
+    ImageUrl { image_url: ImageUrlTarget },
+    InputAudio { input_audio: InputAudioData },
     File { #[serde(default)] file: Value },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum KnownMessageContentPartRef<'a> {
+    Text { text: &'a str },
+    ImageUrl { image_url: &'a ImageUrlTarget },
+    InputAudio { input_audio: &'a InputAudioData },
+    File { file: &'a Value },
+}
+
+impl<'de> Deserialize<'de> for MessageContentPart {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        match value.get("type").and_then(Value::as_str) {
+            Some("text" | "image_url" | "input_audio" | "file") => {
+                match serde_json::from_value::<KnownMessageContentPart>(value) {
+                    Ok(KnownMessageContentPart::Text { text }) => Ok(Self::Text { text }),
+                    Ok(KnownMessageContentPart::ImageUrl { image_url }) => {
+                        Ok(Self::ImageUrl { image_url })
+                    }
+                    Ok(KnownMessageContentPart::InputAudio { input_audio }) => {
+                        Ok(Self::InputAudio { input_audio })
+                    }
+                    Ok(KnownMessageContentPart::File { file }) => Ok(Self::File { file }),
+                    Err(e) => Err(serde::de::Error::custom(e)),
+                }
+            }
+            _ if value.is_object() => Ok(Self::Other(value)),
+            _ => Err(serde::de::Error::custom("content part must be a JSON object")),
+        }
+    }
+}
+
+impl Serialize for MessageContentPart {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Text { text } => KnownMessageContentPartRef::Text { text }.serialize(serializer),
+            Self::ImageUrl { image_url } => {
+                KnownMessageContentPartRef::ImageUrl { image_url }.serialize(serializer)
+            }
+            Self::InputAudio { input_audio } => {
+                KnownMessageContentPartRef::InputAudio { input_audio }.serialize(serializer)
+            }
+            Self::File { file } => KnownMessageContentPartRef::File { file }.serialize(serializer),
+            Self::Other(value) => value.serialize(serializer),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -100,9 +165,11 @@ pub struct InputAudioData {
     pub format: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct ImageUrlTarget {
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -112,7 +179,7 @@ pub enum MessageContent {
     Parts(Vec<MessageContentPart>),
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct ChatMessage {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -123,9 +190,11 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, flatten)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct ChatCompletionRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
@@ -165,6 +234,11 @@ pub struct ChatCompletionRequest {
     /// requests the forwarder overrides it upstream (see `state.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_options: Option<Value>,
+    /// Preserves arbitrary OpenAI parameters (`top_p`, `max_completion_tokens`,
+    /// `seed`, `n`, `presence_penalty`, `frequency_penalty`, `parallel_tool_calls`,
+    /// `reasoning_effort`, etc.) across proxy round-trips.
+    #[serde(default, flatten)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 impl ChatCompletionRequest {
@@ -219,6 +293,98 @@ mod chat_request_tests {
         }))
         .unwrap();
         assert!(!req.client_wants_stream_usage());
+    }
+
+    #[test]
+    fn openai_extra_fields_detail_and_unknown_parts_round_trip() {
+        let input = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "reasoning_content": "step 1: analyze",
+                    "custom_msg_flag": true
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "describe"},
+                        {"type": "image_url", "image_url": {"url": "https://example.com/a.png", "detail": "high"}},
+                        {"type": "input_text", "text": "extra block", "annotations": [{"kind": "cite"}]},
+                        {"type": "video_url", "video_url": {"url": "https://example.com/v.mp4"}}
+                    ]
+                }
+            ],
+            "top_p": 0.9,
+            "max_completion_tokens": 2048,
+            "seed": 42,
+            "n": 2,
+            "presence_penalty": 0.1,
+            "frequency_penalty": 0.2,
+            "parallel_tool_calls": false,
+            "reasoning_effort": "medium"
+        });
+
+        let req: ChatCompletionRequest = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(req.extra.get("top_p"), Some(&json!(0.9)));
+        assert_eq!(req.extra.get("max_completion_tokens"), Some(&json!(2048)));
+        assert_eq!(req.extra.get("seed"), Some(&json!(42)));
+        assert_eq!(req.extra.get("reasoning_effort"), Some(&json!("medium")));
+        assert_eq!(
+            req.messages[0].extra.get("reasoning_content"),
+            Some(&json!("step 1: analyze"))
+        );
+
+        let Some(MessageContent::Parts(parts)) = &req.messages[1].content else {
+            panic!("expected multipart content");
+        };
+        assert_eq!(parts.len(), 4);
+        match &parts[1] {
+            MessageContentPart::ImageUrl { image_url } => {
+                assert_eq!(image_url.url, "https://example.com/a.png");
+                assert_eq!(image_url.detail.as_deref(), Some("high"));
+            }
+            other => panic!("expected image_url, got {other:?}"),
+        }
+        assert!(matches!(parts[2], MessageContentPart::Other(_)));
+        assert!(matches!(parts[3], MessageContentPart::Other(_)));
+
+        let out = serde_json::to_value(&req).unwrap();
+        assert_eq!(out["top_p"], json!(0.9));
+        assert_eq!(out["max_completion_tokens"], json!(2048));
+        assert_eq!(out["seed"], json!(42));
+        assert_eq!(out["n"], json!(2));
+        assert_eq!(out["presence_penalty"], json!(0.1));
+        assert_eq!(out["frequency_penalty"], json!(0.2));
+        assert_eq!(out["parallel_tool_calls"], json!(false));
+        assert_eq!(out["reasoning_effort"], json!("medium"));
+        assert_eq!(out["messages"][0]["reasoning_content"], json!("step 1: analyze"));
+        assert_eq!(out["messages"][0]["custom_msg_flag"], json!(true));
+        assert_eq!(out["messages"][1]["content"][1]["image_url"]["detail"], json!("high"));
+        assert_eq!(
+            out["messages"][1]["content"][2],
+            json!({"type": "input_text", "text": "extra block", "annotations": [{"kind": "cite"}]})
+        );
+        assert_eq!(
+            out["messages"][1]["content"][3],
+            json!({"type": "video_url", "video_url": {"url": "https://example.com/v.mp4"}})
+        );
+    }
+
+    #[test]
+    fn non_object_content_part_still_fails_deserialization() {
+        let bad = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [123]}]
+        });
+        assert!(serde_json::from_value::<ChatCompletionRequest>(bad).is_err());
+
+        let bad_known = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [{"type": "text"}]}]
+        });
+        assert!(serde_json::from_value::<ChatCompletionRequest>(bad_known).is_err());
     }
 }
 

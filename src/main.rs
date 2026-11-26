@@ -195,6 +195,8 @@ async fn async_main(dotenv_loaded: Option<(String, usize)>) {
         Err(e) => warn!("Cannot restore persisted upstreams: {}", e),
     }
 
+    restore_routing_strategy(&state).await;
+
     // Saved TTS/STT URLs become `manual-speech` / `manual-transcription` nodes.
     // Idempotent (fixed node ids); the static TTS_URL / STT_URL stay the fallback.
     {
@@ -267,4 +269,55 @@ async fn async_main(dotenv_loaded: Option<(String, usize)>) {
 
 fn migrate_tts_url(url: &str) -> String {
     url.replace("http://supertonic-tts:8800", "http://speech-tts:8800")
+}
+
+async fn restore_routing_strategy(state: &GatewayState) {
+    match state.db.load_config("routing_strategy") {
+        Ok(Some(raw)) => match registry::RoutingStrategy::parse(&raw) {
+            Some(strategy) => {
+                state.registry.write().await.set_strategy(strategy);
+                info!("Restored persisted routing strategy: {}", strategy);
+            }
+            None => warn!(
+                "Persisted routing_strategy '{}' is invalid, keeping configured strategy",
+                raw
+            ),
+        },
+        Ok(None) => {}
+        Err(e) => warn!("Cannot restore persisted routing_strategy: {}", e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn restore_routing_strategy_applies_persisted_value_and_ignores_invalid() {
+        let db = Arc::new(db::Db::new_in_memory().unwrap());
+        db.save_config("routing_strategy", "least_latency").unwrap();
+
+        let state = GatewayState::new(
+            config::AppConfig::from_env(),
+            Arc::new(cascade_features::MetricsRegistry::init()),
+            db.clone(),
+        );
+        assert_eq!(
+            state.registry.read().await.strategy(),
+            registry::RoutingStrategy::RoundRobin
+        );
+
+        restore_routing_strategy(&state).await;
+        assert_eq!(
+            state.registry.read().await.strategy(),
+            registry::RoutingStrategy::LeastLatency
+        );
+
+        db.save_config("routing_strategy", "not_a_strategy").unwrap();
+        restore_routing_strategy(&state).await;
+        assert_eq!(
+            state.registry.read().await.strategy(),
+            registry::RoutingStrategy::LeastLatency
+        );
+    }
 }

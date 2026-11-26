@@ -406,25 +406,9 @@ mod tests {
                 content: Some(MessageContent::Text(
                     "Create an implementation plan with milestones and next steps".into(),
                 )),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
+                ..Default::default()
             }],
-            stream: None,
-            temperature: None,
-            max_tokens: None,
-            logprobs: None,
-            top_logprobs: None,
-            tools: None,
-            tool_choice: None,
-            functions: None,
-            function_call: None,
-            user: None,
-            stop: None,
-            response_format: None,
-            metadata: None,
-            route_hint: None,
-            stream_options: None,
+            ..Default::default()
         };
         let result = inspect_intent(&payload);
         assert_eq!(result.intent, Intent::Planning);
@@ -438,25 +422,9 @@ mod tests {
             messages: vec![crate::types::ChatMessage {
                 role: "user".into(),
                 content: Some(MessageContent::Text("Hello world".into())),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
+                ..Default::default()
             }],
-            stream: None,
-            temperature: None,
-            max_tokens: None,
-            logprobs: None,
-            top_logprobs: None,
-            tools: None,
-            tool_choice: None,
-            functions: None,
-            function_call: None,
-            user: None,
-            stop: None,
-            response_format: None,
-            metadata: None,
-            route_hint: None,
-            stream_options: None,
+            ..Default::default()
         };
         let result = inspect_intent(&payload);
         assert_eq!(result.intent, Intent::General);
@@ -527,25 +495,9 @@ mod tests {
                      You respond in a structured format with clear phases and milestones."
                         .into(),
                 )),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
+                ..Default::default()
             }],
-            stream: None,
-            temperature: None,
-            max_tokens: None,
-            logprobs: None,
-            top_logprobs: None,
-            tools: None,
-            tool_choice: None,
-            functions: None,
-            function_call: None,
-            user: None,
-            stop: None,
-            response_format: None,
-            metadata: None,
-            route_hint: None,
-            stream_options: None,
+            ..Default::default()
         };
         let result = inspect_intent(&payload);
         // Architecture/design intent declared in the system prompt → force large.
@@ -567,33 +519,16 @@ mod tests {
                          You respond in a structured format with clear phases and milestones."
                             .into(),
                     )),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    name: None,
+                    ..Default::default()
                 },
                 crate::types::ChatMessage {
                     role: "user".into(),
                     content: Some(MessageContent::Text("Design the auth flow".into())),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    name: None,
+                    ..Default::default()
                 },
             ],
-            stream: None,
-            temperature: None,
-            max_tokens: None,
-            logprobs: None,
-            top_logprobs: None,
             tools: Some(serde_json::json!([{"type":"function"}])),
-            tool_choice: None,
-            functions: None,
-            function_call: None,
-            user: None,
-            stop: None,
-            response_format: None,
-            metadata: None,
-            route_hint: None,
-            stream_options: None,
+            ..Default::default()
         };
         let result = inspect_intent(&payload);
         // System-prompt mode + tools → direct_to_large
@@ -609,25 +544,9 @@ mod tests {
                 content: Some(MessageContent::Text(
                     "Explain why the system architecture has a vulnerability when die service restarts".into(),
                 )),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
+                ..Default::default()
             }],
-            stream: None,
-            temperature: None,
-            max_tokens: None,
-            logprobs: None,
-            top_logprobs: None,
-            tools: None,
-            tool_choice: None,
-            functions: None,
-            function_call: None,
-            user: None,
-            stop: None,
-            response_format: None,
-            metadata: None,
-            route_hint: None,
-            stream_options: None,
+            ..Default::default()
         };
         let result = inspect_intent(&payload);
         assert!(result.direct_to_large);
@@ -643,25 +562,9 @@ mod tests {
                 content: Some(MessageContent::Text(
                     "Erstelle Projektplan und Implementierungsplan".into(),
                 )),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
+                ..Default::default()
             }],
-            stream: None,
-            temperature: None,
-            max_tokens: None,
-            logprobs: None,
-            top_logprobs: None,
-            tools: None,
-            tool_choice: None,
-            functions: None,
-            function_call: None,
-            user: None,
-            stop: None,
-            response_format: None,
-            metadata: None,
-            route_hint: None,
-            stream_options: None,
+            ..Default::default()
         };
         let result = inspect_intent(&payload);
         assert!(result.direct_to_large);

@@ -61,9 +61,7 @@ fn message(role: &str, content: Option<MessageContent>) -> ChatMessage {
     ChatMessage {
         role: role.to_string(),
         content,
-        tool_calls: None,
-        tool_call_id: None,
-        name: None,
+        ..Default::default()
     }
 }
 
@@ -121,7 +119,10 @@ fn image_part(block: &Value) -> Option<MessageContentPart> {
         _ => return None,
     };
     Some(MessageContentPart::ImageUrl {
-        image_url: ImageUrlTarget { url },
+        image_url: ImageUrlTarget {
+            url,
+            ..Default::default()
+        },
     })
 }
 
@@ -429,21 +430,15 @@ pub fn to_openai_request(req: &AnthropicMessagesRequest) -> ChatCompletionReques
         stream: req.stream,
         temperature: req.temperature,
         max_tokens: req.max_tokens.or(Some(4096)),
-        logprobs: None,
-        top_logprobs: None,
         tools: req
             .tools
             .as_deref()
             .filter(|t| !t.is_empty())
             .map(convert_tools),
         tool_choice: req.tool_choice.as_ref().map(convert_tool_choice),
-        functions: None,
-        function_call: None,
         user,
         stop,
-        response_format: None,
         metadata,
-        route_hint: None,
         // The Anthropic stream converter reads the terminal usage chunk for
         // `message_delta.usage`, so it always opts in upstream (the client here
         // never sees OpenAI frames, only the translated Anthropic events).
@@ -452,6 +447,7 @@ pub fn to_openai_request(req: &AnthropicMessagesRequest) -> ChatCompletionReques
         } else {
             None
         },
+        ..Default::default()
     }
 }
 
@@ -1029,6 +1025,9 @@ pub fn estimate_input_tokens(req: &ChatCompletionRequest) -> u64 {
                         MessageContentPart::File { file } => {
                             chars += file.to_string().chars().count().min(16_000) as u64;
                         }
+                        MessageContentPart::Other(value) => {
+                            chars += value.to_string().chars().count().min(16_000) as u64;
+                        }
                     }
                 }
             }
@@ -1245,7 +1244,7 @@ fn openai_part_to_anthropic(part: &MessageContentPart) -> Option<Value> {
             }
             None
         }
-        MessageContentPart::InputAudio { .. } => None,
+        MessageContentPart::InputAudio { .. } | MessageContentPart::Other(_) => None,
     }
 }
 
@@ -1361,7 +1360,17 @@ pub fn openai_to_anthropic_request(
 
     let mut body = serde_json::Map::new();
     body.insert("model".to_string(), json!(payload.model));
-    body.insert("max_tokens".to_string(), json!(payload.max_tokens.unwrap_or(4096)));
+    let max_tokens = payload
+        .max_tokens
+        .map(u64::from)
+        .or_else(|| {
+            payload
+                .extra
+                .get("max_completion_tokens")
+                .and_then(|v| v.as_u64())
+        })
+        .unwrap_or(4096);
+    body.insert("max_tokens".to_string(), json!(max_tokens));
     body.insert("messages".to_string(), Value::Array(messages));
     if !system_parts.is_empty() {
         body.insert("system".to_string(), json!(system_parts.join("\n\n")));
@@ -1372,7 +1381,14 @@ pub fn openai_to_anthropic_request(
     if let Some(temp) = payload.temperature {
         body.insert("temperature".to_string(), json!(temp));
     }
-    if let Some(tp) = top_p {
+    let effective_top_p = top_p.or_else(|| {
+        payload
+            .extra
+            .get("top_p")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+    });
+    if let Some(tp) = effective_top_p {
         body.insert("top_p".to_string(), json!(tp));
     }
     if let Some(tk) = top_k {

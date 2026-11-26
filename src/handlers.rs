@@ -95,16 +95,7 @@ pub async fn chat_completions(
     // acquisition), so throttled tenants cannot flood STT and the payload is
     // text-only afterwards.
     let mut json = json;
-    {
-        let stt_url = state.runtime.read().await.stt_url.clone();
-        crate::audio_bridge::audio_parts_to_text(
-            &state.http_client,
-            &stt_url,
-            state.config.stt_api_key.as_deref(),
-            &mut json,
-        )
-        .await;
-    }
+    crate::audio_bridge::audio_parts_to_text_with_state(&state, &mut json).await;
 
     match state
         .route_request_with_fallback(json, is_streaming, tier, &headers, origin)

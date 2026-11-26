@@ -177,9 +177,7 @@ pub fn append_fallback_instruction(payload: &mut ChatCompletionRequest) {
                 content: Some(MessageContent::Text(
                     FALLBACK_INSTRUCTION.trim_start().to_string(),
                 )),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
+                ..Default::default()
             },
         );
     }
@@ -240,9 +238,7 @@ pub fn inject_language_prompt(
         ChatMessage {
             role: "system".to_string(),
             content: Some(MessageContent::Text(prefix.to_string())),
-            tool_calls: None,
-            tool_call_id: None,
-            name: None,
+            ..Default::default()
         },
     );
     info!("Injected {} system prompt into model request", lang_name);
