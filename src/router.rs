@@ -1,51 +1,42 @@
 //! Axum router assembly — shared by the binary and integration tests.
 
-use crate::{access, cascade_features, handlers, state::GatewayState};
+use crate::{access, auth, cascade_features, handlers, state::GatewayState};
 use axum::{
-    extract::DefaultBodyLimit,
+    extract::{ConnectInfo, DefaultBodyLimit, State},
+    http::{HeaderValue, Method, StatusCode},
     middleware,
+    response::Response,
     routing::{delete, get, post, put},
     Router,
 };
+use http_body_util::Limited;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
+const ADMIN_BODY_LIMIT: usize = 64 * 1024;
+const LOGIN_BODY_LIMIT: usize = 2 * 1024 * 1024;
+const INFERENCE_BODY_LIMIT: usize = 32 * 1024 * 1024;
+
 pub fn build_router(state: Arc<GatewayState>) -> Router {
-    // Mutating dashboard/pipeline routes: guarded by the admin key as soon as
-    // one is configured. `route_layer` runs before body extraction so an
-    // unauthenticated request cannot reach the handler at all.
+    // Mutating dashboard/pipeline routes: guarded by the admin key or session
+    // cookie as soon as admin auth is configured. `route_layer` runs before
+    // body extraction so unauthenticated or cross-origin requests cannot reach
+    // the handler or parse JSON at all.
     let admin_routes = Router::new()
-        .route(
-            "/web/api/settings",
-            put(handlers::update_settings),
-        )
-        .route(
-            "/web/api/routing-strategy",
-            put(handlers::set_routing_strategy),
-        )
-        .route(
-            "/web/api/providers",
-            post(handlers::add_provider),
-        )
+        .route("/web/api/settings", put(handlers::update_settings))
+        .route("/web/api/routing-strategy", put(handlers::set_routing_strategy))
+        .route("/web/api/providers", post(handlers::add_provider))
         .route(
             "/web/api/providers/:id",
             put(handlers::update_provider).delete(handlers::delete_provider),
         )
-        .route(
-            "/web/api/providers/:id/test",
-            post(handlers::test_provider),
-        )
-        .route(
-            "/api/providers",
-            post(handlers::add_provider),
-        )
+        .route("/web/api/providers/:id/test", post(handlers::test_provider))
+        .route("/api/providers", post(handlers::add_provider))
         .route(
             "/api/providers/:id",
             put(handlers::update_provider).delete(handlers::delete_provider),
         )
-        .route(
-            "/api/providers/:id/test",
-            post(handlers::test_provider),
-        )
+        .route("/api/providers/:id/test", post(handlers::test_provider))
         .route(
             "/web/api/providers/discover",
             post(handlers::discover_provider_models),
@@ -62,32 +53,17 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/extraction/v1/backends/:id",
             delete(handlers::remove_extraction_backend_handler),
         )
-        // GPU provisioner passthrough (admin-only, allowlisted inside
-        // `provisioner::proxy`). Both the /web and the bare /api mount exist so
-        // the dashboard's relative fetch works on either mount — Caddy serves
-        // the UI from /web* and /api/v1* straight to the gateway.
-        //
-        // `status` is a *static* route so it wins over the wildcard below; the
-        // wildcard exists because a forwarded path has several segments
-        // (`inference-nodes/gpu_…/activate`), which a `:param` cannot match.
-        // Usage metering summary (see usage.rs). Admin-only: exposes per-tenant
-        // consumption, so it sits behind the same require_admin layer.
+        // Usage metering summary (see usage.rs). Admin-only: exposes per-tenant consumption.
         .route("/web/api/v1/admin/usage", get(crate::usage::admin_usage))
         .route("/api/v1/admin/usage", get(crate::usage::admin_usage))
-        // External access: public URL + endpoint catalog, the stack service
-        // key (reveal on demand), and the caller's own metered API keys.
-        // Key CRUD is proxied to billing, which owns the key store and scopes
-        // it to the forward_auth identity Caddy copied onto this request.
+        // External access: public URL + endpoint catalog, service key reveal, and metered keys.
         .route("/web/api/access", get(access::access_info))
         .route("/api/access", get(access::access_info))
         .route(
             "/web/api/access/service-key",
             get(access::reveal_service_key),
         )
-        .route(
-            "/api/access/service-key",
-            get(access::reveal_service_key),
-        )
+        .route("/api/access/service-key", get(access::reveal_service_key))
         .route(
             "/web/api/access/keys",
             get(access::list_keys).post(access::create_key),
@@ -96,11 +72,9 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/access/keys",
             get(access::list_keys).post(access::create_key),
         )
-        .route(
-            "/web/api/access/keys/:id",
-            delete(access::delete_key),
-        )
+        .route("/web/api/access/keys/:id", delete(access::delete_key))
         .route("/api/access/keys/:id", delete(access::delete_key))
+        // GPU provisioner passthrough (admin-only, allowlisted inside `provisioner::proxy`).
         .route("/web/api/provisioner/status", get(crate::provisioner::status))
         .route("/api/provisioner/status", get(crate::provisioner::status))
         .route(
@@ -117,6 +91,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
                 .put(crate::provisioner::proxy)
                 .delete(crate::provisioner::proxy),
         )
+        // Host engine passthrough.
         .route("/web/api/host-engine/status", get(crate::engine::status))
         .route("/api/host-engine/status", get(crate::engine::status))
         .route(
@@ -127,118 +102,23 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/host-engine/*tail",
             get(crate::engine::proxy).post(crate::engine::proxy),
         )
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            handlers::require_admin,
-        ));
-
-    // Console read routes: open in NetAI Stack SE (protected by Caddy forward_auth),
-    // and protected by session cookie when CASCADE_STANDALONE=true + MD5 login is set.
-    let console_read_routes = Router::new()
-        .route("/web/models", get(handlers::list_models))
-        .route("/web/metrics", get(cascade_features::metrics_handler))
-        .route("/web/api/models", get(handlers::list_models))
-        .route("/api/models", get(handlers::list_models))
-        .route("/web/api/active-models", get(handlers::active_models))
-        .route("/api/active-models", get(handlers::active_models))
-        .route("/web/api/health", get(handlers::health_check))
-        .route("/api/health", get(handlers::health_check))
-        .route("/web/api/dashboard", get(handlers::dashboard_api))
-        .route("/api/dashboard", get(handlers::dashboard_api))
-        .route("/web/api/overview", get(handlers::overview))
-        .route("/api/overview", get(handlers::overview))
-        .route("/web/api/settings", get(handlers::get_settings))
-        .route("/web/api/providers", get(handlers::list_providers))
-        .route("/api/providers", get(handlers::list_providers))
-        .route("/web/api/providers/:id", get(handlers::get_provider))
-        .route("/api/providers/:id", get(handlers::get_provider))
-        .route(
-            "/extraction/v1/backends",
-            get(handlers::list_extraction_backends),
-        )
-        .route(
-            "/web/api/extraction-backends",
-            get(handlers::list_extraction_backends),
-        )
-        .route(
-            "/api/extraction-backends",
-            get(handlers::list_extraction_backends),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            handlers::require_standalone_session,
-        ));
-
-    // Inference / model endpoints: optional client API key enforcement when
-    // CASCADE_STANDALONE=true and CASCADE_API_KEY is configured.
-    let inference_routes = Router::new()
-        .route("/v1/chat/completions", post(handlers::chat_completions))
-        .route("/v1/messages", post(crate::anthropic::messages))
-        .route(
-            "/v1/messages/count_tokens",
-            post(crate::anthropic::count_tokens),
-        )
-        .route("/v1/models", get(handlers::list_models))
-        .route("/v1/models/:id", get(handlers::get_model_by_id))
-        .route("/models", get(handlers::list_models))
-        .route("/model", get(handlers::get_model))
-        .route("/v1/audio/speech", post(handlers::tts))
-        .route("/v1/audio/transcriptions", post(handlers::stt))
-        .route("/v1/realtime", get(crate::realtime::realtime_ws))
-        .route("/v1/audio/diarize", post(handlers::stt_diarize))
-        .route("/v1/embeddings", post(handlers::embeddings))
-        .route("/v1/rerank", post(handlers::rerank))
-        .route("/v1/images/generations", post(handlers::image_generation))
-        .route("/v1/video/generations", post(handlers::video_generation))
-        .route("/v1/rag/extract", post(handlers::rag_extract))
-        .route(
-            "/extraction/v1/chat/completions",
-            post(handlers::extraction_completions),
-        )
-        .route(
-            "/web/extraction/v1/chat/completions",
-            post(handlers::extraction_completions),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            handlers::require_standalone_api_key,
-        ));
-
-    Router::new()
-        .merge(admin_routes)
-        .merge(console_read_routes)
-        .merge(inference_routes)
-        .merge(cascade_features::build_router::<Arc<GatewayState>>())
-        // Auth endpoints (always reachable so browser console can render/submit login)
-        .route("/web/api/auth/status", get(handlers::auth_status))
-        .route("/api/auth/status", get(handlers::auth_status))
-        .route("/web/api/auth/login", post(handlers::auth_login))
-        .route("/api/auth/login", post(handlers::auth_login))
-        .route("/web/api/auth/logout", post(handlers::auth_logout))
-        .route("/api/auth/logout", post(handlers::auth_logout))
-        // Health check (always public for Docker/orchestrator probes)
-        .route("/health", get(handlers::health_check))
-        // Web UI shell + static fixtures
-        .route("/", get(handlers::dashboard))
-        .route("/web/", get(handlers::dashboard))
-        .route("/web/test-ping.wav", get(handlers::test_audio_wav))
-        .route("/test-ping.wav", get(handlers::test_audio_wav))
-        .route("/web/settings", get(handlers::settings_page))
-        .route("/web/docs/:name", get(handlers::docs_page))
-        // Dynamic upstream registry API
-        .route("/web/api/upstreams", get(handlers::list_upstreams))
+        // Dynamic upstream registry mutations + admin endpoints (guarded before JSON extraction).
         .route(
             "/web/api/upstreams/:role",
             put(handlers::put_upstream).delete(handlers::delete_upstream),
         )
-        .route("/api/upstreams", get(handlers::list_upstreams))
         .route(
             "/api/upstreams/:role",
             put(handlers::put_upstream).delete(handlers::delete_upstream),
         )
-        // v1 admin aliases under /web — the dashboard is served at both "/"
-        // and "/web/" (Caddy rewrites /cascade/* to /web*), so relative
-        // fetch('api/v1/...') must resolve on both mounts.
+        .route(
+            "/web/api/v1/upstreams/:role",
+            put(handlers::put_upstream).delete(handlers::delete_upstream),
+        )
+        .route(
+            "/api/v1/upstreams/:role",
+            put(handlers::put_upstream).delete(handlers::delete_upstream),
+        )
         .route(
             "/web/api/v1/inference-nodes/:id/activate",
             post(handlers::activate_node),
@@ -273,32 +153,275 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/v1/admin/upstreams/refresh-models",
             post(handlers::refresh_models_upstreams),
         )
-        // `/web/api/v1/upstreams/{role}` is the sibling of the v1 inference-node
-        // routes above, and it did not exist: the console's Remove button used it
-        // for symmetry, answered 404, and left the node in the pool while the
-        // table still showed it. A UI that guesses a path gets a silent no-op,
-        // so the admin namespace is complete now.
+        .route_layer(middleware::from_fn(|req, next| {
+            enforce_body_limit(ADMIN_BODY_LIMIT, req, next)
+        }))
+        .route_layer(middleware::from_fn(csrf_guard))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            handlers::require_admin,
+        ))
+        .layer(DefaultBodyLimit::max(ADMIN_BODY_LIMIT));
+
+    // Console read routes: open in NetAI Stack SE (protected by Caddy forward_auth),
+    // and protected by session cookie when CASCADE_STANDALONE=true + MD5 login is set.
+    let console_read_routes = Router::new()
+        .route("/metrics", get(cascade_features::metrics_handler))
+        .route("/web/metrics", get(cascade_features::metrics_handler))
+        .route("/web/models", get(handlers::list_models))
+        .route("/web/api/models", get(handlers::list_models))
+        .route("/api/models", get(handlers::list_models))
+        .route("/web/api/active-models", get(handlers::active_models))
+        .route("/api/active-models", get(handlers::active_models))
+        .route("/web/api/health", get(handlers::health_check))
+        .route("/api/health", get(handlers::health_check))
+        .route("/web/api/dashboard", get(handlers::dashboard_api))
+        .route("/api/dashboard", get(handlers::dashboard_api))
+        .route("/web/api/overview", get(handlers::overview))
+        .route("/api/overview", get(handlers::overview))
+        .route("/web/api/settings", get(handlers::get_settings))
+        .route("/web/api/providers", get(handlers::list_providers))
+        .route("/api/providers", get(handlers::list_providers))
+        .route("/web/api/providers/:id", get(handlers::get_provider))
+        .route("/api/providers/:id", get(handlers::get_provider))
+        .route("/web/api/upstreams", get(handlers::list_upstreams))
+        .route("/api/upstreams", get(handlers::list_upstreams))
         .route(
-            "/web/api/v1/upstreams/:role",
-            put(handlers::put_upstream).delete(handlers::delete_upstream),
+            "/extraction/v1/backends",
+            get(handlers::list_extraction_backends),
         )
         .route(
-            "/api/v1/upstreams/:role",
-            put(handlers::put_upstream).delete(handlers::delete_upstream),
+            "/web/api/extraction-backends",
+            get(handlers::list_extraction_backends),
         )
+        .route(
+            "/api/extraction-backends",
+            get(handlers::list_extraction_backends),
+        )
+        .route_layer(middleware::from_fn(|req, next| {
+            enforce_body_limit(ADMIN_BODY_LIMIT, req, next)
+        }))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            handlers::require_standalone_session,
+        ))
+        .layer(DefaultBodyLimit::max(ADMIN_BODY_LIMIT));
+
+    // Inference / model endpoints: optional client API key enforcement when
+    // CASCADE_STANDALONE=true and CASCADE_API_KEY is configured.
+    let inference_routes = Router::new()
+        .route("/v1/chat/completions", post(handlers::chat_completions))
+        .route("/v1/messages", post(crate::anthropic::messages))
+        .route(
+            "/v1/messages/count_tokens",
+            post(crate::anthropic::count_tokens),
+        )
+        .route("/v1/models", get(handlers::list_models))
+        .route("/v1/models/:id", get(handlers::get_model_by_id))
+        .route("/models", get(handlers::list_models))
+        .route("/model", get(handlers::get_model))
+        .route("/v1/audio/speech", post(handlers::tts))
+        .route("/v1/audio/transcriptions", post(handlers::stt))
+        .route("/v1/realtime", get(crate::realtime::realtime_ws))
+        .route("/v1/audio/diarize", post(handlers::stt_diarize))
+        .route("/v1/embeddings", post(handlers::embeddings))
+        .route("/v1/rerank", post(handlers::rerank))
+        .route("/v1/images/generations", post(handlers::image_generation))
+        .route("/v1/video/generations", post(handlers::video_generation))
+        .route("/v1/rag/extract", post(handlers::rag_extract))
+        .route(
+            "/extraction/v1/chat/completions",
+            post(handlers::extraction_completions),
+        )
+        .route(
+            "/web/extraction/v1/chat/completions",
+            post(handlers::extraction_completions),
+        )
+        .route_layer(middleware::from_fn(|req, next| {
+            enforce_body_limit(INFERENCE_BODY_LIMIT, req, next)
+        }))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            strip_untrusted_billing_headers,
+        ))
+        .route_layer(middleware::from_fn(csrf_guard))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            handlers::require_standalone_api_key,
+        ))
+        .layer(DefaultBodyLimit::max(INFERENCE_BODY_LIMIT));
+
+    // Login endpoints: explicit 2 MiB body limit + per-client rate limiter.
+    let auth_login_routes = Router::new()
+        .route("/web/api/auth/login", post(handlers::auth_login))
+        .route("/api/auth/login", post(handlers::auth_login))
+        .route_layer(middleware::from_fn(|req, next| {
+            enforce_body_limit(LOGIN_BODY_LIMIT, req, next)
+        }))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            login_rate_limit,
+        ))
+        .layer(DefaultBodyLimit::max(LOGIN_BODY_LIMIT));
+
+    // Logout endpoints: CSRF-guarded for cookie-authenticated callers + 64 KiB cap.
+    let auth_logout_routes = Router::new()
+        .route("/web/api/auth/logout", post(handlers::auth_logout))
+        .route("/api/auth/logout", post(handlers::auth_logout))
+        .route_layer(middleware::from_fn(|req, next| {
+            enforce_body_limit(ADMIN_BODY_LIMIT, req, next)
+        }))
+        .route_layer(middleware::from_fn(csrf_guard))
+        .layer(DefaultBodyLimit::max(ADMIN_BODY_LIMIT));
+
+    // Public auth status, health check, and Web UI shell routes (64 KiB cap).
+    let public_routes = Router::new()
+        .route("/web/api/auth/status", get(handlers::auth_status))
+        .route("/api/auth/status", get(handlers::auth_status))
+        .route("/health", get(handlers::health_check))
+        .route("/", get(handlers::dashboard))
+        .route("/web/", get(handlers::dashboard))
+        .route("/web/test-ping.wav", get(handlers::test_audio_wav))
+        .route("/test-ping.wav", get(handlers::test_audio_wav))
+        .route("/web/settings", get(handlers::settings_page))
+        .route("/web/docs/:name", get(handlers::docs_page))
         .route("/settings", get(handlers::settings_redirect))
+        .layer(DefaultBodyLimit::max(ADMIN_BODY_LIMIT));
+
+    Router::new()
+        .merge(admin_routes)
+        .merge(console_read_routes)
+        .merge(inference_routes)
+        .merge(auth_login_routes)
+        .merge(auth_logout_routes)
+        .merge(public_routes)
         .layer(middleware::from_fn_with_state(state.clone(), count_endpoint_hit))
         .with_state(state)
-        .layer(DefaultBodyLimit::disable())
+}
+
+fn json_error(status: StatusCode, body: serde_json::Value) -> Response {
+    let mut resp = Response::new(axum::body::Body::from(body.to_string()));
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp
+}
+
+/// Rejects requests whose `Content-Length` exceeds `max_bytes` with `413 Payload Too Large`
+/// and caps chunked/un-sized bodies so handlers using `Request<Body>` cannot OOM.
+async fn enforce_body_limit(
+    max_bytes: usize,
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    if let Some(len) = req
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    {
+        if len > max_bytes {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                serde_json::json!({
+                    "error": {
+                        "message": format!("Request body exceeds {} byte limit", max_bytes),
+                        "type": "payload_too_large",
+                        "code": 413
+                    }
+                }),
+            );
+        }
+    }
+    let limited = req.map(|body| {
+        axum::body::Body::new(Limited::new(body, max_bytes.saturating_add(1024)))
+    });
+    next.run(limited).await
+}
+
+/// Enforces `auth::verify_csrf_origin` on cookie-authenticated state-changing requests
+/// and `/v1/realtime` WebSocket handshakes.
+async fn csrf_guard(req: axum::extract::Request, next: middleware::Next) -> Response {
+    let cookie_authed = auth::AdminSessionStore::extract_cookie(req.headers()).is_some();
+    let is_mutating = !matches!(
+        *req.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    );
+    let is_ws_handshake = req.uri().path() == "/v1/realtime";
+
+    if cookie_authed && (is_mutating || is_ws_handshake) && !auth::verify_csrf_origin(req.headers()) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error": "csrf origin check failed"}),
+        );
+    }
+    next.run(req).await
+}
+
+/// Binds the per-client IP rate-limit bucket around `handlers::auth_login`.
+async fn login_rate_limit(
+    State(state): State<Arc<GatewayState>>,
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
+    let client_key = auth::extract_client_ip(req.headers(), peer);
+    if !state.admin_sessions.check_rate_limit_for(&client_key) {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            serde_json::json!({"error": "Too many failed login attempts, please wait a minute"}),
+        );
+    }
+    auth::scope_login_client(client_key, next.run(req)).await
+}
+
+/// Strips caller-spoofed billing/tenant headers in standalone mode or when
+/// `KNOWLEDGE_PROXY_SECRET` is configured without a valid `x-knowledge-proxy-secret`.
+async fn strip_untrusted_billing_headers(
+    State(state): State<Arc<GatewayState>>,
+    mut req: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    let trusted = if state.config.standalone {
+        false
+    } else if let Some(expected) = state
+        .config
+        .proxy_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        req.headers()
+            .get("x-knowledge-proxy-secret")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| auth::ct_eq(v.as_bytes(), expected.as_bytes()))
+    } else {
+        true
+    };
+
+    if !trusted {
+        let headers = req.headers_mut();
+        headers.remove("x-billing-tenant");
+        headers.remove("x-billing-plan");
+        headers.remove("x-billing-metered");
+        headers.remove("x-knowledge-user-tenant");
+    }
+
+    next.run(req).await
 }
 
 /// Counts one hit per request on the endpoints listed in
 /// `MetricsRegistry::endpoint_path_labels`, for the overview's per-endpoint chart.
 async fn count_endpoint_hit(
-    axum::extract::State(state): axum::extract::State<Arc<GatewayState>>,
+    State(state): State<Arc<GatewayState>>,
     req: axum::extract::Request,
     next: middleware::Next,
-) -> axum::response::Response {
+) -> Response {
     if let Some(label) = cascade_features::MetricsRegistry::endpoint_path_label(req.uri().path()) {
         state.metrics.record_request(label);
     }

@@ -191,7 +191,7 @@ pub async fn proxy(
 
     // Collect the body first: axum and reqwest have distinct body types, and
     // these payloads are small control-plane JSON.
-    let bytes = match axum::body::to_bytes(body, 2 * 1024 * 1024).await {
+    let bytes = match axum::body::to_bytes(body, 64 * 1024).await {
         Ok(b) => b,
         Err(e) => {
             return json(
@@ -238,6 +238,9 @@ pub async fn reachable(state: &Arc<GatewayState>, base: &str) -> bool {
         .get(format!("{}/api/v1/health", base.trim_end_matches('/')));
     if let Some(key) = &state.config.provisioner_api_key {
         req = req.header("x-api-key", key);
+    }
+    if let Some(secret) = &state.config.proxy_secret {
+        req = req.header("x-knowledge-proxy-secret", secret);
     }
     matches!(
         req.timeout(std::time::Duration::from_secs(5)).send().await,

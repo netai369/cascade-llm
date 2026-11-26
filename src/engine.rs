@@ -77,7 +77,7 @@ pub async fn proxy(
         builder = builder.header("content-type", ct.clone());
     }
 
-    let bytes = match axum::body::to_bytes(body, 256 * 1024).await {
+    let bytes = match axum::body::to_bytes(body, 64 * 1024).await {
         Ok(b) => b,
         Err(e) => {
             return json(

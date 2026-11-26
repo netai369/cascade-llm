@@ -72,8 +72,114 @@ fn mask(key: &str) -> String {
     format!("***{tail}")
 }
 
+/// Parses the first hop of `X-Forwarded-Proto` (`"https"` or `"http"`).
+pub fn parse_forwarded_proto(headers: &HeaderMap) -> Option<&'static str> {
+    let raw = headers.get("x-forwarded-proto")?.to_str().ok()?;
+    let first = raw.split(',').next()?.trim();
+    if first.eq_ignore_ascii_case("https") {
+        Some("https")
+    } else if first.eq_ignore_ascii_case("http") {
+        Some("http")
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when the first hop of `X-Forwarded-Proto` is `https`.
+pub fn request_is_https(headers: &HeaderMap) -> bool {
+    parse_forwarded_proto(headers) == Some("https")
+}
+
+/// Validates and extracts a single `host[:port]` value from `X-Forwarded-Host` or `Host`,
+/// rejecting shell metacharacters, paths, whitespace, or control bytes.
+pub fn sanitize_host(raw: &str) -> Option<String> {
+    let first = raw.split(',').next()?.trim().trim_end_matches('/');
+    if first.is_empty() || first.len() > 253 {
+        return None;
+    }
+
+    if let Some(after_open) = first.strip_prefix('[') {
+        let (addr, rest) = after_open.split_once(']')?;
+        if addr.is_empty()
+            || !addr
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return None;
+        }
+        if !rest.is_empty() {
+            let port_str = rest.strip_prefix(':')?;
+            let port: u16 = port_str.parse().ok()?;
+            if port == 0 || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        return Some(first.to_string());
+    }
+
+    let (host, port_opt) = match first.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (first, None),
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+    if let Some(port_str) = port_opt {
+        let port: u16 = port_str.parse().ok()?;
+        if port == 0 || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    Some(first.to_string())
+}
+
+/// Returns `true` when `KNOWLEDGE_PROXY_SECRET` is configured and matches `x-knowledge-proxy-secret`.
+fn proxy_secret_verified(state: &GatewayState, headers: &HeaderMap) -> bool {
+    let Some(expected) = state
+        .config
+        .proxy_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    headers
+        .get("x-knowledge-proxy-secret")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| crate::auth::ct_eq(v.as_bytes(), expected.as_bytes()))
+}
+
+fn check_proxy_secret(state: &GatewayState, headers: &HeaderMap) -> Option<Response> {
+    let has_secret = state
+        .config
+        .proxy_secret
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if has_secret && !proxy_secret_verified(state, headers) {
+        return Some(err(StatusCode::FORBIDDEN, "missing or invalid proxy secret"));
+    }
+    None
+}
+
+/// Validates a billing key id strictly against `^[A-Za-z0-9_-]+$`.
+pub fn is_valid_key_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// The URL an external client should use. Explicit configuration wins; then
-/// the headers Caddy sets for this very request; only then a local fallback.
+/// the validated headers Caddy sets for this request; only then a local fallback.
 fn public_base(state: &GatewayState, headers: &HeaderMap) -> String {
     if let Some(url) = state
         .config
@@ -87,13 +193,21 @@ fn public_base(state: &GatewayState, headers: &HeaderMap) -> String {
     let domain = std::env::var("DOMAIN").unwrap_or_default();
     let domain = domain.trim();
     if !domain.is_empty() && domain != "localhost" && !domain.starts_with("127.") {
-        return format!("https://{}", domain);
+        if let Some(clean_domain) = sanitize_host(domain) {
+            return format!("https://{}", clean_domain);
+        }
     }
     let host = headers
         .get("x-forwarded-host")
-        .or_else(|| headers.get(axum::http::header::HOST))
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost");
+        .and_then(sanitize_host)
+        .or_else(|| {
+            headers
+                .get(axum::http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .and_then(sanitize_host)
+        })
+        .unwrap_or_else(|| "localhost".to_string());
     let default_proto = if state.config.standalone
         || host.starts_with("localhost")
         || host.starts_with("127.")
@@ -103,11 +217,8 @@ fn public_base(state: &GatewayState, headers: &HeaderMap) -> String {
     } else {
         "https"
     };
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or(default_proto);
-    format!("{}://{}", proto, host.trim_end_matches('/'))
+    let proto = parse_forwarded_proto(headers).unwrap_or(default_proto);
+    format!("{}://{}", proto, host)
 }
 
 fn endpoint_catalog() -> Value {
@@ -138,14 +249,23 @@ pub async fn access_info(
 ) -> Response {
     let base = public_base(&state, &headers);
     let service_key = state.config.service_api_key.clone();
-    let identity = headers
-        .get("x-knowledge-user-id")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let email = headers
-        .get("x-knowledge-user-email")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let trusted_identity = proxy_secret_verified(&state, &headers);
+    let identity = if trusted_identity {
+        headers
+            .get("x-knowledge-user-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+    } else {
+        ""
+    };
+    let email = if trusted_identity {
+        headers
+            .get("x-knowledge-user-email")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+    } else {
+        ""
+    };
 
     if state.config.standalone {
         let header_hint = if service_key.is_some() {
@@ -259,9 +379,21 @@ fn upstream_request(
 ) -> Option<reqwest::RequestBuilder> {
     let base = billing_url(state)?;
     let mut req = state.http_client.request(method, format!("{}{}", base, path));
-    for name in IDENTITY_HEADERS {
-        if let Some(value) = headers.get(name) {
-            req = req.header(name, value);
+    // Forward caller identity headers ONLY when verified via KNOWLEDGE_PROXY_SECRET.
+    if proxy_secret_verified(state, headers) {
+        if let Some(secret) = state
+            .config
+            .proxy_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req = req.header("x-knowledge-proxy-secret", secret);
+        }
+        for name in IDENTITY_HEADERS {
+            if let Some(value) = headers.get(name) {
+                req = req.header(name, value);
+            }
         }
     }
     Some(req)
@@ -290,6 +422,9 @@ pub async fn list_keys(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
 ) -> Response {
+    if let Some(resp) = check_proxy_secret(&state, &headers) {
+        return resp;
+    }
     let Some(req) = upstream_request(&state, &headers, reqwest::Method::GET, "/billing/api/keys")
     else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "billing integration disabled (BILLING_URL empty)");
@@ -305,6 +440,9 @@ pub async fn create_key(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    if let Some(resp) = check_proxy_secret(&state, &headers) {
+        return resp;
+    }
     let Some(req) = upstream_request(&state, &headers, reqwest::Method::POST, "/billing/api/keys")
     else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "billing integration disabled (BILLING_URL empty)");
@@ -325,23 +463,71 @@ pub async fn delete_key(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    // Billing ids are opaque but plain (`k_<hex>`); percent-encode anything
-    // outside the unreserved set so a hostile id cannot reshape the URL.
-    let encoded: String = id
-        .bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            other => format!("%{:02X}", other),
-        })
-        .collect();
-    let path = format!("/billing/api/keys/{}", encoded);
+    if let Some(resp) = check_proxy_secret(&state, &headers) {
+        return resp;
+    }
+    if !is_valid_key_id(&id) {
+        return err(StatusCode::BAD_REQUEST, "invalid key id");
+    }
+    let path = format!("/billing/api/keys/{}", id);
     let Some(req) = upstream_request(&state, &headers, reqwest::Method::DELETE, &path) else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "billing integration disabled (BILLING_URL empty)");
     };
     match req.send().await {
         Ok(resp) => relay(resp).await,
         Err(e) => billing_error(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_host_rejects_shell_injection_and_paths() {
+        assert_eq!(sanitize_host("example.com"), Some("example.com".to_string()));
+        assert_eq!(
+            sanitize_host("api.example.com:8443"),
+            Some("api.example.com:8443".to_string())
+        );
+        assert_eq!(sanitize_host("[::1]:3000"), Some("[::1]:3000".to_string()));
+        assert_eq!(
+            sanitize_host("first.example.com, proxy.internal"),
+            Some("first.example.com".to_string())
+        );
+        assert_eq!(sanitize_host("evil.com\nexport FOO=bar"), None);
+        assert_eq!(sanitize_host("evil.com;rm -rf /"), None);
+        assert_eq!(sanitize_host("evil.com$(id)"), None);
+        assert_eq!(sanitize_host("evil.com/path"), None);
+        assert_eq!(sanitize_host("evil.com:0"), None);
+        assert_eq!(sanitize_host(".."), None);
+        assert_eq!(sanitize_host(""), None);
+    }
+
+    #[test]
+    fn parse_forwarded_proto_uses_first_hop_only() {
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-proto", "https, http".parse().unwrap());
+        assert_eq!(parse_forwarded_proto(&h), Some("https"));
+        assert!(request_is_https(&h));
+
+        h.insert("x-forwarded-proto", "http, https".parse().unwrap());
+        assert_eq!(parse_forwarded_proto(&h), Some("http"));
+        assert!(!request_is_https(&h));
+
+        h.insert("x-forwarded-proto", "https; evil=1".parse().unwrap());
+        assert_eq!(parse_forwarded_proto(&h), None);
+        assert!(!request_is_https(&h));
+    }
+
+    #[test]
+    fn valid_key_id_matches_strict_slug() {
+        assert!(is_valid_key_id("k_0123abcd-EF"));
+        assert!(!is_valid_key_id(""));
+        assert!(!is_valid_key_id("."));
+        assert!(!is_valid_key_id(".."));
+        assert!(!is_valid_key_id("%2e%2e"));
+        assert!(!is_valid_key_id("k_1/../../admin"));
+        assert!(!is_valid_key_id("k_1?x=1"));
     }
 }

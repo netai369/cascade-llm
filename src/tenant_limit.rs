@@ -10,11 +10,9 @@
 //! unknown or absent plans use `CASCADE_TENANT_MAX_CONCURRENCY`.
 //! A limit of 0 disables gating for that tenant.
 //!
-//! When a tenant is at its limit, the request waits up to
-//! `CASCADE_TENANT_QUEUE_WAIT_SECS` for a permit, then receives HTTP 429 with an
-//! OpenAI-style error body and a `Retry-After` header. The permit is held for
-//! the whole response body and released when the body ends or is dropped
-//! (client disconnect).
+//! In `standalone` mode or when `KNOWLEDGE_PROXY_SECRET` is configured without
+//! a matching `x-knowledge-proxy-secret` header, client-supplied billing/tenant
+//! headers are ignored so callers cannot spoof tenants or switch plans.
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -33,6 +31,8 @@ pub struct TenantLimitConfig {
     pub default_max: usize,
     pub by_plan: HashMap<String, usize>,
     pub queue_wait: Duration,
+    pub standalone: bool,
+    pub proxy_secret: Option<String>,
 }
 
 impl Default for TenantLimitConfig {
@@ -41,6 +41,8 @@ impl Default for TenantLimitConfig {
             default_max: 0,
             by_plan: HashMap::new(),
             queue_wait: Duration::from_secs(30),
+            standalone: false,
+            proxy_secret: None,
         }
     }
 }
@@ -59,10 +61,19 @@ impl TenantLimitConfig {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(Duration::from_secs)
             .unwrap_or(Duration::from_secs(30));
+        let standalone = std::env::var("CASCADE_STANDALONE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+        let proxy_secret = std::env::var("KNOWLEDGE_PROXY_SECRET")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Self {
             default_max,
             by_plan,
             queue_wait,
+            standalone,
+            proxy_secret,
         }
     }
 }
@@ -105,7 +116,8 @@ pub struct Rejected {
 
 #[derive(Debug)]
 struct Bucket {
-    limit: usize,
+    target_limit: usize,
+    debt: usize,
     sem: Arc<Semaphore>,
 }
 
@@ -123,15 +135,38 @@ impl TenantLimiter {
         }
     }
 
+    /// Returns `true` when proxy-asserted billing/tenant headers may be trusted.
+    fn headers_trusted(&self, headers: &HeaderMap) -> bool {
+        if self.cfg.standalone {
+            return false;
+        }
+        if let Some(expected) = self
+            .cfg
+            .proxy_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return headers
+                .get("x-knowledge-proxy-secret")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| crate::auth::ct_eq(v.as_bytes(), expected.as_bytes()));
+        }
+        true
+    }
+
     /// Effective limit for a plan (0 = unlimited).
     pub fn limit_for(&self, plan: Option<&str>) -> usize {
         plan.and_then(|p| self.cfg.by_plan.get(p).copied())
             .unwrap_or(self.cfg.default_max)
     }
 
-    /// `Ok(None)` = not gated (disabled, or no tenant). `Ok(Some(permit))` =
+    /// `Ok(None)` = not gated (disabled, or no trusted tenant). `Ok(Some(permit))` =
     /// admitted; hold the permit for the life of the response body.
     pub async fn acquire(&self, headers: &HeaderMap) -> Result<Option<OwnedSemaphorePermit>, Rejected> {
+        if !self.headers_trusted(headers) {
+            return Ok(None);
+        }
         let Some(tenant) = tenant_of(headers) else {
             return Ok(None);
         };
@@ -139,52 +174,95 @@ impl TenantLimiter {
         if limit == 0 {
             return Ok(None);
         }
-        let sem = self.bucket(&tenant, limit);
-        match tokio::time::timeout(self.cfg.queue_wait, sem.acquire_owned()).await {
-            Ok(Ok(permit)) => Ok(Some(permit)),
-            Ok(Err(_)) => Ok(None),
-            Err(_) => Err(Rejected {
-                retry_after_secs: self.cfg.queue_wait.as_secs().max(1),
-            }),
+
+        let deadline = tokio::time::Instant::now() + self.cfg.queue_wait;
+        loop {
+            let sem = self.bucket(&tenant, limit);
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, sem.clone().acquire_owned()).await {
+                Ok(Ok(permit)) => {
+                    if self.retire_if_debt(&tenant, &sem) {
+                        permit.forget();
+                        continue;
+                    }
+                    return Ok(Some(permit));
+                }
+                Ok(Err(_)) => return Ok(None),
+                Err(_) => {
+                    return Err(Rejected {
+                        retry_after_secs: self.cfg.queue_wait.as_secs().max(1),
+                    })
+                }
+            }
         }
     }
 
+    /// Adjusts the single persistent `Arc<Semaphore>` for `tenant` without
+    /// discarding in-flight permits when `X-Billing-Plan` changes.
     fn bucket(&self, tenant: &str, limit: usize) -> Arc<Semaphore> {
         let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() >= PRUNE_AT {
             // A semaphore referenced only by the map has no permits out and no waiters.
             map.retain(|_, b| Arc::strong_count(&b.sem) > 1);
         }
-        if let Some(b) = map.get(tenant) {
-            if b.limit == limit {
-                return b.sem.clone();
+        if let Some(b) = map.get_mut(tenant) {
+            if limit > b.target_limit {
+                let inc = limit - b.target_limit;
+                let cancel = inc.min(b.debt);
+                b.debt -= cancel;
+                let add = inc - cancel;
+                if add > 0 {
+                    b.sem.add_permits(add);
+                }
+                b.target_limit = limit;
+            } else if limit < b.target_limit {
+                b.debt += b.target_limit - limit;
+                b.target_limit = limit;
             }
+            if b.debt > 0 {
+                let forgotten = b.sem.forget_permits(b.debt);
+                b.debt -= forgotten;
+            }
+            return b.sem.clone();
         }
-        // Limit changed (plan switch): new permits use the new capacity; permits
-        // already out on the old semaphore finish there.
         let sem = Arc::new(Semaphore::new(limit));
         map.insert(
             tenant.to_string(),
             Bucket {
-                limit,
+                target_limit: limit,
+                debt: 0,
                 sem: sem.clone(),
             },
         );
         sem
     }
 
+    fn retire_if_debt(&self, tenant: &str, sem: &Arc<Semaphore>) -> bool {
+        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = map.get_mut(tenant) {
+            if Arc::ptr_eq(&b.sem, sem) && b.debt > 0 {
+                b.debt -= 1;
+                return true;
+            }
+        }
+        false
+    }
+
     #[cfg(test)]
     fn available(&self, tenant: &str) -> Option<usize> {
-        self.buckets
-            .lock()
-            .unwrap()
-            .get(tenant)
-            .map(|b| b.sem.available_permits())
+        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        map.get_mut(tenant).map(|b| {
+            if b.debt > 0 {
+                let forgotten = b.sem.forget_permits(b.debt);
+                b.debt -= forgotten;
+            }
+            b.sem.available_permits().saturating_sub(b.debt)
+        })
     }
 
     #[cfg(test)]
     fn bucket_count(&self) -> usize {
-        self.buckets.lock().unwrap().len()
+        self.buckets.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -251,6 +329,8 @@ mod tests {
             default_max,
             by_plan: HashMap::new(),
             queue_wait: Duration::from_millis(wait_ms),
+            standalone: false,
+            proxy_secret: None,
         }
     }
 
@@ -360,6 +440,8 @@ mod tests {
             default_max: 2,
             by_plan,
             queue_wait: Duration::from_millis(20),
+            standalone: false,
+            proxy_secret: None,
         });
         let s = hdrs(Some("small"), Some("Starter"));
         let _p = lim.acquire(&s).await.unwrap().unwrap();
@@ -378,6 +460,83 @@ mod tests {
         let _u1 = lim.acquire(&u).await.unwrap().unwrap();
         let _u2 = lim.acquire(&u).await.unwrap().unwrap();
         assert!(lim.acquire(&u).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn alternating_plans_do_not_reset_in_flight_concurrency() {
+        let mut by_plan = HashMap::new();
+        by_plan.insert("starter".to_string(), 1);
+        by_plan.insert("enterprise".to_string(), 2);
+        let lim = TenantLimiter::new(TenantLimitConfig {
+            default_max: 1,
+            by_plan,
+            queue_wait: Duration::from_millis(20),
+            standalone: false,
+            proxy_secret: None,
+        });
+
+        let ent = hdrs(Some("acme"), Some("enterprise"));
+        let sta = hdrs(Some("acme"), Some("starter"));
+
+        let p1 = lim.acquire(&ent).await.unwrap().unwrap();
+        let p2 = lim.acquire(&ent).await.unwrap().unwrap();
+        // 2 permits in flight; switching to starter (limit=1) must NOT grant a new permit.
+        assert!(lim.acquire(&sta).await.is_err());
+        // Switching back to enterprise (limit=2) while both permits are still held must also reject.
+        assert!(lim.acquire(&ent).await.is_err());
+
+        // Drop 1 permit: still 1 in flight, so starter (limit=1) must still reject!
+        drop(p1);
+        assert!(lim.acquire(&sta).await.is_err());
+
+        // Drop 2nd permit: 0 in flight, starter (limit=1) now admits 1 and rejects 2nd.
+        drop(p2);
+        let p3 = lim.acquire(&sta).await.unwrap().unwrap();
+        assert!(lim.acquire(&sta).await.is_err());
+        // Switching to enterprise while p3 is held allows only 1 more (total 2), then rejects.
+        let p4 = lim.acquire(&ent).await.unwrap().unwrap();
+        assert!(lim.acquire(&ent).await.is_err());
+        drop(p3);
+        drop(p4);
+        assert_eq!(lim.available("acme"), Some(2));
+    }
+
+    #[tokio::test]
+    async fn standalone_and_unverified_proxy_secret_ignore_client_headers() {
+        let lim_standalone = TenantLimiter::new(TenantLimitConfig {
+            default_max: 1,
+            by_plan: HashMap::new(),
+            queue_wait: Duration::from_millis(20),
+            standalone: true,
+            proxy_secret: None,
+        });
+        assert!(lim_standalone
+            .acquire(&hdrs(Some("acme"), None))
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(lim_standalone.bucket_count(), 0);
+
+        let lim_secret = TenantLimiter::new(TenantLimitConfig {
+            default_max: 1,
+            by_plan: HashMap::new(),
+            queue_wait: Duration::from_millis(20),
+            standalone: false,
+            proxy_secret: Some("top-secret".to_string()),
+        });
+        // Without matching x-knowledge-proxy-secret, tenant header is ignored.
+        assert!(lim_secret
+            .acquire(&hdrs(Some("acme"), None))
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(lim_secret.bucket_count(), 0);
+
+        // With matching secret, tenant limit is enforced.
+        let mut trusted = hdrs(Some("acme"), None);
+        trusted.insert("x-knowledge-proxy-secret", HeaderValue::from_static("top-secret"));
+        let _p = lim_secret.acquire(&trusted).await.unwrap().unwrap();
+        assert!(lim_secret.acquire(&trusted).await.is_err());
     }
 
     #[test]

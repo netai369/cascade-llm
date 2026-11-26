@@ -1,16 +1,27 @@
 //! Standalone authentication helpers: pure-Rust RFC 1321 MD5 digest,
-//! constant-time equality, and in-memory admin session cookies.
+//! constant-time equality, bounded in-memory admin sessions, per-client
+//! login rate limiting, and CSRF origin verification.
 
 use axum::http::HeaderMap;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use lru::LruCache;
+use std::future::Future;
+use std::io::Read;
+use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroUsize;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 pub const SESSION_COOKIE_NAME: &str = "cascade_admin_session";
 
+const MAX_SESSIONS: usize = 1024;
+const MAX_RATE_LIMIT_CLIENTS: usize = 4096;
 const RATE_LIMIT_MAX_FAILURES: usize = 20;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+
+tokio::task_local! {
+    static LOGIN_CLIENT_KEY: String;
+}
 
 const MD5_SHIFTS: [u32; 64] = [
     7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
@@ -93,15 +104,16 @@ pub fn normalize_md5_hex(raw: &str) -> Option<String> {
 }
 
 /// Constant-time slice equality check for secrets and digests.
+/// Unequal lengths never early-return before completing the comparison loop.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    let max_len = a.len().max(b.len());
+    let mut diff = u8::from(a.len() != b.len());
+    for i in 0..max_len {
+        let xa = a.get(i).copied().unwrap_or(0);
+        let yb = b.get(i).copied().unwrap_or(0);
+        diff |= xa ^ yb;
     }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 #[derive(Debug, Clone)]
@@ -110,11 +122,59 @@ struct SessionEntry {
     expires_at: Instant,
 }
 
-/// Thread-safe in-memory session store and failed-login rate limiter for standalone admin auth.
+/// Per-client failed-login rate limiter backed by a bounded LRU cache.
+#[derive(Debug)]
+pub struct LoginRateLimiter {
+    buckets: Mutex<LruCache<String, Vec<Instant>>>,
+}
+
+impl Default for LoginRateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LoginRateLimiter {
+    pub fn new() -> Self {
+        let cap = NonZeroUsize::new(MAX_RATE_LIMIT_CLIENTS).expect("non-zero rate limit cap");
+        Self {
+            buckets: Mutex::new(LruCache::new(cap)),
+        }
+    }
+
+    /// Returns `true` if `client_key` is within the allowed failure budget.
+    pub fn check(&self, client_key: &str) -> bool {
+        let now = Instant::now();
+        let mut cache = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(failures) = cache.get_mut(client_key) else {
+            return true;
+        };
+        failures.retain(|t| now.saturating_duration_since(*t) < RATE_LIMIT_WINDOW);
+        if failures.is_empty() {
+            cache.pop(client_key);
+            return true;
+        }
+        failures.len() < RATE_LIMIT_MAX_FAILURES
+    }
+
+    /// Records a failed login attempt for `client_key`.
+    pub fn record_failure(&self, client_key: &str) {
+        let now = Instant::now();
+        let mut cache = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(failures) = cache.get_mut(client_key) {
+            failures.retain(|t| now.saturating_duration_since(*t) < RATE_LIMIT_WINDOW);
+            failures.push(now);
+        } else {
+            cache.put(client_key.to_string(), vec![now]);
+        }
+    }
+}
+
+/// Thread-safe, bounded in-memory session store and per-client failed-login rate limiter.
 #[derive(Debug)]
 pub struct AdminSessionStore {
-    sessions: RwLock<HashMap<String, SessionEntry>>,
-    failures: Mutex<Vec<Instant>>,
+    sessions: Mutex<LruCache<String, SessionEntry>>,
+    limiter: LoginRateLimiter,
 }
 
 impl Default for AdminSessionStore {
@@ -125,26 +185,43 @@ impl Default for AdminSessionStore {
 
 impl AdminSessionStore {
     pub fn new() -> Self {
+        let cap = NonZeroUsize::new(MAX_SESSIONS).expect("non-zero session cap");
         Self {
-            sessions: RwLock::new(HashMap::new()),
-            failures: Mutex::new(Vec::new()),
+            sessions: Mutex::new(LruCache::new(cap)),
+            limiter: LoginRateLimiter::new(),
         }
     }
 
-    /// Creates a new random session token valid for `ttl` and prunes expired sessions.
-    pub fn create(&self, username: &str, ttl: Duration) -> String {
-        let token = generate_session_token();
+    /// Creates a new CSPRNG session token valid for `ttl`, failing closed if the OS RNG fails.
+    pub fn try_create(&self, username: &str, ttl: Duration) -> Result<String, std::io::Error> {
+        let token = generate_session_token()?;
         let now = Instant::now();
-        let mut map = self.sessions.write().unwrap();
-        map.retain(|_, v| v.expires_at > now);
-        map.insert(
+        let mut cache = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= MAX_SESSIONS {
+            let expired: Vec<String> = cache
+                .iter()
+                .filter(|(_, v)| v.expires_at <= now)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in expired {
+                cache.pop(&k);
+            }
+        }
+        cache.put(
             token.clone(),
             SessionEntry {
                 username: username.to_string(),
                 expires_at: now + ttl,
             },
         );
-        token
+        Ok(token)
+    }
+
+    /// Creates a new CSPRNG session token valid for `ttl`.
+    /// Panics rather than issuing a predictable token if the OS CSPRNG is unavailable.
+    pub fn create(&self, username: &str, ttl: Duration) -> String {
+        self.try_create(username, ttl)
+            .expect("OS CSPRNG (/dev/urandom) unavailable; refusing predictable session token")
     }
 
     /// Returns the authenticated username if `token` exists and has not expired.
@@ -153,23 +230,15 @@ impl AdminSessionStore {
             return None;
         }
         let now = Instant::now();
-        {
-            let map = self.sessions.read().unwrap();
-            if let Some(entry) = map.get(token) {
-                if entry.expires_at > now {
-                    return Some(entry.username.clone());
-                }
-            } else {
-                return None;
-            }
-        }
-        let mut map = self.sessions.write().unwrap();
-        if let Some(entry) = map.get(token) {
+        let mut cache = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(token) {
             if entry.expires_at > now {
                 return Some(entry.username.clone());
             }
+        } else {
+            return None;
         }
-        map.remove(token);
+        cache.pop(token);
         None
     }
 
@@ -182,7 +251,10 @@ impl AdminSessionStore {
     /// Revokes a session token immediately.
     pub fn revoke(&self, token: &str) {
         if !token.is_empty() {
-            self.sessions.write().unwrap().remove(token);
+            self.sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop(token);
         }
     }
 
@@ -207,20 +279,190 @@ impl AdminSessionStore {
         None
     }
 
-    /// Returns `true` if login attempts are within the allowed rate limit window.
+    /// Returns `true` if the current login client (or `"global"` outside a request scope)
+    /// is within the allowed failure budget.
     pub fn check_rate_limit(&self) -> bool {
-        let now = Instant::now();
-        let mut failures = self.failures.lock().unwrap();
-        failures.retain(|t| now.saturating_duration_since(*t) < RATE_LIMIT_WINDOW);
-        failures.len() < RATE_LIMIT_MAX_FAILURES
+        let key = LOGIN_CLIENT_KEY
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| "global".to_string());
+        self.limiter.check(&key)
     }
 
-    /// Records a failed login attempt for rate-limiting purposes.
+    /// Records a failed login attempt for the current login client (or `"global"`).
     pub fn record_failure(&self) {
-        let now = Instant::now();
-        let mut failures = self.failures.lock().unwrap();
-        failures.retain(|t| now.saturating_duration_since(*t) < RATE_LIMIT_WINDOW);
-        failures.push(now);
+        let key = LOGIN_CLIENT_KEY
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| "global".to_string());
+        self.limiter.record_failure(&key);
+    }
+
+    /// Per-client rate-limit check for explicit client identifiers (e.g. client IP).
+    pub fn check_rate_limit_for(&self, client_key: &str) -> bool {
+        self.limiter.check(client_key)
+    }
+
+    /// Per-client failure recorder for explicit client identifiers (e.g. client IP).
+    pub fn record_failure_for(&self, client_key: &str) {
+        self.limiter.record_failure(client_key);
+    }
+
+    #[cfg(test)]
+    fn session_count(&self) -> usize {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+/// Runs `fut` with `client_key` bound as the task-local login rate-limit bucket.
+pub async fn scope_login_client<F, T>(client_key: String, fut: F) -> T
+where
+    F: Future<Output = T>,
+{
+    LOGIN_CLIENT_KEY.scope(client_key, fut).await
+}
+
+/// Extracts a stable per-client key for login rate limiting.
+///
+/// When `ConnectInfo` provides a public peer IP, it is used directly so clients
+/// cannot spoof `X-Forwarded-For` to evade rate limits. When the peer is
+/// loopback/private (or `ConnectInfo` is unavailable behind a reverse proxy),
+/// a valid `X-Real-IP` or first-hop `X-Forwarded-For` IP is used if present.
+pub fn extract_client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+    let is_trusted_proxy = match peer {
+        Some(addr) => is_loopback_or_private(addr.ip()),
+        None => true,
+    };
+
+    if is_trusted_proxy {
+        if let Some(ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return ip.to_string();
+        }
+        if let Some(ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return ip.to_string();
+        }
+    }
+
+    peer.map(|a| a.ip().to_string())
+        .unwrap_or_else(|| "direct".to_string())
+}
+
+fn is_loopback_or_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_loopback() || v4.is_private() || v4.is_link_local()
+                })
+        }
+    }
+}
+
+/// Verifies browser same-origin headers (`Sec-Fetch-Site` / `Origin` vs `Host`)
+/// to protect cookie-authenticated endpoints against CSRF.
+///
+/// Skips verification when:
+/// - `x-cascade-admin-key` or `Authorization: Bearer ...` is used (custom headers
+///   require CORS preflight and are not CSRF-able from simple browser requests);
+/// - both `Origin` and `Sec-Fetch-Site` are absent (non-browser CLI/curl).
+pub fn verify_csrf_origin(headers: &HeaderMap) -> bool {
+    let has_admin_key = headers
+        .get("x-cascade-admin-key")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.trim().is_empty());
+    let has_bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|v| v.len() > 7 && v[..7].eq_ignore_ascii_case("bearer "));
+    if has_admin_key || has_bearer {
+        return true;
+    }
+
+    let sec_fetch_site = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let origin = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if sec_fetch_site.is_none() && origin.is_none() {
+        return true;
+    }
+
+    if let Some(ref sfs) = sec_fetch_site {
+        if sfs != "same-origin" && sfs != "none" {
+            return false;
+        }
+    }
+
+    let Some(origin_raw) = origin else {
+        return true;
+    };
+
+    let Some((origin_scheme, origin_host)) = parse_origin(origin_raw) else {
+        return false;
+    };
+
+    if let Some(proto) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(',').next())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        if origin_scheme != proto {
+            return false;
+        }
+    }
+
+    let Some(host_raw) = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+
+    canonical_authority(&origin_scheme, &origin_host)
+        == canonical_authority(&origin_scheme, &host_raw.to_ascii_lowercase())
+}
+
+fn parse_origin(raw: &str) -> Option<(String, String)> {
+    if raw.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    let (scheme_raw, rest) = raw.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    if rest.is_empty() || rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') {
+        return None;
+    }
+    Some((scheme, rest.to_ascii_lowercase()))
+}
+
+fn canonical_authority(scheme: &str, authority: &str) -> String {
+    match scheme {
+        "http" => authority.strip_suffix(":80").unwrap_or(authority).to_string(),
+        "https" => authority.strip_suffix(":443").unwrap_or(authority).to_string(),
+        _ => authority.to_string(),
     }
 }
 
@@ -254,28 +496,17 @@ pub fn clear_cookie_header(secure: bool) -> String {
     }
 }
 
-fn generate_session_token() -> String {
-    let mut bytes = [0u8; 32];
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        if file.read_exact(&mut bytes).is_ok() {
-            return hex_encode(&bytes);
-        }
-    }
+/// Generates a 256-bit hex session token from the OS CSPRNG (`/dev/urandom`).
+/// Fails closed with an error if the CSPRNG is unavailable or returns short reads.
+pub fn generate_session_token() -> Result<String, std::io::Error> {
+    generate_session_token_from(Path::new("/dev/urandom"))
+}
 
-    // Fallback when `/dev/urandom` is unavailable (non-Unix environments).
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id() as u64;
-    let seed_a = format!("cascade:{}:{}:{}", nanos, pid, seq);
-    let seed_b = format!("session:{}:{}:{}", seq, nanos, pid);
-    let digest_a = md5_hex(seed_a.as_bytes());
-    let digest_b = md5_hex(seed_b.as_bytes());
-    format!("{}{}", digest_a, digest_b)
+pub(crate) fn generate_session_token_from(path: &Path) -> Result<String, std::io::Error> {
+    let mut bytes = [0u8; 32];
+    let mut file = std::fs::File::open(path)?;
+    file.read_exact(&mut bytes)?;
+    Ok(hex_encode(&bytes))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -320,10 +551,29 @@ mod tests {
     }
 
     #[test]
-    fn ct_eq_checks_exact_bytes() {
+    fn ct_eq_checks_exact_bytes_and_unequal_lengths() {
         assert!(ct_eq(b"secret", b"secret"));
+        assert!(ct_eq(b"", b""));
         assert!(!ct_eq(b"secret", b"secrex"));
         assert!(!ct_eq(b"secret", b"secrets"));
+        assert!(!ct_eq(b"secrets", b"secret"));
+        assert!(!ct_eq(b"", b"a"));
+        assert!(!ct_eq(b"a", b""));
+    }
+
+    #[test]
+    fn generate_session_token_fails_closed_when_rng_unavailable() {
+        let missing = Path::new("/nonexistent/cascade-urandom-test-device");
+        assert!(generate_session_token_from(missing).is_err());
+
+        let short_file = std::env::temp_dir().join(format!("cascade-short-rng-{}", std::process::id()));
+        std::fs::write(&short_file, [1u8; 8]).unwrap();
+        let res = generate_session_token_from(&short_file);
+        let _ = std::fs::remove_file(&short_file);
+        assert!(res.is_err());
+
+        let token = generate_session_token().unwrap();
+        assert_eq!(token.len(), 64);
     }
 
     #[test]
@@ -347,5 +597,77 @@ mod tests {
 
         let expired = store.create("admin", Duration::ZERO);
         assert_eq!(store.validate(&expired), None);
+    }
+
+    #[test]
+    fn session_store_bounds_capacity_with_lru() {
+        let store = AdminSessionStore::new();
+        for i in 0..1500 {
+            let _ = store.create(&format!("user-{i}"), Duration::from_secs(300));
+        }
+        assert_eq!(store.session_count(), MAX_SESSIONS);
+    }
+
+    #[test]
+    fn login_rate_limiter_isolates_per_client() {
+        let store = AdminSessionStore::new();
+        for _ in 0..RATE_LIMIT_MAX_FAILURES {
+            store.record_failure_for("203.0.113.10");
+        }
+        assert!(!store.check_rate_limit_for("203.0.113.10"));
+        assert!(
+            store.check_rate_limit_for("203.0.113.11"),
+            "one bad actor must not lock out other clients"
+        );
+    }
+
+    #[test]
+    fn verify_csrf_origin_enforces_same_origin_and_skips_cli_or_header_auth() {
+        let empty = HeaderMap::new();
+        assert!(verify_csrf_origin(&empty));
+
+        let mut header_auth = HeaderMap::new();
+        header_auth.insert("x-cascade-admin-key", "secret".parse().unwrap());
+        header_auth.insert("origin", "https://evil.example".parse().unwrap());
+        assert!(verify_csrf_origin(&header_auth));
+
+        let mut bearer_auth = HeaderMap::new();
+        bearer_auth.insert("authorization", "Bearer tok".parse().unwrap());
+        bearer_auth.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        assert!(verify_csrf_origin(&bearer_auth));
+
+        let mut same_origin_sfs = HeaderMap::new();
+        same_origin_sfs.insert("sec-fetch-site", "same-origin".parse().unwrap());
+        assert!(verify_csrf_origin(&same_origin_sfs));
+
+        let mut cross_site_sfs = HeaderMap::new();
+        cross_site_sfs.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        assert!(!verify_csrf_origin(&cross_site_sfs));
+
+        let mut same_site_sfs = HeaderMap::new();
+        same_site_sfs.insert("sec-fetch-site", "same-site".parse().unwrap());
+        assert!(!verify_csrf_origin(&same_site_sfs));
+
+        let mut matching_origin = HeaderMap::new();
+        matching_origin.insert("origin", "https://cascade.example.com".parse().unwrap());
+        matching_origin.insert("host", "cascade.example.com".parse().unwrap());
+        matching_origin.insert("x-forwarded-proto", "https, http".parse().unwrap());
+        assert!(verify_csrf_origin(&matching_origin));
+
+        let mut mismatched_origin = HeaderMap::new();
+        mismatched_origin.insert("origin", "https://evil.example.com".parse().unwrap());
+        mismatched_origin.insert("host", "cascade.example.com".parse().unwrap());
+        assert!(!verify_csrf_origin(&mismatched_origin));
+
+        let mut mismatched_scheme = HeaderMap::new();
+        mismatched_scheme.insert("origin", "http://cascade.example.com".parse().unwrap());
+        mismatched_scheme.insert("host", "cascade.example.com".parse().unwrap());
+        mismatched_scheme.insert("x-forwarded-proto", "https".parse().unwrap());
+        assert!(!verify_csrf_origin(&mismatched_scheme));
+
+        let mut null_origin = HeaderMap::new();
+        null_origin.insert("origin", "null".parse().unwrap());
+        null_origin.insert("host", "cascade.example.com".parse().unwrap());
+        assert!(!verify_csrf_origin(&null_origin));
     }
 }
