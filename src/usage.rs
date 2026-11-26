@@ -79,7 +79,8 @@ impl UsageEvent {
             ts_ms: now.as_millis() as u64,
             kind: kind.to_string(),
             route: route.to_string(),
-            tenant_id: header(h, "x-billing-tenant"),
+            tenant_id: header(h, "x-billing-tenant")
+                .or_else(|| header(h, "x-knowledge-user-tenant")),
             user_id: header(h, "x-billing-user-id").or_else(|| header(h, "x-librechat-user-id")),
             source: header(h, "x-billing-source"),
             metered_upstream: header(h, "x-billing-metered").as_deref() == Some("1"),
@@ -98,11 +99,20 @@ fn rand_u32() -> u32 {
     n ^ C.fetch_add(0x9E37_79B9, Ordering::Relaxed)
 }
 
+const USAGE_CHANNEL_CAPACITY: usize = 4096;
+const DEFAULT_MAX_PENDING_ROWS: usize = 100_000;
+
+#[derive(Debug)]
+enum UsageTx {
+    Bounded(tokio::sync::mpsc::Sender<UsageEvent>),
+    Unbounded(tokio::sync::mpsc::UnboundedSender<UsageEvent>),
+}
+
 /// Recorder handle stored on `GatewayState.usage`. Persistence (SQLite) and the
 /// webhook sink are implemented behind `record`; callers never await I/O.
 #[derive(Debug)]
 pub struct UsageRecorder {
-    tx: Option<tokio::sync::mpsc::UnboundedSender<UsageEvent>>,
+    tx: Option<UsageTx>,
 }
 
 impl UsageRecorder {
@@ -112,12 +122,31 @@ impl UsageRecorder {
     }
 
     pub fn with_sender(tx: tokio::sync::mpsc::UnboundedSender<UsageEvent>) -> Arc<Self> {
-        Arc::new(Self { tx: Some(tx) })
+        Arc::new(Self {
+            tx: Some(UsageTx::Unbounded(tx)),
+        })
+    }
+
+    pub fn with_bounded_sender(tx: tokio::sync::mpsc::Sender<UsageEvent>) -> Arc<Self> {
+        Arc::new(Self {
+            tx: Some(UsageTx::Bounded(tx)),
+        })
     }
 
     pub fn record(&self, ev: UsageEvent) {
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(ev);
+        match &self.tx {
+            Some(UsageTx::Bounded(tx)) => {
+                if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = tx.try_send(ev) {
+                    warn!(
+                        "Usage event channel full (capacity {}), dropping usage event",
+                        USAGE_CHANNEL_CAPACITY
+                    );
+                }
+            }
+            Some(UsageTx::Unbounded(tx)) => {
+                let _ = tx.send(ev);
+            }
+            None => {}
         }
     }
 }
@@ -130,10 +159,11 @@ fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// Start the usage pipeline: an ingest task (channel -> SQLite), a delivery
-/// task (SQLite -> billing webhook, only when `CASCADE_USAGE_WEBHOOK_URL` is
-/// set) and an hourly retention task. Returns a disabled recorder when
-/// `CASCADE_USAGE_ENABLED=false`. Must be called inside a Tokio runtime.
+/// Start the usage pipeline: an ingest task (bounded channel -> batched SQLite
+/// transaction), a delivery task (SQLite -> billing webhook, only when
+/// `CASCADE_USAGE_WEBHOOK_URL` is set) and an hourly retention/cap task.
+/// Returns a disabled recorder when `CASCADE_USAGE_ENABLED=false`. Must be
+/// called inside a Tokio runtime.
 pub fn spawn_worker(db: Arc<Db>, http: Arc<reqwest::Client>) -> Arc<UsageRecorder> {
     let enabled = env_nonempty("CASCADE_USAGE_ENABLED")
         .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off"))
@@ -143,24 +173,51 @@ pub fn spawn_worker(db: Arc<Db>, http: Arc<reqwest::Client>) -> Arc<UsageRecorde
         return UsageRecorder::disabled();
     }
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UsageEvent>();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<UsageEvent>(USAGE_CHANNEL_CAPACITY);
+    let max_pending_rows = env_nonempty("CASCADE_USAGE_MAX_PENDING_ROWS")
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_MAX_PENDING_ROWS);
 
-    // Ingest: every event lands in SQLite, off the request path.
+    let retention_days = env_nonempty("CASCADE_USAGE_RETENTION_DAYS")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(30);
+    let retention_ms = retention_days.saturating_mul(86_400_000);
+    let delivering = env_nonempty("CASCADE_USAGE_WEBHOOK_URL").is_some();
+    let undelivered_max_age_ms = delivering.then_some(retention_ms.max(86_400_000));
+
+    // Ingest: batch drain queued events and persist via one SQLite transaction per flush.
     let ingest_db = db.clone();
     tokio::spawn(async move {
-        while let Some(ev) = rx.recv().await {
-            let db = ingest_db.clone();
-            let res = tokio::task::spawn_blocking(move || db.insert_usage(&ev)).await;
+        let mut flush_count: u64 = 0;
+        while let Some(first) = rx.recv().await {
+            let mut batch = Vec::with_capacity(64);
+            batch.push(first);
+            while batch.len() < FLUSH_BATCH {
+                match rx.try_recv() {
+                    Ok(ev) => batch.push(ev),
+                    Err(_) => break,
+                }
+            }
+            let db_for_insert = ingest_db.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                db_for_insert.insert_usage_batch(&batch)?;
+                flush_count = flush_count.wrapping_add(1);
+                if flush_count.is_multiple_of(100) {
+                    let _ = db_for_insert.cap_undelivered_usage(max_pending_rows, undelivered_max_age_ms);
+                }
+                Ok::<u64, rusqlite::Error>(flush_count)
+            })
+            .await;
             match res {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => warn!("usage insert failed: {}", e),
-                Err(e) => warn!("usage insert task failed: {}", e),
+                Ok(Ok(n)) => flush_count = n,
+                Ok(Err(e)) => warn!("usage batch insert failed: {}", e),
+                Err(e) => warn!("usage batch insert task failed: {}", e),
             }
         }
     });
 
     // Delivery to the billing webhook.
-    let delivering = env_nonempty("CASCADE_USAGE_WEBHOOK_URL").is_some();
     match env_nonempty("CASCADE_USAGE_WEBHOOK_URL") {
         Some(url) => {
             let key = env_nonempty("CASCADE_USAGE_WEBHOOK_KEY");
@@ -175,21 +232,22 @@ pub fn spawn_worker(db: Arc<Db>, http: Arc<reqwest::Client>) -> Arc<UsageRecorde
         None => info!("Usage webhook not configured; events stored but not delivered"),
     }
 
-    // Retention: delete rows older than CASCADE_USAGE_RETENTION_DAYS. With a
-    // webhook only DELIVERED rows go (an outage must not lose billable events);
-    // without one nothing is ever delivered, so age alone decides — otherwise
-    // the table grows without bound.
-    let retention_days = env_nonempty("CASCADE_USAGE_RETENTION_DAYS")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(30);
-    let retention_ms = retention_days.saturating_mul(86_400_000);
+    // Retention & undelivered cap: delete delivered rows older than
+    // CASCADE_USAGE_RETENTION_DAYS (and all aged rows when no webhook is set),
+    // and cap undelivered queued rows so dead webhooks cannot fill disk.
     let cleanup_db = db.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(CLEANUP_EVERY);
         loop {
             tick.tick().await;
             let db = cleanup_db.clone();
-            match tokio::task::spawn_blocking(move || db.cleanup_usage(retention_ms, !delivering)).await {
+            match tokio::task::spawn_blocking(move || {
+                let aged = db.cleanup_usage(retention_ms, !delivering)?;
+                let capped = db.cap_undelivered_usage(max_pending_rows, undelivered_max_age_ms)?;
+                Ok::<_, rusqlite::Error>(aged + capped)
+            })
+            .await
+            {
                 Ok(Ok(n)) if n > 0 => info!("usage retention: removed {} events", n),
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => warn!("usage cleanup failed: {}", e),
@@ -198,7 +256,7 @@ pub fn spawn_worker(db: Arc<Db>, http: Arc<reqwest::Client>) -> Arc<UsageRecorde
         }
     });
 
-    Arc::new(UsageRecorder { tx: Some(tx) })
+    UsageRecorder::with_bounded_sender(tx)
 }
 
 async fn delivery_loop(
@@ -370,5 +428,69 @@ mod tests {
     #[test]
     fn disabled_recorder_drops_events_without_panicking() {
         UsageRecorder::disabled().record(UsageEvent::default());
+    }
+
+    #[test]
+    fn from_headers_reads_x_knowledge_user_tenant_consistently() {
+        let mut h = HeaderMap::new();
+        h.insert("x-knowledge-user-tenant", HeaderValue::from_static("tenant-k"));
+        let ev = UsageEvent::from_headers(&h, "chat", "inference");
+        assert_eq!(ev.tenant_id.as_deref(), Some("tenant-k"));
+
+        h.insert("x-billing-tenant", HeaderValue::from_static("tenant-b"));
+        let ev2 = UsageEvent::from_headers(&h, "chat", "inference");
+        assert_eq!(ev2.tenant_id.as_deref(), Some("tenant-b"));
+    }
+
+    #[test]
+    fn bounded_recorder_drops_on_overflow_without_blocking() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let rec = UsageRecorder::with_bounded_sender(tx);
+        for i in 0..5 {
+            let ev = UsageEvent {
+                id: format!("ev-{i}"),
+                ..Default::default()
+            };
+            rec.record(ev);
+        }
+        assert_eq!(rx.try_recv().unwrap().id, "ev-0");
+        assert_eq!(rx.try_recv().unwrap().id, "ev-1");
+        assert!(rx.try_recv().is_err(), "overflow events must be dropped");
+    }
+
+    #[tokio::test]
+    async fn spawn_worker_batches_events_into_sqlite() {
+        let db = Arc::new(Db::new_in_memory().unwrap());
+        let http = Arc::new(reqwest::Client::new());
+        let rec = spawn_worker(db.clone(), http);
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        for i in 0..10 {
+            let ev = UsageEvent {
+                id: format!("batch-{i}"),
+                ts_ms: now_ms + i as u64,
+                kind: "chat".to_string(),
+                route: "inference".to_string(),
+                model: "m".to_string(),
+                ..Default::default()
+            };
+            rec.record(ev);
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if db.pending_usage_count().unwrap() == 10 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for batched usage insert (got {})",
+                db.pending_usage_count().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }

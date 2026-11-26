@@ -190,16 +190,12 @@ async fn proxy_request(
     };
 
     // Content-length is recomputed by reqwest: a model rewrite changes it.
-    // The client's Authorization is the gateway credential: it is dropped
-    // unconditionally and never reaches an upstream. The upstream sees only
-    // its own bearer (node token or configured service key), or none.
-    let mut proxy_req = state.http_client.request(method, &upstream.url);
-    for (key, value) in headers.iter() {
-        if key == "host" || key == "content-length" || key == "authorization" {
-            continue;
-        }
-        proxy_req = proxy_req.header(key.clone(), value.clone());
-    }
+    // Gateway credentials (`authorization`, `cookie`, `x-api-key`, `x-cascade-admin-key`)
+    // and hop-by-hop headers are stripped; the upstream sees only its own bearer.
+    let mut proxy_req = crate::config::copy_sanitized_proxy_headers(
+        &headers,
+        state.http_client.request(method, &upstream.url),
+    );
     if let Some(token) = upstream.bearer.as_deref().filter(|t| !t.is_empty()) {
         proxy_req = proxy_req.bearer_auth(token);
     }
@@ -239,13 +235,7 @@ async fn proxy_request(
                 Response::new(Body::from(body))
             };
             *response.status_mut() = status;
-            for (key, value) in resp_headers.iter() {
-                if key != "content-length" && key != "transfer-encoding" {
-                    response
-                        .headers_mut()
-                        .insert(key.clone(), value.clone());
-                }
-            }
+            crate::config::copy_sanitized_response_headers(&resp_headers, response.headers_mut());
             response
         }
         Err(e) => {

@@ -1,8 +1,126 @@
 use crate::types::*;
+use axum::http::{HeaderMap, HeaderName};
+
+const STRIPPED_PROXY_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "authorization",
+    "cookie",
+    "x-api-key",
+    "x-cascade-admin-key",
+];
+
+const HOP_BY_HOP_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+];
+
+fn is_hop_by_hop(name: &str, connection_tokens: &[String]) -> bool {
+    HOP_BY_HOP_HEADERS.contains(&name) || connection_tokens.iter().any(|t| t == name)
+}
+
+fn connection_header_tokens(headers: &HeaderMap) -> Vec<String> {
+    headers
+        .get_all(axum::http::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// Copies non-sensitive request headers onto an outbound upstream `RequestBuilder`,
+/// stripping gateway credentials (`authorization`, `cookie`, `x-api-key`,
+/// `x-cascade-admin-key`), framing headers (`host`, `content-length`), and
+/// RFC 9110 hop-by-hop headers (including any named in `Connection`).
+pub fn copy_sanitized_proxy_headers(
+    headers: &HeaderMap,
+    mut req: reqwest::RequestBuilder,
+) -> reqwest::RequestBuilder {
+    let conn_tokens = connection_header_tokens(headers);
+    for (key, value) in headers.iter() {
+        let lower = key.as_str();
+        if STRIPPED_PROXY_HEADERS.contains(&lower) || is_hop_by_hop(lower, &conn_tokens) {
+            continue;
+        }
+        req = req.header(key.clone(), value.clone());
+    }
+    req
+}
+
+/// Copies upstream response headers to the client response while stripping
+/// framing (`content-length`) and hop-by-hop headers.
+pub fn copy_sanitized_response_headers(src: &HeaderMap, dst: &mut HeaderMap) {
+    let conn_tokens = connection_header_tokens(src);
+    for (key, value) in src.iter() {
+        let lower = key.as_str();
+        if lower == "content-length" || is_hop_by_hop(lower, &conn_tokens) {
+            continue;
+        }
+        if let Ok(name) = HeaderName::from_bytes(key.as_str().as_bytes()) {
+            dst.insert(name, value.clone());
+        }
+    }
+}
+
+fn parse_double_quoted_dotenv_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                // Stop at closing quote; ignore trailing `# comment` / whitespace.
+                return out;
+            }
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            },
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn parse_single_quoted_dotenv_value(s: &str) -> String {
+    match s.find('\'') {
+        Some(end) => s[..end].to_string(),
+        None => s.to_string(),
+    }
+}
+
+fn strip_unquoted_inline_comment(s: &str) -> String {
+    if s.starts_with('#') {
+        return String::new();
+    }
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'#' && idx > 0 && bytes[idx - 1].is_ascii_whitespace() {
+            return s[..idx].trim_end().to_string();
+        }
+    }
+    s.to_string()
+}
 
 /// Parses `.env`-style `KEY=VALUE` lines into `(key, value)` pairs.
-/// Supports blank lines, `#` comments, optional `export ` prefix, and single/double quotes.
+/// Supports UTF-8 BOM, blank lines, `#` comments, inline `#`/`\t#` comments,
+/// optional `export ` prefix, and single/double quotes.
 pub fn parse_dotenv(content: &str) -> Vec<(String, String)> {
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     let mut pairs = Vec::new();
     for raw_line in content.lines() {
         let trimmed = raw_line.trim();
@@ -26,27 +144,12 @@ pub fn parse_dotenv(content: &str) -> Vec<(String, String)> {
             continue;
         }
         let val_trimmed = raw_val.trim();
-        let value = if val_trimmed.len() >= 2
-            && val_trimmed.starts_with('"')
-            && val_trimmed.ends_with('"')
-        {
-            let inner = &val_trimmed[1..val_trimmed.len() - 1];
-            inner
-                .replace("\\n", "\n")
-                .replace("\\r", "\r")
-                .replace("\\\"", "\"")
-                .replace("\\\\", "\\")
-        } else if val_trimmed.len() >= 2
-            && val_trimmed.starts_with('\'')
-            && val_trimmed.ends_with('\'')
-        {
-            val_trimmed[1..val_trimmed.len() - 1].to_string()
+        let value = if let Some(after_open) = val_trimmed.strip_prefix('"') {
+            parse_double_quoted_dotenv_value(after_open)
+        } else if let Some(after_open) = val_trimmed.strip_prefix('\'') {
+            parse_single_quoted_dotenv_value(after_open)
         } else {
-            // Strip inline `# comment` only when preceded by whitespace on unquoted values.
-            match val_trimmed.find(" #") {
-                Some(idx) => val_trimmed[..idx].trim_end().to_string(),
-                None => val_trimmed.to_string(),
-            }
+            strip_unquoted_inline_comment(val_trimmed)
         };
         pairs.push((key.to_string(), value));
     }
@@ -272,6 +375,23 @@ pub struct AppConfig {
     pub upstream_seeds: Vec<crate::registry::UpstreamSeed>,
 }
 
+fn env_unset_or_empty(name: &str) -> bool {
+    std::env::var(name).map(|v| v.trim().is_empty()).unwrap_or(true)
+}
+
+fn env_port(name: &str) -> Option<u16> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|p| *p > 0)
+}
+
+fn resolve_gateway_url(url: String, host_gateway: bool) -> String {
+    crate::registry::resolve_host_gateway_url(&url, host_gateway)
+}
+
 impl AppConfig {
     pub fn from_env() -> Self {
         let mut cfg = Self::from_env_base();
@@ -284,7 +404,7 @@ impl AppConfig {
     /// settings at boot. Env vars always win over file values.
     fn apply_config_file(&mut self) {
         let path = match std::env::var("CASCADE_CONFIG_FILE") {
-            Ok(p) if !p.is_empty() => p,
+            Ok(p) if !p.trim().is_empty() => p,
             _ => return,
         };
         let raw = match std::fs::read_to_string(&path) {
@@ -294,6 +414,14 @@ impl AppConfig {
                 return;
             }
         };
+        let host_gateway = env_flag("CASCADE_HOST_GATEWAY");
+        self.apply_config_yaml(&path, &raw, host_gateway, env_unset_or_empty);
+    }
+
+    fn apply_config_yaml<F>(&mut self, path: &str, raw: &str, host_gateway: bool, env_unset: F)
+    where
+        F: Fn(&str) -> bool,
+    {
         #[derive(serde::Deserialize)]
         struct ConfigFile {
             admin_key: Option<String>,
@@ -312,7 +440,7 @@ impl AppConfig {
             timeout_secs: Option<u64>,
         }
 
-        let file: ConfigFile = match serde_yaml::from_str(&raw) {
+        let file: ConfigFile = match serde_yaml::from_str(raw) {
             Ok(f) => f,
             Err(e) => {
                 eprintln!("WARN: cascade config file '{}' invalid: {}", path, e);
@@ -321,21 +449,21 @@ impl AppConfig {
         };
 
         if let Some(k) = file.admin_key {
-            if !k.is_empty() && std::env::var("CASCADE_ADMIN_KEY").map(|v| v.is_empty()).unwrap_or(true) {
+            if !k.is_empty() && env_unset("CASCADE_ADMIN_KEY") {
                 self.admin_key = Some(k);
             }
         }
         if let Some(s) = file.standalone {
-            if std::env::var("CASCADE_STANDALONE").map(|v| v.is_empty()).unwrap_or(true) {
+            if env_unset("CASCADE_STANDALONE") {
                 self.standalone = s;
                 if s {
-                    if std::env::var("GPU_PROVISIONER_URL").map(|v| v.trim().is_empty()).unwrap_or(true) {
+                    if env_unset("GPU_PROVISIONER_URL") {
                         self.provisioner_url = None;
                     }
-                    if std::env::var("STACK_HEALTH_URL").map(|v| v.trim().is_empty()).unwrap_or(true) {
+                    if env_unset("STACK_HEALTH_URL") {
                         self.stack_health_url = None;
                     }
-                    if std::env::var("BILLING_URL").map(|v| v.trim().is_empty()).unwrap_or(true) {
+                    if env_unset("BILLING_URL") {
                         self.billing_url = None;
                     }
                 }
@@ -343,12 +471,12 @@ impl AppConfig {
         }
         if let Some(u) = file.admin_user {
             let u = u.trim().to_string();
-            if !u.is_empty() && std::env::var("CASCADE_ADMIN_USER").map(|v| v.trim().is_empty()).unwrap_or(true) {
+            if !u.is_empty() && env_unset("CASCADE_ADMIN_USER") {
                 self.admin_user = u;
             }
         }
         if let Some(h) = file.admin_password_md5 {
-            if std::env::var("CASCADE_ADMIN_PASSWORD_MD5").map(|v| v.trim().is_empty()).unwrap_or(true) {
+            if env_unset("CASCADE_ADMIN_PASSWORD_MD5") {
                 if let Some(norm) = crate::auth::normalize_md5_hex(&h) {
                     self.admin_password_md5 = Some(norm);
                 } else if !h.trim().is_empty() {
@@ -356,21 +484,52 @@ impl AppConfig {
                 }
             }
         }
-        if let Some(s) = file.routing_strategy.as_deref().and_then(crate::registry::RoutingStrategy::parse) {
-            self.routing_strategy = s;
+        if env_unset("CASCADE_ROUTING_STRATEGY") {
+            if let Some(s) = file.routing_strategy.as_deref().and_then(crate::registry::RoutingStrategy::parse) {
+                self.routing_strategy = s;
+            }
         }
         if let Some(h) = file.health {
             if let Some(i) = h.interval_secs {
-                self.health_interval_secs = i.max(5);
+                if env_unset("HEALTH_CHECK_INTERVAL_SECS") {
+                    self.health_interval_secs = i.max(5);
+                }
             }
             if let Some(t) = h.failure_threshold {
-                self.health_failure_threshold = t.max(1);
+                if env_unset("HEALTH_CHECK_FAILURE_THRESHOLD") {
+                    self.health_failure_threshold = t.max(1);
+                }
             }
             if let Some(t) = h.timeout_secs {
-                self.health_timeout_secs = t.clamp(1, 30);
+                if env_unset("HEALTH_CHECK_TIMEOUT_SECS") {
+                    self.health_timeout_secs = t.clamp(1, 30);
+                }
             }
         }
-        self.upstream_seeds = file.upstreams;
+        let mut seeds = Vec::with_capacity(file.upstreams.len());
+        for mut seed in file.upstreams {
+            if let Some(role) = crate::registry::canonical_role(&seed.role) {
+                if let Some(url) = seed.node.endpoint_url.as_deref() {
+                    let trimmed = url.trim();
+                    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+                        eprintln!(
+                            "WARN: cascade config file '{}' skipping upstream seed with non-http(s) URL '{}'",
+                            path, trimmed
+                        );
+                        continue;
+                    }
+                    let rewritten = crate::registry::resolve_host_gateway_url(trimmed, host_gateway);
+                    seed.node.endpoint_url = Some(crate::registry::normalize_endpoint_url(role, &rewritten));
+                }
+                seed.node.health_url = seed
+                    .node
+                    .health_url
+                    .as_deref()
+                    .map(|u| crate::registry::resolve_host_gateway_url(u.trim(), host_gateway));
+            }
+            seeds.push(seed);
+        }
+        self.upstream_seeds = seeds;
         tracing::info!(
             "Loaded cascade config file '{}' ({} upstream seed/s)",
             path,
@@ -386,6 +545,7 @@ impl AppConfig {
 
     fn from_env_base() -> Self {
         let standalone = env_flag("CASCADE_STANDALONE");
+        let host_gateway = env_flag("CASCADE_HOST_GATEWAY");
         let multimodal_url_explicit = std::env::var("MULTIMODAL_CAPABILITY_URL")
             .ok()
             .is_some_and(|s| !s.trim().is_empty());
@@ -399,22 +559,31 @@ impl AppConfig {
             }
             _ => None,
         };
-        let listen_port = std::env::var("CASCADE_PORT")
-            .ok()
-            .or_else(|| std::env::var("PORT").ok())
-            .and_then(|v| v.trim().parse::<u16>().ok())
-            .filter(|p| *p > 0)
+        let listen_port = env_port("CASCADE_PORT")
+            .or_else(|| env_port("PORT"))
             .unwrap_or(3000);
 
         Self {
-            small_mllm_url: std::env::var("SMALL_MLLM_URL")
-                .unwrap_or_else(|_| "http://auxiliary-server:8080/v1/chat/completions".to_string()),
-            large_mllm_url: std::env::var("LARGE_MLLM_URL")
-                .unwrap_or_else(|_| "http://inference-server:8080/v1/chat/completions".to_string()),
-            large_text_url: std::env::var("LARGE_TEXT_URL")
-                .unwrap_or_else(|_| "http://inference-server:8080/v1/chat/completions".to_string()),
-            ocr_server_url: std::env::var("OCR_URL")
-                .unwrap_or_else(|_| "http://ocr-server:8082/v1/chat/completions".to_string()),
+            small_mllm_url: resolve_gateway_url(
+                std::env::var("SMALL_MLLM_URL")
+                    .unwrap_or_else(|_| "http://auxiliary-server:8080/v1/chat/completions".to_string()),
+                host_gateway,
+            ),
+            large_mllm_url: resolve_gateway_url(
+                std::env::var("LARGE_MLLM_URL")
+                    .unwrap_or_else(|_| "http://inference-server:8080/v1/chat/completions".to_string()),
+                host_gateway,
+            ),
+            large_text_url: resolve_gateway_url(
+                std::env::var("LARGE_TEXT_URL")
+                    .unwrap_or_else(|_| "http://inference-server:8080/v1/chat/completions".to_string()),
+                host_gateway,
+            ),
+            ocr_server_url: resolve_gateway_url(
+                std::env::var("OCR_URL")
+                    .unwrap_or_else(|_| "http://ocr-server:8082/v1/chat/completions".to_string()),
+                host_gateway,
+            ),
             ocr_discovery_enabled: std::env::var("OCR_URL")
                 .map(|v| !v.trim().is_empty())
                 .unwrap_or(false),
@@ -451,35 +620,59 @@ impl AppConfig {
                 .unwrap_or_else(|_| "4".to_string())
                 .parse::<usize>()
                 .unwrap_or(4),
-            inference_url: std::env::var("INFERENCE_URL")
-                .unwrap_or_else(|_| "http://netai-inference:8080".to_string()),
-            multimodal_capability_url: std::env::var("MULTIMODAL_CAPABILITY_URL")
-                .unwrap_or_else(|_| "http://inference-server:18081/multimodal-capability".to_string()),
+            inference_url: resolve_gateway_url(
+                std::env::var("INFERENCE_URL")
+                    .unwrap_or_else(|_| "http://netai-inference:8080".to_string()),
+                host_gateway,
+            ),
+            multimodal_capability_url: resolve_gateway_url(
+                std::env::var("MULTIMODAL_CAPABILITY_URL")
+                    .unwrap_or_else(|_| "http://inference-server:18081/multimodal-capability".to_string()),
+                host_gateway,
+            ),
             providers: Vec::new(),
-            tts_url: std::env::var("TTS_URL")
-                .unwrap_or_else(|_| "http://speech-tts:8800/v1/audio".to_string()),
+            tts_url: resolve_gateway_url(
+                std::env::var("TTS_URL")
+                    .unwrap_or_else(|_| "http://speech-tts:8800/v1/audio".to_string()),
+                host_gateway,
+            ),
             tts_model_name: std::env::var("TTS_MODEL_NAME")
                 .unwrap_or_else(|_| "pocket-tts".to_string()),
             tts_api_key: std::env::var("POCKET_API_KEY")
                 .ok()
                 .filter(|k| !k.trim().is_empty()),
-            stt_url: std::env::var("STT_URL")
-                .unwrap_or_else(|_| "http://speech-stt:5092/v1/audio".to_string()),
+            stt_url: resolve_gateway_url(
+                std::env::var("STT_URL")
+                    .unwrap_or_else(|_| "http://speech-stt:5092/v1/audio".to_string()),
+                host_gateway,
+            ),
             stt_model_name: std::env::var("STT_MODEL_NAME")
                 .unwrap_or_else(|_| "parakeet-tdt-0.6b-v3".to_string()),
             stt_api_key: std::env::var("STT_API_KEY").ok().filter(|k| !k.trim().is_empty()),
-            embeddings_url: std::env::var("EMBEDDINGS_URL")
-                .unwrap_or_else(|_| "http://embeddings:8801".to_string()),
+            embeddings_url: resolve_gateway_url(
+                std::env::var("EMBEDDINGS_URL")
+                    .unwrap_or_else(|_| "http://embeddings:8801".to_string()),
+                host_gateway,
+            ),
             embeddings_api_key: std::env::var("EMBEDDINGS_API_KEY").ok().filter(|k| !k.trim().is_empty()),
-            rerank_url: std::env::var("RERANK_URL")
-                .unwrap_or_else(|_| "http://embeddings:8801".to_string()),
+            rerank_url: resolve_gateway_url(
+                std::env::var("RERANK_URL")
+                    .unwrap_or_else(|_| "http://embeddings:8801".to_string()),
+                host_gateway,
+            ),
             rerank_api_key: std::env::var("RERANK_API_KEY").ok().filter(|k| !k.trim().is_empty()),
 
-            extract_cloud_url: std::env::var("EXTRACT_CLOUD_URL").ok().filter(|s| !s.is_empty()),
+            extract_cloud_url: std::env::var("EXTRACT_CLOUD_URL")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|u| resolve_gateway_url(u, host_gateway)),
             extract_cloud_model: std::env::var("EXTRACT_CLOUD_MODEL").ok().filter(|s| !s.is_empty()),
             extract_cloud_api_key: std::env::var("EXTRACT_CLOUD_API_KEY").ok().filter(|s| !s.is_empty()),
-            extract_fallback_url: std::env::var("EXTRACT_FALLBACK_URL")
-                .unwrap_or_else(|_| "http://auxiliary-server:8080".to_string()),
+            extract_fallback_url: resolve_gateway_url(
+                std::env::var("EXTRACT_FALLBACK_URL")
+                    .unwrap_or_else(|_| "http://auxiliary-server:8080".to_string()),
+                host_gateway,
+            ),
             admin_key: std::env::var("CASCADE_ADMIN_KEY").ok().filter(|s| !s.is_empty()),
             standalone,
             admin_user: std::env::var("CASCADE_ADMIN_USER")
@@ -509,7 +702,8 @@ impl AppConfig {
                     } else {
                         Some("http://netai-gpu-provisioner:8091".to_string())
                     }
-                }),
+                })
+                .map(|u| resolve_gateway_url(u, host_gateway)),
             // `GPU_PROVISIONER_ADMIN_KEY` is required by gpu-provisioner mutating
             // routes; fall back to GPU_PROVISIONER_API_KEY / KNOWLEDGE_API_KEY
             // for read-only deployments. Proxy secret + admin role header are also
@@ -530,7 +724,8 @@ impl AppConfig {
                     } else {
                         Some("http://stack-health-api:8083".to_string())
                     }
-                }),
+                })
+                .map(|u| resolve_gateway_url(u, host_gateway)),
             proxy_secret: std::env::var("KNOWLEDGE_PROXY_SECRET")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
@@ -565,7 +760,8 @@ impl AppConfig {
                     } else {
                         Some("http://billing:8099".to_string())
                     }
-                }),
+                })
+                .map(|u| resolve_gateway_url(u, host_gateway)),
             max_output_tokens: std::env::var("CASCADE_MAX_OUTPUT_TOKENS")
                 .ok()
                 .and_then(|v| v.trim().parse::<u32>().ok())
@@ -573,10 +769,13 @@ impl AppConfig {
             vision_prepass: std::env::var("CASCADE_VISION_PREPASS")
                 .unwrap_or_else(|_| "true".to_string())
                 .eq_ignore_ascii_case("true"),
-            file_base_url: std::env::var("CASCADE_FILE_BASE_URL")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "http://netai-librechat:3080".to_string()),
+            file_base_url: resolve_gateway_url(
+                std::env::var("CASCADE_FILE_BASE_URL")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "http://netai-librechat:3080".to_string()),
+                host_gateway,
+            ),
             default_route: std::env::var("CASCADE_DEFAULT_ROUTE").ok().filter(|s| !s.is_empty()),
             hybrid_auto: std::env::var("CASCADE_HYBRID_AUTO")
                 .unwrap_or_else(|_| "false".to_string())
@@ -592,12 +791,18 @@ impl AppConfig {
                 .map(|m| m.trim().to_lowercase())
                 .filter(|m| matches!(m.as_str(), "local" | "local_free" | "free"))
                 .unwrap_or_else(|| "local_free".to_string()),
-            image_generation_url: std::env::var("IMAGE_GENERATION_URL")
-                .unwrap_or_else(|_| "http://localhost:8080/v1/images/generations".to_string()),
+            image_generation_url: resolve_gateway_url(
+                std::env::var("IMAGE_GENERATION_URL")
+                    .unwrap_or_else(|_| "http://localhost:8080/v1/images/generations".to_string()),
+                host_gateway,
+            ),
             image_model_name: std::env::var("IMAGE_MODEL_NAME")
                 .unwrap_or_else(|_| "z-image-turbo".to_string()),
-            video_generation_url: std::env::var("VIDEO_GENERATION_URL")
-                .unwrap_or_else(|_| "http://localhost:8080/v1/video/generations".to_string()),
+            video_generation_url: resolve_gateway_url(
+                std::env::var("VIDEO_GENERATION_URL")
+                    .unwrap_or_else(|_| "http://localhost:8080/v1/video/generations".to_string()),
+                host_gateway,
+            ),
 
             health_interval_secs: std::env::var("HEALTH_CHECK_INTERVAL_SECS")
                 .ok()
@@ -738,5 +943,156 @@ BAD LINE WITHOUT EQUALS
                 ("EMPTY".to_string(), "".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn parse_dotenv_handles_bom_quoted_comments_tab_comments_and_escaped_backslash_n() {
+        let input = "\u{FEFF}FIRST_KEY=first\n\
+                     CASCADE_ADMIN_PASSWORD_MD5=\"21232f297a57a5a743894a0e4a801fc3\" # inline comment\n\
+                     SINGLE_COMMENT='secret_val'\t# tab comment\n\
+                     TAB_UNQUOTED=plain_val\t# tab comment\n\
+                     HASH_IN_VAL=abc#123\n\
+                     LITERAL_ESC=\"a\\\\nb\"\n\
+                     NEWLINE_ESC=\"a\\nb\"\n\
+                     COMMENT_ONLY= # empty with comment\n";
+        let parsed = parse_dotenv(input);
+        assert_eq!(
+            parsed,
+            vec![
+                ("FIRST_KEY".to_string(), "first".to_string()),
+                (
+                    "CASCADE_ADMIN_PASSWORD_MD5".to_string(),
+                    "21232f297a57a5a743894a0e4a801fc3".to_string()
+                ),
+                ("SINGLE_COMMENT".to_string(), "secret_val".to_string()),
+                ("TAB_UNQUOTED".to_string(), "plain_val".to_string()),
+                ("HASH_IN_VAL".to_string(), "abc#123".to_string()),
+                ("LITERAL_ESC".to_string(), "a\\nb".to_string()),
+                ("NEWLINE_ESC".to_string(), "a\nb".to_string()),
+                ("COMMENT_ONLY".to_string(), "".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn copy_sanitized_proxy_headers_strips_credentials_and_hop_by_hop() {
+        use axum::http::HeaderValue;
+
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("gateway.example.com"));
+        headers.insert("content-length", HeaderValue::from_static("123"));
+        headers.insert("authorization", HeaderValue::from_static("Bearer gw-secret"));
+        headers.insert("cookie", HeaderValue::from_static("cascade_admin_session=tok"));
+        headers.insert("x-api-key", HeaderValue::from_static("sk-master"));
+        headers.insert("x-cascade-admin-key", HeaderValue::from_static("adm-secret"));
+        headers.insert("connection", HeaderValue::from_static("keep-alive, x-custom-hop"));
+        headers.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+        headers.insert("proxy-authenticate", HeaderValue::from_static("Basic"));
+        headers.insert("proxy-authorization", HeaderValue::from_static("Basic abc"));
+        headers.insert("te", HeaderValue::from_static("trailers"));
+        headers.insert("trailers", HeaderValue::from_static("X-Checksum"));
+        headers.insert("transfer-encoding", HeaderValue::from_static("chunked"));
+        headers.insert("upgrade", HeaderValue::from_static("websocket"));
+        headers.insert("x-custom-hop", HeaderValue::from_static("drop-me"));
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        headers.insert("x-billing-tenant", HeaderValue::from_static("acme"));
+
+        let client = reqwest::Client::new();
+        let req = copy_sanitized_proxy_headers(&headers, client.post("http://127.0.0.1:9999/test"))
+            .build()
+            .unwrap();
+        let out = req.headers();
+
+        for forbidden in [
+            "host",
+            "content-length",
+            "authorization",
+            "cookie",
+            "x-api-key",
+            "x-cascade-admin-key",
+            "connection",
+            "keep-alive",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "te",
+            "trailers",
+            "transfer-encoding",
+            "upgrade",
+            "x-custom-hop",
+        ] {
+            assert!(out.get(forbidden).is_none(), "header {forbidden} must be stripped");
+        }
+        assert_eq!(out.get("content-type").unwrap(), "application/json");
+        assert_eq!(out.get("x-billing-tenant").unwrap(), "acme");
+    }
+
+    #[test]
+    fn yaml_config_respects_env_precedence_and_rewrites_seed_urls() {
+        let mut cfg = AppConfig::from_env_base();
+        cfg.routing_strategy = crate::registry::RoutingStrategy::LeastLatency;
+        cfg.health_interval_secs = 45;
+        cfg.health_failure_threshold = 4;
+        cfg.health_timeout_secs = 9;
+
+        let yaml = r#"
+routing_strategy: round_robin
+health:
+  interval_secs: 10
+  failure_threshold: 1
+  timeout_secs: 2
+upstreams:
+  - role: main
+    endpoint_url: http://localhost:11434/v1
+    health_url: http://127.0.0.1:11434/health
+  - role: main
+    endpoint_url: file:///etc/passwd
+"#;
+        // Pretend CASCADE_ROUTING_STRATEGY and HEALTH_CHECK_* were set in env.
+        cfg.apply_config_yaml("test.yaml", yaml, true, |name| {
+            !matches!(
+                name,
+                "CASCADE_ROUTING_STRATEGY"
+                    | "HEALTH_CHECK_INTERVAL_SECS"
+                    | "HEALTH_CHECK_FAILURE_THRESHOLD"
+                    | "HEALTH_CHECK_TIMEOUT_SECS"
+            )
+        });
+        assert_eq!(cfg.routing_strategy, crate::registry::RoutingStrategy::LeastLatency);
+        assert_eq!(cfg.health_interval_secs, 45);
+        assert_eq!(cfg.health_failure_threshold, 4);
+        assert_eq!(cfg.health_timeout_secs, 9);
+
+        let seeds = cfg.take_upstream_seeds();
+        assert_eq!(seeds.len(), 1, "invalid non-http(s) seed must be skipped");
+        assert_eq!(
+            seeds[0].node.endpoint_url.as_deref(),
+            Some("http://host.docker.internal:11434/v1/chat/completions")
+        );
+        assert_eq!(
+            seeds[0].node.health_url.as_deref(),
+            Some("http://host.docker.internal:11434/health")
+        );
+    }
+
+    #[test]
+    fn empty_cascade_port_falls_back_to_port() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev_cp = std::env::var_os("CASCADE_PORT");
+        let prev_p = std::env::var_os("PORT");
+
+        std::env::set_var("CASCADE_PORT", "");
+        std::env::set_var("PORT", "4321");
+        let cfg = AppConfig::from_env_base();
+        assert_eq!(cfg.listen_port, 4321);
+
+        match prev_cp {
+            Some(v) => std::env::set_var("CASCADE_PORT", v),
+            None => std::env::remove_var("CASCADE_PORT"),
+        }
+        match prev_p {
+            Some(v) => std::env::set_var("PORT", v),
+            None => std::env::remove_var("PORT"),
+        }
     }
 }

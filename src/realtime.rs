@@ -23,7 +23,7 @@ use axum::{
         ws::{CloseFrame as AxCloseFrame, Message as AxMsg, WebSocket, WebSocketUpgrade},
         RawQuery, State,
     },
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
 use base64::Engine;
@@ -32,6 +32,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{borrow::Cow, sync::Arc, time::Duration};
 use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest,
     protocol::{frame::coding::CloseCode, CloseFrame as UpCloseFrame, WebSocketConfig},
     Message as UpMsg,
 };
@@ -44,7 +45,7 @@ pub const MAX_MESSAGE_BYTES: usize = 20 * 1024 * 1024;
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_SAMPLE_RATE: u32 = 16_000;
 /// Query keys consumed by the gateway and never forwarded upstream.
-const RESERVED_QUERY_KEYS: &[&str] = &["upstream"];
+const RESERVED_QUERY_KEYS: &[&str] = &["upstream", "api_key"];
 
 /// Build the upstream URL from the operator base and the forwarded query.
 fn build_upstream_url(base: &str, forwarded: Option<&str>) -> String {
@@ -55,6 +56,24 @@ fn build_upstream_url(base: &str, forwarded: Option<&str>) -> String {
         }
         _ => base.to_string(),
     }
+}
+
+fn decode_query_key(raw: &str) -> String {
+    let mut out = Vec::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(val) = u8::from_str_radix(&raw[i + 1..i + 3], 16) {
+                out.push(val);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Validate the client's `upstream` selector and return the query string to
@@ -68,15 +87,19 @@ fn select_upstream_query(query: Option<&str>) -> Result<Option<String>, &'static
     let query = query.split('#').next().unwrap_or("");
     let mut kept: Vec<&str> = Vec::new();
     for pair in query.split('&').filter(|p| !p.is_empty()) {
-        let key = pair.split('=').next().unwrap_or("");
-        if key == "upstream" {
+        let raw_key = pair.split('=').next().unwrap_or("");
+        let key = decode_query_key(raw_key);
+        if key.eq_ignore_ascii_case("upstream") {
             let value = pair.split_once('=').map(|(_, v)| v).unwrap_or("");
             if value != "stt" {
                 return Err("unknown upstream; the only accepted value is 'stt'");
             }
             continue;
         }
-        if RESERVED_QUERY_KEYS.contains(&key) {
+        if RESERVED_QUERY_KEYS
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(&key))
+        {
             continue;
         }
         kept.push(pair);
@@ -228,6 +251,21 @@ impl AudioMeter {
 // Handler and session pump
 // ---------------------------------------------------------------------------
 
+fn extract_client_subprotocols(headers: &HeaderMap) -> Vec<String> {
+    headers
+        .get_all("sec-websocket-protocol")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        // Browser Realtime SDKs pass API keys via `openai-insecure-api-key.*`;
+        // never forward gateway credentials upstream.
+        .filter(|p| !p.to_ascii_lowercase().starts_with("openai-insecure-api-key."))
+        .map(ToString::to_string)
+        .collect()
+}
+
 pub async fn realtime_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<GatewayState>>,
@@ -239,9 +277,21 @@ pub async fn realtime_ws(
         Err(reason) => return (StatusCode::BAD_REQUEST, reason).into_response(),
     };
     let upstream_url = build_upstream_url(&upstream_base(), forwarded.as_deref());
-    ws.max_message_size(MAX_MESSAGE_BYTES)
-        .max_frame_size(MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| run_session(socket, state, headers, upstream_url))
+    let client_protocols = extract_client_subprotocols(&headers);
+    let upstream_protocols = if client_protocols.is_empty() {
+        None
+    } else {
+        Some(client_protocols.join(", "))
+    };
+    let ws = ws
+        .max_message_size(MAX_MESSAGE_BYTES)
+        .max_frame_size(MAX_MESSAGE_BYTES);
+    let ws = if client_protocols.is_empty() {
+        ws
+    } else {
+        ws.protocols(client_protocols)
+    };
+    ws.on_upgrade(move |socket| run_session(socket, state, headers, upstream_url, upstream_protocols))
 }
 
 fn upstream_config() -> WebSocketConfig {
@@ -256,11 +306,29 @@ type Upstream = tokio_tungstenite::WebSocketStream<
     tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
 >;
 
-async fn connect_upstream(url: &str) -> Result<Upstream, String> {
+async fn connect_upstream(
+    url: &str,
+    api_key: Option<&str>,
+    subprotocols: Option<&str>,
+) -> Result<Upstream, String> {
     if !(url.starts_with("ws://") || url.starts_with("wss://")) {
         return Err("upstream URL must use ws:// or wss://".to_string());
     }
-    let connect = tokio_tungstenite::connect_async_with_config(url, Some(upstream_config()), false);
+    let mut request = url.into_client_request().map_err(|e| e.to_string())?;
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        let val = HeaderValue::from_str(&format!("Bearer {key}"))
+            .map_err(|e| format!("invalid STT_API_KEY header: {e}"))?;
+        request
+            .headers_mut()
+            .insert(axum::http::header::AUTHORIZATION, val);
+    }
+    if let Some(proto) = subprotocols.map(str::trim).filter(|p| !p.is_empty()) {
+        let val = HeaderValue::from_str(proto)
+            .map_err(|e| format!("invalid Sec-WebSocket-Protocol header: {e}"))?;
+        request.headers_mut().insert("sec-websocket-protocol", val);
+    }
+    let connect =
+        tokio_tungstenite::connect_async_with_config(request, Some(upstream_config()), false);
     match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, connect).await {
         Ok(Ok((ws, _response))) => Ok(ws),
         Ok(Err(e)) => Err(e.to_string()),
@@ -291,9 +359,16 @@ async fn run_session(
     state: Arc<GatewayState>,
     headers: HeaderMap,
     upstream_url: String,
+    upstream_protocols: Option<String>,
 ) {
     let started = std::time::Instant::now();
-    let upstream = match connect_upstream(&upstream_url).await {
+    let upstream = match connect_upstream(
+        &upstream_url,
+        state.config.stt_api_key.as_deref(),
+        upstream_protocols.as_deref(),
+    )
+    .await
+    {
         Ok(ws) => ws,
         Err(reason) => {
             // Log the reason only; the URL is operator config, the frames are never logged.
@@ -374,8 +449,7 @@ async fn run_session(
 
     // Best-effort close of both sides; either may already be gone.
     let _ = tokio::time::timeout(Duration::from_secs(2), async {
-        let _ = up_tx.close().await;
-        let _ = client_tx.close().await;
+        let _ = tokio::join!(up_tx.close(), client_tx.close());
     })
     .await;
 
@@ -485,6 +559,32 @@ mod tests {
             "ws://h:1/v1/realtime"
         );
     }
+
+    #[test]
+    fn api_key_query_param_is_stripped_case_insensitively() {
+        assert_eq!(select_upstream_query(Some("api_key=sk-secret")), Ok(None));
+        assert_eq!(
+            select_upstream_query(Some("upstream=stt&api_key=sk-secret&lang=en")),
+            Ok(Some("lang=en".to_string()))
+        );
+        assert_eq!(
+            select_upstream_query(Some("API_KEY=sk-secret&api%5Fkey=sk-2&x=1")),
+            Ok(Some("x=1".to_string()))
+        );
+    }
+
+    #[test]
+    fn subprotocol_extraction_drops_insecure_api_keys() {
+        let mut h = HeaderMap::new();
+        h.append(
+            "sec-websocket-protocol",
+            HeaderValue::from_static("realtime, openai-insecure-api-key.sk-123, openai-beta.realtime-v1"),
+        );
+        assert_eq!(
+            extract_client_subprotocols(&h),
+            vec!["realtime".to_string(), "openai-beta.realtime-v1".to_string()]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -538,8 +638,11 @@ mod integration {
         )
     }
 
+    static STT_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn realtime_proxy_relays_and_meters() {
+        let _env_guard = STT_ENV_LOCK.lock().await;
         let (usage_tx, mut usage_rx) = tokio::sync::mpsc::unbounded_channel();
         let gw = spawn_gateway(usage_tx).await;
 
@@ -647,5 +750,90 @@ mod integration {
         assert_eq!(ev.status, 101);
         assert!((ev.audio_seconds - 1.0).abs() < 1e-9, "got {}", ev.audio_seconds);
         assert!(usage_rx.try_recv().is_err(), "unexpected extra usage event");
+    }
+
+    #[tokio::test]
+    async fn realtime_forwards_stt_bearer_strips_api_key_and_negotiates_subprotocol() {
+        use tokio_tungstenite::accept_hdr_async;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request as WsReq, Response as WsResp};
+
+        let _env_guard = STT_ENV_LOCK.lock().await;
+
+        let mut cfg = AppConfig::from_env();
+        cfg.stt_api_key = Some("stt-secret-key".to_string());
+        let mut gs = GatewayState::new(
+            cfg,
+            Arc::new(MetricsRegistry::init()),
+            Arc::new(Db::new_in_memory().unwrap()),
+        );
+        gs.usage = UsageRecorder::disabled();
+        let app = build_router(Arc::new(gs));
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw = gw_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(gw_listener, app).await.unwrap() });
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        std::env::set_var("STT_REALTIME_URL", format!("ws://{up_addr}/v1/realtime"));
+
+        let captured = Arc::new(tokio::sync::Mutex::new((
+            String::new(),
+            Option::<String>::None,
+            Option::<String>::None,
+        )));
+        let captured_clone = captured.clone();
+
+        let fake = tokio::spawn(async move {
+            let (stream, _) = up_listener.accept().await.unwrap();
+            let mut ws = accept_hdr_async(stream, move |req: &WsReq, mut resp: WsResp| {
+                let uri = req.uri().to_string();
+                let auth = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                let proto = req
+                    .headers()
+                    .get("sec-websocket-protocol")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                if let Some(ref p) = proto {
+                    if p.split(',').any(|x| x.trim() == "realtime") {
+                        resp.headers_mut()
+                            .insert("sec-websocket-protocol", HeaderValue::from_static("realtime"));
+                    }
+                }
+                if let Ok(mut guard) = captured_clone.try_lock() {
+                    *guard = (uri, auth, proto);
+                }
+                Ok(resp)
+            })
+            .await
+            .unwrap();
+            let _ = ws.close(None).await;
+        });
+
+        let mut req = format!("ws://{gw}/v1/realtime?upstream=stt&api_key=gw-master-secret&lang=en")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            "sec-websocket-protocol",
+            HeaderValue::from_static("realtime, openai-insecure-api-key.gw-master-secret"),
+        );
+        let (mut client, resp) = connect_async(req).await.unwrap();
+        assert_eq!(
+            resp.headers()
+                .get("sec-websocket-protocol")
+                .and_then(|v| v.to_str().ok()),
+            Some("realtime")
+        );
+        let _ = client.close(None).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), fake).await.unwrap();
+
+        let (uri, auth, proto) = captured.lock().await.clone();
+        assert!(!uri.contains("api_key="), "api_key leaked to upstream uri: {uri}");
+        assert!(uri.contains("lang=en"), "expected lang=en in {uri}");
+        assert_eq!(auth.as_deref(), Some("Bearer stt-secret-key"));
+        assert_eq!(proto.as_deref(), Some("realtime"));
     }
 }

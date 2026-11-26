@@ -1,14 +1,66 @@
 use std::sync::Arc;
 
-use cascade_llm::{cascade_features, config, db, handlers, registry, router, state::{self, GatewayState}, usage};
+use cascade_llm::{cascade_features, config, db, handlers, registry, router, state::GatewayState, usage};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Load `.env` while the process is strictly single-threaded so `set_var`
+    // cannot race with Tokio worker threads reading `environ`.
     let dotenv_loaded = config::load_dotenv();
 
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to build Tokio runtime");
+
+    runtime.block_on(async_main(dotenv_loaded));
+}
+
+async fn probe_large_model_multimodal(capability_url: &str) -> Option<bool> {
+    let url = capability_url.trim_end_matches('/');
+    let client = reqwest::Client::new();
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.get(url).send(),
+    )
+    .await
+    {
+        Ok(Ok(resp)) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if status.is_success() {
+                let is_mm = body.trim() == "multimodal";
+                if is_mm {
+                    info!("Auto-detected: large model supports multimodal via capability signal");
+                } else {
+                    info!(
+                        "Auto-detected: large model is text-only (capability endpoint returned: {})",
+                        body.trim()
+                    );
+                }
+                Some(is_mm)
+            } else {
+                warn!("Multimodal capability endpoint returned HTTP {}: {}", status, body.trim());
+                None
+            }
+        }
+        Ok(Err(e)) => {
+            warn!(
+                "Failed to fetch multimodal capability endpoint (main inference server not ready?): {}",
+                e
+            );
+            None
+        }
+        Err(_) => {
+            warn!("Multimodal capability probe timed out");
+            None
+        }
+    }
+}
+
+async fn async_main(dotenv_loaded: Option<(String, usize)>) {
     tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new(
             std::env::var("RUST_LOG")
@@ -29,36 +81,31 @@ async fn main() {
     let mut saved_stt_url: Option<String> = None;
 
     let large_model_multimodal = match std::env::var("LARGE_MODEL_MULTIMODAL") {
-        Ok(v) => v.eq_ignore_ascii_case("true"),
-        Err(_) if app_config.standalone && !app_config.multimodal_url_explicit => {
+        Ok(v) if !v.trim().is_empty() => v.trim().eq_ignore_ascii_case("true"),
+        _ if app_config.standalone && !app_config.multimodal_url_explicit => {
             info!("Standalone mode: defaulting LARGE_MODEL_MULTIMODAL=true");
             true
         }
-        Err(_) => {
+        _ => {
             info!("LARGE_MODEL_MULTIMODAL not set, auto-detecting...");
-            // Retry a few times: at boot the llama.cpp container may not be
-            // listening yet. Transport errors must NOT be read as "text-only".
-            let mut probe = false;
+            // Retry a few times: at boot the inference container may not be
+            // listening yet. Transport errors / ECONNREFUSED must NOT be read
+            // as "text-only" (default true if unreachable after retries).
+            let mut probe = None;
             for attempt in 1..=3 {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    state::fetch_large_model_multimodal_async(&app_config.multimodal_capability_url),
-                )
-                .await
-                {
-                    Ok(true) => { probe = true; break; }
-                    Ok(false) => {
-                        warn!("Multimodal capability probe attempt {} returned false (retrying)", attempt);
-                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    }
-                    Err(_) => {
-                        warn!("Multimodal capability probe timeout (attempt {}), defaulting to true", attempt);
-                        probe = true;
-                        break;
-                    }
+                if let Some(detected) = probe_large_model_multimodal(&app_config.multimodal_capability_url).await {
+                    probe = Some(detected);
+                    break;
+                }
+                warn!("Multimodal capability probe attempt {} unreachable/not ready (retrying)", attempt);
+                if attempt < 3 {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 }
             }
-            probe
+            probe.unwrap_or_else(|| {
+                warn!("Multimodal capability probe unreachable after 3 attempts, defaulting to true");
+                true
+            })
         }
     };
     app_config.large_model_multimodal = large_model_multimodal;

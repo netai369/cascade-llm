@@ -33,6 +33,7 @@ pub async fn image_generation_handler(
     if !response.status().is_success() {
         return response;
     }
+    state.metrics.record_request("image");
     let (parts, body) = response.into_parts();
     let bytes = match body.collect().await {
         Ok(b) => b.to_bytes(),
@@ -111,11 +112,14 @@ async fn image_generation_dispatch(
     if mode == "free" {
         if let Some(payload) = payload.as_ref() {
             info!("IMAGE_MODE=free — using Pollinations directly");
+            let req_model = payload.get("model").and_then(|m| m.as_str());
+            let forced = normalize_pollinations_fallback_model(req_model, &state.config.image_model_name);
             return pollinations_render(
                 &state,
                 payload,
                 &state.config.pollinations_image_url,
                 state.config.pollinations_token.as_deref(),
+                Some(forced),
                 "free-mode",
             )
             .await;
@@ -144,11 +148,14 @@ async fn image_generation_dispatch(
                 target_url,
                 response.status()
             );
+            let req_model = payload.get("model").and_then(|m| m.as_str());
+            let forced = normalize_pollinations_fallback_model(req_model, &state.config.image_model_name);
             let fallback = pollinations_render(
                 &state,
                 payload,
                 &state.config.pollinations_image_url,
                 state.config.pollinations_token.as_deref(),
+                Some(forced),
                 "fallback",
             )
             .await;
@@ -237,7 +244,10 @@ fn build_pollinations_url(
     let mut params: Vec<String> = vec![
         format!("width={width}"),
         format!("height={height}"),
-        format!("model={}", model.unwrap_or(POLLINATIONS_DEFAULT_MODEL)),
+        format!(
+            "model={}",
+            encode_path_segment(model.unwrap_or(POLLINATIONS_DEFAULT_MODEL))
+        ),
     ];
     if let Some(seed) = seed {
         params.push(format!("seed={seed}"));
@@ -273,6 +283,25 @@ fn parse_size(size: Option<&str>) -> (u32, u32) {
     .unwrap_or((1024, 1024))
 }
 
+/// Maps local/OpenAI image model names to Pollinations' default `"flux"` on fallback.
+fn normalize_pollinations_fallback_model<'a>(
+    requested: Option<&'a str>,
+    local_default: &str,
+) -> &'a str {
+    let Some(m) = requested.map(str::trim).filter(|m| !m.is_empty()) else {
+        return POLLINATIONS_DEFAULT_MODEL;
+    };
+    if m.eq_ignore_ascii_case(local_default.trim())
+        || matches!(
+            m.to_ascii_lowercase().as_str(),
+            "z-image-turbo" | "dall-e-3" | "dall-e-2" | "gpt-image-1" | "sdxl" | "stable-diffusion"
+        )
+    {
+        return POLLINATIONS_DEFAULT_MODEL;
+    }
+    m
+}
+
 async fn pollinations_image(state: &Arc<GatewayState>, req: Request<Body>, node: &UpstreamNode) -> Response {
     let body_bytes = match req.into_body().collect().await {
         Ok(b) => b.to_bytes(),
@@ -282,8 +311,16 @@ async fn pollinations_image(state: &Arc<GatewayState>, req: Request<Body>, node:
         Ok(v) => v,
         Err(_) => return json_response(serde_json::json!({"error": {"message": "invalid JSON", "code": 400}}), StatusCode::BAD_REQUEST),
     };
-    pollinations_render(state, &payload, &node.endpoint_url,
-                        node.bearer_token.as_deref(), &node.id).await
+    let forced_model = node.model.as_deref().filter(|m| !m.trim().is_empty());
+    pollinations_render(
+        state,
+        &payload,
+        &node.endpoint_url,
+        node.bearer_token.as_deref(),
+        forced_model,
+        &node.id,
+    )
+    .await
 }
 
 /// Render one image through Pollinations from an already-parsed payload.
@@ -304,6 +341,7 @@ async fn pollinations_render(
     payload: &serde_json::Value,
     base: &str,
     bearer: Option<&str>,
+    forced_model: Option<&str>,
     label: &str,
 ) -> Response {
     let prompt = payload.get("prompt").and_then(|p| p.as_str()).unwrap_or_default().to_string();
@@ -314,7 +352,16 @@ async fn pollinations_render(
         );
     }
     let (width, height) = parse_size(payload.get("size").and_then(|s| s.as_str()));
-    let model = payload.get("model").and_then(|m| m.as_str()).filter(|m| !m.is_empty());
+    let model = forced_model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .or_else(|| {
+            payload
+                .get("model")
+                .and_then(|m| m.as_str())
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+        });
     let seed = payload.get("seed").and_then(|s| s.as_u64());
     let want_b64 = payload.get("response_format").and_then(|r| r.as_str()) != Some("url");
     let pollinations_url = build_pollinations_url(
@@ -328,15 +375,8 @@ async fn pollinations_render(
     }
     match request.send().await {
         Ok(resp) if resp.status().is_success() => {
-            let content_type = resp
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("image/jpeg")
-                .to_string();
             match resp.bytes().await {
                 Ok(bytes) => {
-                    state.metrics.record_request("image");
                     let data_item = if want_b64 {
                         use base64::Engine as _;
                         serde_json::json!({ "b64_json": base64::engine::general_purpose::STANDARD.encode(&bytes) })
@@ -351,7 +391,6 @@ async fn pollinations_render(
                         }),
                         StatusCode::OK,
                     )
-                    .tap_content_type(&content_type)
                 }
                 Err(e) => {
                     warn!("Pollinations read error: {e}");
@@ -383,24 +422,9 @@ async fn pollinations_render(
     }
 }
 
-/// Small helper so success responses can carry through a header without a
-/// builder dance at every call site.
-trait TapContentType {
-    fn tap_content_type(self, ct: &str) -> Response;
-}
-
-impl TapContentType for Response {
-    fn tap_content_type(mut self, ct: &str) -> Response {
-        if let Ok(v) = ct.parse() {
-            self.headers_mut().insert("content-type", v);
-        }
-        self
-    }
-}
-
-/// Forwards a media call. The client's `Authorization` is the gateway
-/// credential and is always dropped; `bearer` (the registry node's own token,
-/// if any) is the only upstream credential.
+/// Forwards a media call. Gateway credentials (`authorization`, `cookie`,
+/// `x-api-key`, `x-cascade-admin-key`) and hop-by-hop headers are stripped;
+/// `bearer` (the registry node's own token, if any) is the only upstream credential.
 async fn proxy_request(
     state: Arc<GatewayState>,
     req: Request<Body>,
@@ -420,13 +444,10 @@ async fn proxy_request(
         }
     };
 
-    let mut proxy_req = state.http_client.request(method, target_url);
-    for (key, value) in headers.iter() {
-        // reqwest recomputes content-length; a model rewrite changes the body size.
-        if key != "host" && key != "content-length" && key != "authorization" {
-            proxy_req = proxy_req.header(key.clone(), value.clone());
-        }
-    }
+    let mut proxy_req = crate::config::copy_sanitized_proxy_headers(
+        &headers,
+        state.http_client.request(method, target_url),
+    );
     if let Some(token) = bearer.as_deref().filter(|t| !t.is_empty()) {
         proxy_req = proxy_req.bearer_auth(token);
     }
@@ -446,13 +467,7 @@ async fn proxy_request(
             };
             let mut response = Response::new(Body::from(body));
             *response.status_mut() = status;
-            for (key, value) in resp_headers.iter() {
-                if key != "content-length" && key != "transfer-encoding" {
-                    response
-                        .headers_mut()
-                        .insert(key.clone(), value.clone());
-                }
-            }
+            crate::config::copy_sanitized_response_headers(&resp_headers, response.headers_mut());
             response
         }
         Err(e) => {
@@ -495,10 +510,167 @@ mod tests {
     }
 
     #[test]
+    fn encodes_model_query_parameter() {
+        let url = build_pollinations_url(
+            "https://image.pollinations.ai",
+            "sunset",
+            Some("flux&evil=1"),
+            512,
+            512,
+            None,
+        );
+        assert_eq!(
+            url,
+            "https://image.pollinations.ai/prompt/sunset?width=512&height=512&model=flux%26evil%3D1&nologo=true"
+        );
+    }
+
+    #[test]
+    fn normalizes_local_models_to_flux_on_pollinations_fallback() {
+        assert_eq!(normalize_pollinations_fallback_model(None, "z-image-turbo"), "flux");
+        assert_eq!(normalize_pollinations_fallback_model(Some(""), "z-image-turbo"), "flux");
+        assert_eq!(normalize_pollinations_fallback_model(Some("z-image-turbo"), "z-image-turbo"), "flux");
+        assert_eq!(normalize_pollinations_fallback_model(Some("dall-e-3"), "z-image-turbo"), "flux");
+        assert_eq!(normalize_pollinations_fallback_model(Some("custom-local"), "custom-local"), "flux");
+        assert_eq!(normalize_pollinations_fallback_model(Some("turbo"), "z-image-turbo"), "turbo");
+    }
+
+    #[test]
     fn parses_sizes_with_clamp_and_fallback() {
         assert_eq!(parse_size(Some("512x768")), (512, 768));
         assert_eq!(parse_size(Some("4096x10")), (2048, 64), "clamped into range");
         assert_eq!(parse_size(None), (1024, 1024));
         assert_eq!(parse_size(Some("garbage")), (1024, 1024));
+    }
+
+    static IMAGE_METRIC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn pollinations_returns_application_json_respects_node_model_and_records_metric() {
+        use axum::{routing::get, Router};
+        use crate::{cascade_features::MetricsRegistry, config::AppConfig, db::Db, registry::RegisterUpstreamRequest};
+
+        let _metric_guard = IMAGE_METRIC_LOCK.lock().await;
+        let captured_query = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let captured_clone = captured_query.clone();
+        let fake_pollinations = Router::new().route(
+            "/prompt/*rest",
+            get(move |req: axum::extract::Request| {
+                let captured = captured_clone.clone();
+                async move {
+                    *captured.lock().await = req.uri().query().unwrap_or("").to_string();
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "image/jpeg")],
+                        vec![0xFFu8, 0xD8, 0xFF, 0xD9],
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, fake_pollinations).await.unwrap() });
+
+        let cfg = AppConfig::from_env();
+        let metrics = Arc::new(MetricsRegistry::init());
+        let before = metrics.requests_total.with_label_values(&["image"]).get();
+        let state = Arc::new(GatewayState::new(
+            cfg,
+            metrics.clone(),
+            Arc::new(Db::new_in_memory().unwrap()),
+        ));
+        state.registry.write().await.upsert(
+            "image",
+            RegisterUpstreamRequest {
+                endpoint_url: Some(format!("http://{addr}")),
+                provider: Some("pollinations".to_string()),
+                model: Some("turbo".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/images/generations")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"prompt":"a cat","model":"dall-e-3"}"#))
+            .unwrap();
+        let resp = image_generation_handler(State(state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("content-type").unwrap().to_str().unwrap(),
+            "application/json"
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["model"], "turbo");
+        assert!(json["data"][0]["b64_json"].as_str().is_some());
+        assert!(
+            captured_query.lock().await.contains("model=turbo"),
+            "query must use node.model=turbo"
+        );
+        assert!(
+            metrics.requests_total.with_label_values(&["image"]).get() >= before + 1.0,
+            "image request counter must be incremented"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_image_proxy_records_metric_and_strips_gateway_credentials() {
+        use axum::{routing::post, Router};
+        use crate::{cascade_features::MetricsRegistry, config::AppConfig, db::Db};
+
+        let _metric_guard = IMAGE_METRIC_LOCK.lock().await;
+        let saw_cookie = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_cookie_clone = saw_cookie.clone();
+        let fake_local = Router::new().route(
+            "/v1/images/generations",
+            post(move |headers: axum::http::HeaderMap| {
+                let saw_cookie = saw_cookie_clone.clone();
+                async move {
+                    if headers.get("cookie").is_some()
+                        || headers.get("x-api-key").is_some()
+                        || headers.get("x-cascade-admin-key").is_some()
+                        || headers.get("authorization").is_some()
+                    {
+                        saw_cookie.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"created":1,"data":[{"b64_json":"AAAA"}]}"#,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, fake_local).await.unwrap() });
+
+        let mut cfg = AppConfig::from_env();
+        cfg.image_mode = "local".to_string();
+        cfg.image_generation_url = format!("http://{addr}/v1/images/generations");
+        let metrics = Arc::new(MetricsRegistry::init());
+        let before = metrics.requests_total.with_label_values(&["image"]).get();
+        let state = Arc::new(GatewayState::new(
+            cfg,
+            metrics.clone(),
+            Arc::new(Db::new_in_memory().unwrap()),
+        ));
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/images/generations")
+            .header("content-type", "application/json")
+            .header("cookie", "cascade_admin_session=secret")
+            .header("x-api-key", "sk-gateway")
+            .header("x-cascade-admin-key", "adm-key")
+            .header("authorization", "Bearer gw-tok")
+            .body(Body::from(r#"{"prompt":"a dog"}"#))
+            .unwrap();
+        let resp = image_generation_handler(State(state), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!saw_cookie.load(std::sync::atomic::Ordering::SeqCst), "gateway credentials leaked upstream");
+        assert!(metrics.requests_total.with_label_values(&["image"]).get() >= before + 1.0);
     }
 }

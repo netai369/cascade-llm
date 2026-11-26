@@ -9,6 +9,9 @@ services:
     environment:
       CASCADE_STANDALONE: ${CASCADE_STANDALONE:-true}
       CASCADE_DB: ${CASCADE_DB:-/data/cascade.db}
+      CASCADE_HOST: "0.0.0.0"
+      CASCADE_PORT: "3000"
+      CASCADE_HOST_GATEWAY: "true"
     ports:
       - "${CASCADE_PORT:-3000}:3000"
     volumes:

@@ -31,6 +31,17 @@ pub async fn rerank_handler(
     proxy_json_api(state, req, "rerank").await
 }
 
+fn compose_endpoint_url(base: &str, endpoint: &str) -> String {
+    let trimmed = base.trim_end_matches('/');
+    if trimmed.ends_with(endpoint) {
+        trimmed.to_string()
+    } else if let Some(prefix) = trimmed.strip_suffix("/v1") {
+        format!("{prefix}{endpoint}")
+    } else {
+        format!("{trimmed}{endpoint}")
+    }
+}
+
 async fn proxy_json_api(state: Arc<GatewayState>, req: Request<Body>, service: &str) -> Response {
     let started = Instant::now();
     let (default_url, endpoint) = match service {
@@ -62,17 +73,17 @@ async fn proxy_json_api(state: Arc<GatewayState>, req: Request<Body>, service: &
         _ => state.config.embeddings_api_key.clone(),
     };
     let (target_url, bearer, node_id) = if let Some(node) = node {
-        let base = node.endpoint_url.trim_end_matches('/');
-        let target = if base.ends_with(endpoint) {
-            base.to_string()
-        } else if base.ends_with("/v1") {
-            format!("{}{}", base.trim_end_matches("/v1"), endpoint)
-        } else {
-            format!("{}{}", base, endpoint)
-        };
-        (target, node.bearer_token, Some(node.id))
+        (
+            compose_endpoint_url(&node.endpoint_url, endpoint),
+            node.bearer_token,
+            Some(node.id),
+        )
     } else {
-        (format!("{}{}", default_url.trim_end_matches('/'), endpoint), static_key, None)
+        (
+            compose_endpoint_url(&default_url, endpoint),
+            static_key,
+            None,
+        )
     };
     info!("{} proxy: {} -> {}", service, req.uri(), target_url);
 
@@ -96,14 +107,11 @@ async fn proxy_json_api(state: Arc<GatewayState>, req: Request<Body>, service: &
         None => body,
     };
 
-    // reqwest recomputes content-length; the rewritten body may differ in size.
-    let mut upstream = state.http_client.request(method, target_url);
-    // The client's Authorization is the gateway credential: never forwarded.
-    for (key, value) in &headers {
-        if key != "host" && key != "authorization" && key != "content-length" {
-            upstream = upstream.header(key, value);
-        }
-    }
+    // reqwest recomputes content-length; gateway credentials and hop-by-hop headers are stripped.
+    let mut upstream = crate::config::copy_sanitized_proxy_headers(
+        &headers,
+        state.http_client.request(method, target_url),
+    );
     if let Some(token) = bearer.as_deref().filter(|t| !t.is_empty()) {
         upstream = upstream.bearer_auth(token);
     }
@@ -128,11 +136,7 @@ async fn proxy_json_api(state: Arc<GatewayState>, req: Request<Body>, service: &
             }
             let mut result = Response::new(Body::from(body));
             *result.status_mut() = status;
-            for (key, value) in &response_headers {
-                if key != "content-length" && key != "transfer-encoding" {
-                    result.headers_mut().insert(key.clone(), value.clone());
-                }
-            }
+            crate::config::copy_sanitized_response_headers(&response_headers, result.headers_mut());
             result
         }
         Err(error) => {

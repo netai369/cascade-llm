@@ -1,5 +1,5 @@
 use rusqlite::{params, Connection};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::info;
 
@@ -34,10 +34,26 @@ impl Db {
         Ok(db)
     }
 
+    /// Acquires the SQLite connection lock, recovering from poison so a panic
+    /// in one caller never brings down the entire gateway.
+    fn conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn now_secs() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64
+    }
+
     fn init_tables(&self) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         conn.execute_batch(
             "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
             CREATE TABLE IF NOT EXISTS config (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
@@ -92,11 +108,8 @@ impl Db {
     }
 
     pub fn save_config(&self, key: &str, value: &str) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
+        let conn = self.conn();
+        let now = Self::now_secs();
         conn.execute(
             "INSERT OR REPLACE INTO config (key, value, updated_at) VALUES (?1, ?2, ?3)",
             params![key, value, now],
@@ -105,12 +118,13 @@ impl Db {
     }
 
     pub fn load_config(&self, key: &str) -> Result<Option<String>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let mut stmt = conn.prepare("SELECT value FROM config WHERE key = ?1")?;
         let mut rows = stmt.query_map(params![key], |row| row.get::<_, String>(0))?;
         match rows.next() {
             Some(Ok(val)) => Ok(Some(val)),
-            _ => Ok(None),
+            Some(Err(e)) => Err(e),
+            None => Ok(None),
         }
     }
 
@@ -120,11 +134,8 @@ impl Db {
         value: f64,
         labels: Option<&str>,
     ) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
+        let conn = self.conn();
+        let now = Self::now_secs();
         conn.execute(
             "INSERT INTO metrics_history (timestamp, metric_name, metric_value, labels) VALUES (?1, ?2, ?3, ?4)",
             params![now, name, value, labels],
@@ -137,11 +148,8 @@ impl Db {
         name: &str,
         since_secs: u64,
     ) -> Result<Vec<(i64, f64)>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
+        let conn = self.conn();
+        let now = Self::now_secs();
         let since = now - since_secs as i64;
         let mut stmt = conn.prepare(
             "SELECT timestamp, metric_value FROM metrics_history WHERE metric_name = ?1 AND timestamp >= ?2 ORDER BY timestamp",
@@ -153,11 +161,8 @@ impl Db {
     }
 
     pub fn cleanup_old_metrics(&self, retention_secs: u64) -> Result<usize, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
+        let conn = self.conn();
+        let now = Self::now_secs();
         let cutoff = now - retention_secs as i64;
         let deleted = conn.execute("DELETE FROM metrics_history WHERE timestamp < ?1", params![cutoff])?;
         if deleted > 0 {
@@ -167,11 +172,8 @@ impl Db {
     }
 
     pub fn save_provider(&self, provider: &ProviderConfig) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
+        let conn = self.conn();
+        let now = Self::now_secs();
         let json = serde_json::to_string(provider)
             .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
         conn.execute(
@@ -182,12 +184,12 @@ impl Db {
     }
 
     pub fn delete_provider(&self, id: &str) {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let _ = conn.execute("DELETE FROM providers WHERE id = ?1", params![id]);
     }
 
     pub fn load_providers(&self) -> Result<Vec<ProviderConfig>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let mut stmt = conn.prepare("SELECT config FROM providers")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut providers = Vec::new();
@@ -203,13 +205,10 @@ impl Db {
     /// observations and are deliberately reset on restore; endpoint identity,
     /// role, credentials and activation settings survive gateway restarts.
     pub fn save_upstreams(&self, nodes: &[UpstreamNode]) -> Result<(), rusqlite::Error> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM upstreams", [])?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+        let now = Self::now_secs();
         for node in nodes {
             let stored = StoredUpstream::from(node);
             let json = serde_json::to_string(&stored)
@@ -225,7 +224,7 @@ impl Db {
     pub fn load_upstreams(
         &self,
     ) -> Result<Vec<(String, RegisterUpstreamRequest)>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let mut stmt = conn.prepare("SELECT role, config FROM upstreams ORDER BY role, id")?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -251,41 +250,61 @@ impl Db {
             .as_millis() as u64
     }
 
+    fn insert_usage_stmt(stmt: &mut rusqlite::Statement<'_>, ev: &UsageEvent) -> Result<(), rusqlite::Error> {
+        stmt.execute(params![
+            ev.id,
+            ev.ts_ms as i64,
+            ev.kind,
+            ev.route,
+            ev.model,
+            ev.tenant_id,
+            ev.user_id,
+            ev.source,
+            ev.prompt_tokens as i64,
+            ev.completion_tokens as i64,
+            ev.audio_seconds,
+            ev.characters as i64,
+            ev.images as i64,
+            ev.estimated as i64,
+            ev.metered_upstream as i64,
+            ev.status as i64,
+            ev.latency_ms as i64,
+        ])?;
+        Ok(())
+    }
+
+    const INSERT_USAGE_SQL: &'static str = "INSERT OR IGNORE INTO usage_events (
+        id, ts_ms, kind, route, model, tenant_id, user_id, source,
+        prompt_tokens, completion_tokens, audio_seconds, characters, images,
+        estimated, metered_upstream, status, latency_ms, delivered
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 0)";
+
     /// Store one usage event as undelivered. Duplicate ids are ignored.
     pub fn insert_usage(&self, ev: &UsageEvent) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT OR IGNORE INTO usage_events (
-                id, ts_ms, kind, route, model, tenant_id, user_id, source,
-                prompt_tokens, completion_tokens, audio_seconds, characters, images,
-                estimated, metered_upstream, status, latency_ms, delivered
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 0)",
-            params![
-                ev.id,
-                ev.ts_ms as i64,
-                ev.kind,
-                ev.route,
-                ev.model,
-                ev.tenant_id,
-                ev.user_id,
-                ev.source,
-                ev.prompt_tokens as i64,
-                ev.completion_tokens as i64,
-                ev.audio_seconds,
-                ev.characters as i64,
-                ev.images as i64,
-                ev.estimated as i64,
-                ev.metered_upstream as i64,
-                ev.status as i64,
-                ev.latency_ms as i64,
-            ],
-        )?;
-        Ok(())
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(Self::INSERT_USAGE_SQL)?;
+        Self::insert_usage_stmt(&mut stmt, ev)
+    }
+
+    /// Store a batch of usage events in a single SQLite transaction.
+    pub fn insert_usage_batch(&self, events: &[UsageEvent]) -> Result<(), rusqlite::Error> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(Self::INSERT_USAGE_SQL)?;
+            for ev in events {
+                Self::insert_usage_stmt(&mut stmt, ev)?;
+            }
+        }
+        tx.commit()
     }
 
     /// Oldest undelivered events first, at most `limit`.
     pub fn undelivered_usage(&self, limit: usize) -> Result<Vec<UsageEvent>, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT id, ts_ms, kind, route, model, tenant_id, user_id, source,
                     prompt_tokens, completion_tokens, audio_seconds, characters, images,
@@ -319,7 +338,7 @@ impl Db {
 
     /// Number of events not yet acknowledged by the billing webhook.
     pub fn pending_usage_count(&self) -> Result<i64, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         conn.query_row(
             "SELECT COUNT(*) FROM usage_events WHERE delivered = 0",
             [],
@@ -329,7 +348,7 @@ impl Db {
 
     /// Flag events as delivered in one transaction. Returns rows updated.
     pub fn mark_usage_delivered(&self, ids: &[String]) -> Result<usize, rusqlite::Error> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.conn();
         let tx = conn.transaction()?;
         let mut updated = 0;
         {
@@ -374,7 +393,7 @@ impl Db {
              FROM usage_events WHERE ts_ms >= ?1
              GROUP BY k ORDER BY k"
         );
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![since_ms as i64], |row| {
             Ok(serde_json::json!({
@@ -391,11 +410,10 @@ impl Db {
     }
 
     /// Delete DELIVERED events older than `retention_ms`. Undelivered rows are
-    /// never removed, so nothing unbilled is lost.
-    /// `include_undelivered`: also drop rows that were never delivered (used
-    /// when no webhook is configured, so nothing will ever deliver them).
+    /// never removed here unless `include_undelivered` is true (used when no
+    /// webhook is configured).
     pub fn cleanup_usage(&self, retention_ms: u64, include_undelivered: bool) -> Result<usize, rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let cutoff = Self::now_ms().saturating_sub(retention_ms) as i64;
         let sql = if include_undelivered {
             "DELETE FROM usage_events WHERE ts_ms < ?1"
@@ -403,6 +421,45 @@ impl Db {
             "DELETE FROM usage_events WHERE delivered = 1 AND ts_ms < ?1"
         };
         conn.execute(sql, params![cutoff])
+    }
+
+    /// Caps undelivered usage events by max age and max row count so an
+    /// unreachable webhook cannot grow the SQLite file without bound.
+    pub fn cap_undelivered_usage(
+        &self,
+        max_rows: usize,
+        max_age_ms: Option<u64>,
+    ) -> Result<usize, rusqlite::Error> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut deleted = 0usize;
+        if let Some(age) = max_age_ms.filter(|&a| a > 0) {
+            let cutoff = Self::now_ms().saturating_sub(age) as i64;
+            deleted += tx.execute(
+                "DELETE FROM usage_events WHERE delivered = 0 AND ts_ms < ?1",
+                params![cutoff],
+            )?;
+        }
+        let pending: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM usage_events WHERE delivered = 0",
+            [],
+            |row| row.get(0),
+        )?;
+        let cap = max_rows as i64;
+        if pending > cap {
+            let excess = pending - cap;
+            deleted += tx.execute(
+                "DELETE FROM usage_events WHERE id IN (
+                    SELECT id FROM usage_events
+                    WHERE delivered = 0
+                    ORDER BY ts_ms ASC, id ASC
+                    LIMIT ?1
+                )",
+                params![excess],
+            )?;
+        }
+        tx.commit()?;
+        Ok(deleted)
     }
 }
 
@@ -492,6 +549,67 @@ mod usage_tests {
         assert_eq!(removed, 2);
         assert_eq!(db.pending_usage_count().unwrap(), 1);
         assert_eq!(db.usage_summary(0, "tenant").unwrap()[0]["count"], 1);
+    }
+
+    #[test]
+    fn insert_usage_batch_and_cap_undelivered_rows() {
+        let db = Db::new_in_memory().unwrap();
+        let now = Db::now_ms();
+        let batch = vec![
+            event("old-1", 1_000, Some("t"), "m", "chat"),
+            event("recent-1", now.saturating_sub(100), Some("t"), "m", "chat"),
+            event("recent-2", now.saturating_sub(50), Some("t"), "m", "chat"),
+            event("recent-3", now, Some("t"), "m", "chat"),
+            event("recent-3", now, Some("t"), "m", "chat"), // duplicate ignored
+        ];
+        db.insert_usage_batch(&batch).unwrap();
+        assert_eq!(db.pending_usage_count().unwrap(), 4);
+
+        // Age-based + max_rows cap trims oldest undelivered first.
+        let removed = db.cap_undelivered_usage(2, Some(60_000)).unwrap();
+        assert_eq!(removed, 2);
+        let remaining = db.undelivered_usage(10).unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].id, "recent-2");
+        assert_eq!(remaining[1].id, "recent-3");
+    }
+
+    #[test]
+    fn file_db_enables_wal_and_busy_timeout_and_recovers_poisoned_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "cascade_db_test_{}_{}",
+            std::process::id(),
+            Db::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.db");
+        let db = std::sync::Arc::new(Db::new(path.to_str().unwrap()).unwrap());
+
+        {
+            let conn = db.conn();
+            let journal: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(journal.to_ascii_lowercase(), "wal");
+            let busy: i64 = conn
+                .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(busy, 5000);
+        }
+
+        // Poison the mutex in a background thread and verify operations still succeed.
+        let db_clone = db.clone();
+        let handle = std::thread::spawn(move || {
+            let _guard = db_clone.conn.lock().unwrap();
+            panic!("intentional lock poison test");
+        });
+        assert!(handle.join().is_err());
+
+        db.save_config("k", "v").unwrap();
+        assert_eq!(db.load_config("k").unwrap().as_deref(), Some("v"));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
