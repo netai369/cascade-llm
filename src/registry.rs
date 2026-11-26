@@ -109,22 +109,72 @@ pub fn resolve_host_gateway_url(url: &str, enabled: bool) -> String {
     if !enabled {
         return url.to_string();
     }
-    for prefix in ["http://localhost:", "https://localhost:", "http://127.0.0.1:", "https://127.0.0.1:"] {
-        if let Some(rest) = url.strip_prefix(prefix) {
-            let scheme = if prefix.starts_with("https") { "https" } else { "http" };
-            return format!("{}://host.docker.internal:{}", scheme, rest);
-        }
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return url.to_string();
+    };
+    let is_loopback_host = matches!(
+        parsed.host_str(),
+        Some("localhost") | Some("127.0.0.1") | Some("[::1]") | Some("::1")
+    );
+    if !is_loopback_host {
+        return url.to_string();
     }
-    url.to_string()
+    if parsed.set_host(Some("host.docker.internal")).is_err() {
+        return url.to_string();
+    }
+    // `Url::parse("http://localhost")` serializes with a trailing `/`; preserve
+    // exact no-trailing-slash style when the input had no trailing slash and no path.
+    let serialized = parsed.to_string();
+    if !url.ends_with('/') && parsed.path() == "/" && parsed.query().is_none() && parsed.fragment().is_none() {
+        serialized.trim_end_matches('/').to_string()
+    } else {
+        serialized
+    }
 }
 
-/// Accept either an exact OpenAI endpoint or a server's `/v1` base URL.
+/// Accept either an exact OpenAI endpoint, a server's `/v1` (or `/v1beta/openai`)
+/// base URL, or a bare origin like `http://localhost:11434` for chat/audio/
+/// embedding roles (never expanding bare origins for `image` or `rag_worker`
+/// because Pollinations/custom workers mount directly on origin paths).
 pub fn normalize_endpoint_url(role: &str, url: &str) -> String {
-    let trimmed = url.trim_end_matches('/');
-    if !trimmed.ends_with("/v1") {
+    let trimmed = url.trim().trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with("/v1") || lower.ends_with("/v1beta/openai") || lower.ends_with("/openai") {
+        return format!("{}{}", trimmed, role_path(role));
+    }
+    if !matches!(role, "rag_worker" | "image") {
+        if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+            if (parsed.path().is_empty() || parsed.path() == "/") && parsed.query().is_none() {
+                return format!("{}/v1{}", trimmed, role_path(role));
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn normalize_for_provider(role: &str, url: &str, provider: Option<&str>) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    if provider.is_some_and(|p| p.eq_ignore_ascii_case("pollinations"))
+        || trimmed.to_ascii_lowercase().contains("pollinations.ai")
+    {
         return trimmed.to_string();
     }
-    format!("{}{}", trimmed, role_path(role))
+    if provider.is_some_and(|p| p.eq_ignore_ascii_case("anthropic")) {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.ends_with("/messages") {
+            return trimmed.to_string();
+        }
+        if lower.ends_with("/v1") {
+            return format!("{}/messages", trimmed);
+        }
+        if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+            if (parsed.path().is_empty() || parsed.path() == "/") && parsed.query().is_none() {
+                return format!("{}/v1/messages", trimmed);
+            }
+        }
+        return trimmed.to_string();
+    }
+    normalize_endpoint_url(role, trimmed)
 }
 
 /// Payload for `PUT /web/api/upstreams/{role}`. Accepts both the current field
@@ -245,15 +295,59 @@ impl UpstreamNode {
         format!("{}/health", origin_of(&self.endpoint_url))
     }
 
-    /// `(primary, fallback)` probe URLs for this node's role. An explicit
-    /// `health_url` always wins as the primary target.
+    /// Model-listing probe URL derived from `endpoint_url`, preserving API
+    /// base paths such as `/v1`, `/api/v1`, or `/v1beta/openai`.
+    pub fn models_probe_url(&self) -> String {
+        const OP_SUFFIXES: &[&str] = &[
+            "/chat/completions",
+            "/completions",
+            "/messages",
+            "/images/generations",
+            "/video/generations",
+            "/audio/speech",
+            "/audio/transcriptions",
+            "/embeddings",
+            "/rerank",
+            "/convert/file",
+            "/jobs",
+        ];
+        let mut base = self.endpoint_url.trim().trim_end_matches('/').to_string();
+        let lower = base.to_ascii_lowercase();
+        for suffix in OP_SUFFIXES {
+            if lower.ends_with(suffix) {
+                base.truncate(base.len() - suffix.len());
+                break;
+            }
+        }
+        let base_lower = base.to_ascii_lowercase();
+        if base_lower.ends_with("/v1")
+            || base_lower.ends_with("/v1beta/openai")
+            || base_lower.ends_with("/openai")
+            || base_lower.ends_with("/api/v1")
+        {
+            format!("{}/models", base)
+        } else {
+            format!("{}/v1/models", origin_of(&self.endpoint_url))
+        }
+    }
+
+    /// `(primary, fallback)` probe URLs for this node's role and provider.
+    /// An explicit `health_url` always wins as the primary target.
     pub fn probe_targets(&self) -> (String, String) {
         let origin = origin_of(&self.endpoint_url);
         let health = format!("{}/health", origin);
-        let models = format!("{}/v1/models", origin);
-        let (kind_primary, kind_fallback) = match probe_kind(&self.role) {
-            ProbeKind::Health => (health.clone(), models.clone()),
-            ProbeKind::Models => (models, health),
+        let models = self.models_probe_url();
+        let is_anthropic = self
+            .provider
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("anthropic"));
+        let (kind_primary, kind_fallback) = if is_anthropic {
+            (models, health)
+        } else {
+            match probe_kind(&self.role) {
+                ProbeKind::Health => (health, models),
+                ProbeKind::Models => (models, health),
+            }
         };
         match &self.health_url {
             Some(explicit) => (explicit.clone(), kind_fallback),
@@ -282,7 +376,13 @@ pub fn force_model_multipart(body: &[u8], content_type: &str, model: &str) -> Op
     let boundary = content_type
         .split(';')
         .map(str::trim)
-        .find_map(|p| p.strip_prefix("boundary="))?
+        .find_map(|p| {
+            if p.len() >= 9 && p[..9].eq_ignore_ascii_case("boundary=") {
+                Some(&p[9..])
+            } else {
+                None
+            }
+        })?
         .trim_matches('"');
     let delim = format!("--{}", boundary);
     let delim = delim.as_bytes();
@@ -295,7 +395,11 @@ pub fn force_model_multipart(body: &[u8], content_type: &str, model: &str) -> Op
                 return part.to_vec();
             };
             let headers = String::from_utf8_lossy(&part[..head_end]);
-            if !headers.contains("name=\"model\"") {
+            let is_model_field = headers
+                .split([';', '\r', '\n'])
+                .map(str::trim)
+                .any(|tok| tok == "name=\"model\"");
+            if !is_model_field {
                 return part.to_vec();
             }
             let value = &part[head_end + 4..];
@@ -404,29 +508,30 @@ pub fn migrate_audio_overrides(
     migrated
 }
 
-/// Strips any known API path suffix, leaving `scheme://host[:port]`.
+/// Extracts `scheme://host[:port]` regardless of path suffixes (`/v1beta/openai`,
+/// `/openai`, `/image`, `/v1/convert/file`, etc.).
 pub(crate) fn origin_of(url: &str) -> String {
-    const SUFFIXES: &[&str] = &[
-        "/v1/chat/completions",
-        "/v1/completions",
-        "/v1/images/generations",
-        "/v1/video/generations",
-        "/v1/audio/speech",
-        "/v1/audio/transcriptions",
-        "/v1/embeddings",
-        "/v1/rerank",
-        "/chat/completions",
-        "/v1",
-    ];
-    let mut base = url.trim_end_matches('/').to_string();
-    let lower = base.to_lowercase();
-    for suffix in SUFFIXES {
-        if lower.ends_with(suffix) {
-            base.truncate(base.len() - suffix.len());
-            break;
+    let trimmed = url.trim().trim_end_matches('/');
+    if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+        if let Some(host) = parsed.host_str() {
+            let host_fmt = if host.contains(':') && !host.starts_with('[') {
+                format!("[{}]", host)
+            } else {
+                host.to_string()
+            };
+            return match parsed.port() {
+                Some(p) => format!("{}://{}:{}", parsed.scheme(), host_fmt, p),
+                None => format!("{}://{}", parsed.scheme(), host_fmt),
+            };
         }
     }
-    base.trim_end_matches('/').to_string()
+    match trimmed.find("://") {
+        Some(i) => match trimmed[i + 3..].find('/') {
+            Some(j) => trimmed[..i + 3 + j].to_string(),
+            None => trimmed.to_string(),
+        },
+        None => trimmed.to_string(),
+    }
 }
 
 fn now_ts() -> String {
@@ -484,32 +589,69 @@ impl UpstreamRegistry {
     /// Registers or updates a node. Matching happens by explicit id first,
     /// then by (role, endpoint_url) so repeated PUTs stay idempotent.
     pub fn upsert(&mut self, role: &str, req: RegisterUpstreamRequest) -> UpsertResult {
-        let url = req.endpoint_url.unwrap_or_default();
+        let host_gateway = std::env::var("CASCADE_HOST_GATEWAY")
+            .is_ok_and(|v| v.eq_ignore_ascii_case("true"));
+
+        // Deduplicate explicit id across roles so moving a node/provider from
+        // one role to another never leaves a ghost duplicate in the old role.
+        if let Some(ref req_id) = req.id {
+            for (r, nodes) in self.roles.iter_mut() {
+                if r != role {
+                    nodes.retain(|n| n.id != *req_id);
+                }
+            }
+        }
+
+        let existing_provider = req.id.as_ref().and_then(|id| {
+            self.roles
+                .get(role)
+                .and_then(|p| p.iter().find(|n| &n.id == id))
+                .and_then(|n| n.provider.clone())
+        });
+        let effective_provider = req.provider.as_deref().or(existing_provider.as_deref());
+
+        let normalized_url = req
+            .endpoint_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|raw| {
+                let bridged = resolve_host_gateway_url(raw, host_gateway);
+                normalize_for_provider(role, &bridged, effective_provider)
+            });
+        let normalized_health_url = req
+            .health_url
+            .as_deref()
+            .map(|u| resolve_host_gateway_url(u, host_gateway));
+
         let pool = self.roles.entry(role.to_string()).or_default();
 
         let existing_pos = pool
             .iter()
             .position(|n| Some(&n.id) == req.id.as_ref())
             .or_else(|| {
-                pool.iter()
-                    .position(|n| n.role == role && n.endpoint_url == url)
+                normalized_url.as_ref().and_then(|u| {
+                    pool.iter().position(|n| n.role == role && &n.endpoint_url == u)
+                })
             });
 
         match existing_pos {
             Some(pos) => {
                 let node = &mut pool[pos];
-                if node.endpoint_url != url {
-                    // New target: reset runtime health state.
-                    node.healthy = true;
-                    node.consecutive_failures = 0;
-                    node.last_latency_ms = None;
+                if let Some(url) = normalized_url {
+                    if node.endpoint_url != url {
+                        // New target: reset runtime health and latency state.
+                        node.healthy = true;
+                        node.consecutive_failures = 0;
+                        node.last_latency_ms = None;
+                        node.latency_ema_ms = None;
+                    }
+                    node.endpoint_url = url;
                 }
-                node.endpoint_url = url.clone();
                 if req.engine.is_some() {
                     node.engine = req.engine;
                 }
-                if req.bearer_token.is_some() {
-                    node.bearer_token = req.bearer_token;
+                if let Some(tok) = req.bearer_token {
+                    node.bearer_token = if tok.trim().is_empty() { None } else { Some(tok) };
                 }
                 if let Some(w) = req.weight {
                     node.weight = w.clamp(1, 64);
@@ -524,8 +666,8 @@ impl UpstreamRegistry {
                 if req.cost_per_hour.is_some() {
                     node.cost_per_hour = req.cost_per_hour;
                 }
-                if req.health_url.is_some() {
-                    node.health_url = req.health_url;
+                if normalized_health_url.is_some() {
+                    node.health_url = normalized_health_url;
                 }
                 if req.model.is_some() {
                     node.model = req.model;
@@ -533,16 +675,17 @@ impl UpstreamRegistry {
                 if let Some(enabled) = req.enabled {
                     node.active = enabled;
                 }
-                info!("UPSTREAM_UPDATED: role={} id={} url={}", role, node.id, url);
+                info!("UPSTREAM_UPDATED: role={} id={} url={}", role, node.id, node.endpoint_url);
                 UpsertResult { node: node.clone(), created: false }
             }
             None => {
+                let url = normalized_url.unwrap_or_default();
                 let node = UpstreamNode {
                     id: req.id.clone().unwrap_or_else(|| generated_id(role, &url)),
                     role: role.to_string(),
                     endpoint_url: url.clone(),
                     engine: req.engine,
-                    bearer_token: req.bearer_token,
+                    bearer_token: req.bearer_token.filter(|t| !t.trim().is_empty()),
                     weight: req.weight.unwrap_or(1).clamp(1, 64),
                     max_context_length: req.max_context_length,
                     active: req.enabled.unwrap_or(true),
@@ -554,7 +697,7 @@ impl UpstreamRegistry {
                     label: req.label,
                     provider: req.provider,
                     cost_per_hour: req.cost_per_hour,
-                    health_url: req.health_url,
+                    health_url: normalized_health_url,
                     model: req.model,
                     registered_at: now_ts(),
                 };
@@ -611,7 +754,7 @@ impl UpstreamRegistry {
     /// `pick`, but without consuming a round-robin slot). Used to report which
     /// model a role is actually serving.
     pub fn get_by_role_active(&self, role: &str) -> Option<UpstreamNode> {
-        self.pick(role)
+        self.pick_with_advance(role, false)
     }
 
     /// True when at least one active + healthy node exists for the role.
@@ -630,6 +773,62 @@ impl UpstreamRegistry {
     /// (freshly registered) are served first via weighted round-robin until
     /// they build measurements — otherwise they would never receive traffic.
     pub fn pick(&self, role: &str) -> Option<UpstreamNode> {
+        self.pick_with_advance(role, true)
+    }
+
+    /// Returns all active + healthy nodes for `role`, ordered with the
+    /// strategy's preferred node first followed by remaining peers for failover.
+    pub fn pick_candidates(&self, role: &str) -> Vec<UpstreamNode> {
+        let mut candidates: Vec<UpstreamNode> = self
+            .roles
+            .get(role)
+            .map(|pool| {
+                pool.iter()
+                    .filter(|n| n.active && n.healthy)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if candidates.is_empty() {
+            return candidates;
+        }
+        candidates.sort_by(|a, b| a.id.cmp(&b.id));
+        if self.strategy == RoutingStrategy::LeastLatency {
+            let unmeasured: Vec<UpstreamNode> = candidates
+                .iter()
+                .filter(|n| n.latency_ema_ms.is_none())
+                .cloned()
+                .collect();
+            let first = if !unmeasured.is_empty() {
+                self.weighted_round_robin(role, &unmeasured, true)
+            } else {
+                candidates.sort_by_key(|n| n.latency_ema_ms.unwrap_or(u64::MAX));
+                return candidates;
+            };
+            if let Some(first_node) = first {
+                let mut ordered = vec![first_node.clone()];
+                for c in candidates {
+                    if c.id != first_node.id {
+                        ordered.push(c);
+                    }
+                }
+                return ordered;
+            }
+        }
+        if let Some(first_node) = self.weighted_round_robin(role, &candidates, true) {
+            let mut ordered = vec![first_node.clone()];
+            for c in candidates {
+                if c.id != first_node.id {
+                    ordered.push(c);
+                }
+            }
+            ordered
+        } else {
+            candidates
+        }
+    }
+
+    fn pick_with_advance(&self, role: &str, advance: bool) -> Option<UpstreamNode> {
         let mut candidates: Vec<UpstreamNode> = self
             .roles
             .get(role)
@@ -653,23 +852,31 @@ impl UpstreamRegistry {
                     .cloned()
                     .collect();
                 if !unmeasured.is_empty() {
-                    self.weighted_round_robin(role, &unmeasured)
+                    self.weighted_round_robin(role, &unmeasured, advance)
                 } else {
                     candidates.sort_by_key(|n| n.latency_ema_ms.unwrap_or(u64::MAX));
                     candidates.into_iter().next()
                 }
             }
-            RoutingStrategy::RoundRobin => self.weighted_round_robin(role, &candidates),
+            RoutingStrategy::RoundRobin => self.weighted_round_robin(role, &candidates, advance),
         }
     }
 
-    fn weighted_round_robin(&self, role: &str, candidates: &[UpstreamNode]) -> Option<UpstreamNode> {
+    fn weighted_round_robin(
+        &self,
+        role: &str,
+        candidates: &[UpstreamNode],
+        advance: bool,
+    ) -> Option<UpstreamNode> {
         let expanded: Vec<&UpstreamNode> = candidates
             .iter()
             .flat_map(|n| std::iter::repeat_n(n, n.weight as usize))
             .collect();
         let idx = match self.counters.get(role) {
-            Some(counter) => counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            Some(counter) if advance => {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            }
+            Some(counter) => counter.load(std::sync::atomic::Ordering::Relaxed),
             None => 0,
         };
         Some(expanded[(idx as usize) % expanded.len()].clone())
@@ -761,18 +968,60 @@ pub fn spawn_health_prober(state: std::sync::Arc<crate::state::GatewayState>) {
     });
 }
 
-/// One GET probe. `None` means the endpoint does not exist on that server
-/// (404/405) and the caller should try its fallback; `Some(alive)` otherwise.
-/// Nodes behind an API key answer 401 without the bearer, so it is attached.
-async fn probe_once(client: &reqwest::Client, url: &str, bearer: Option<&str>) -> Option<bool> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeOutcome {
+    Alive,
+    NotFound,
+    AuthOrBadRequest,
+    Down,
+}
+
+/// One GET probe. Distinguishes 2xx/3xx (`Alive`), 404/405 (`NotFound`),
+/// 400/401/403 (`AuthOrBadRequest` — may succeed on fallback `/v1/models`),
+/// and 5xx / transport errors (`Down`).
+/// Anthropic nodes use `x-api-key` + `anthropic-version` instead of Bearer.
+async fn probe_once(
+    client: &reqwest::Client,
+    url: &str,
+    bearer: Option<&str>,
+    provider: Option<&str>,
+) -> ProbeOutcome {
     let mut req = client.get(url);
-    if let Some(token) = bearer.filter(|t| !t.is_empty()) {
+    let is_anthropic = provider.is_some_and(|p| p.eq_ignore_ascii_case("anthropic"));
+    if is_anthropic {
+        req = req.header("anthropic-version", "2023-06-01");
+        if let Some(token) = bearer.filter(|t| !t.trim().is_empty()) {
+            req = req.header("x-api-key", token);
+        }
+    } else if let Some(token) = bearer.filter(|t| !t.trim().is_empty()) {
         req = req.bearer_auth(token);
     }
     match req.send().await {
-        Ok(r) if matches!(r.status().as_u16(), 404 | 405) => None,
-        Ok(r) => Some(r.status().is_success() || r.status().is_redirection()),
-        Err(_) => Some(false),
+        Ok(r) if r.status().is_success() || r.status().is_redirection() => ProbeOutcome::Alive,
+        Ok(r) if matches!(r.status().as_u16(), 404 | 405) => ProbeOutcome::NotFound,
+        Ok(r) if matches!(r.status().as_u16(), 400 | 401 | 403) => ProbeOutcome::AuthOrBadRequest,
+        Ok(_) | Err(_) => ProbeOutcome::Down,
+    }
+}
+
+async fn probe_node(
+    client: &reqwest::Client,
+    primary: &str,
+    fallback: &str,
+    bearer: Option<&str>,
+    provider: Option<&str>,
+) -> bool {
+    match probe_once(client, primary, bearer, provider).await {
+        ProbeOutcome::Alive => true,
+        ProbeOutcome::Down => false,
+        ProbeOutcome::NotFound => matches!(
+            probe_once(client, fallback, bearer, provider).await,
+            ProbeOutcome::Alive | ProbeOutcome::NotFound
+        ),
+        ProbeOutcome::AuthOrBadRequest => matches!(
+            probe_once(client, fallback, bearer, provider).await,
+            ProbeOutcome::Alive
+        ),
     }
 }
 
@@ -782,10 +1031,18 @@ pub async fn run_health_sweep(
     state: &std::sync::Arc<crate::state::GatewayState>,
     client: &reqwest::Client,
 ) {
-    // (id, primary probe, fallback probe, bearer) per node; the probe kind is
-    // role-specific (see `probe_kind`), so audio/image/embedding nodes never
-    // receive a chat-style probe.
-    let targets: Vec<(String, String, String, Option<String>)> = state
+    // (id, primary probe, fallback probe, bearer, provider) per node; the probe
+    // kind is role/provider-specific, so audio/image/embedding/anthropic nodes
+    // never receive an incompatible probe.
+    struct ProbeTarget {
+        id: String,
+        primary: String,
+        fallback: String,
+        bearer: Option<String>,
+        provider: Option<String>,
+    }
+
+    let targets: Vec<ProbeTarget> = state
         .registry
         .read()
         .await
@@ -793,7 +1050,13 @@ pub async fn run_health_sweep(
         .iter()
         .map(|n| {
             let (primary, fallback) = n.probe_targets();
-            (n.id.clone(), primary, fallback, n.bearer_token.clone())
+            ProbeTarget {
+                id: n.id.clone(),
+                primary,
+                fallback,
+                bearer: n.bearer_token.clone(),
+                provider: n.provider.clone(),
+            }
         })
         .collect();
     if targets.is_empty() {
@@ -802,14 +1065,17 @@ pub async fn run_health_sweep(
 
     let threshold = state.config.health_failure_threshold;
     let results = futures_util::stream::iter(targets)
-        .map(|(id, primary, fallback, bearer)| async move {
+        .map(|t| async move {
             let start = Instant::now();
-            let ok = match probe_once(client, &primary, bearer.as_deref()).await {
-                Some(alive) => alive,
-                // Endpoint missing on this server (404/405): try the other probe.
-                None => probe_once(client, &fallback, bearer.as_deref()).await.unwrap_or(false),
-            };
-            (id, ok, start.elapsed().as_millis() as u64)
+            let ok = probe_node(
+                client,
+                &t.primary,
+                &t.fallback,
+                t.bearer.as_deref(),
+                t.provider.as_deref(),
+            )
+            .await;
+            (t.id, ok, start.elapsed().as_millis() as u64)
         })
         .buffer_unordered(16)
         .collect::<Vec<_>>()
@@ -899,7 +1165,7 @@ mod tests {
             RegisterUpstreamRequest { id: Some(a.node.id.clone()), ..req("http://b:8080/v1") },
         );
         assert!(!c.created);
-        assert_eq!(c.node.endpoint_url, "http://b:8080/v1");
+        assert_eq!(c.node.endpoint_url, "http://b:8080/v1/chat/completions");
         assert_eq!(reg.nodes().len(), 1);
     }
 
@@ -1079,5 +1345,131 @@ mod tests {
         UpstreamRegistry::default()
             .upsert("main", req(url))
             .node
+    }
+
+    #[test]
+    fn origin_of_strips_arbitrary_provider_paths() {
+        assert_eq!(
+            origin_of("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"),
+            "https://generativelanguage.googleapis.com"
+        );
+        assert_eq!(origin_of("https://text.pollinations.ai/openai"), "https://text.pollinations.ai");
+        assert_eq!(origin_of("https://gen.pollinations.ai/image"), "https://gen.pollinations.ai");
+        assert_eq!(origin_of("http://docling:5001/v1/convert/file"), "http://docling:5001");
+    }
+
+    #[test]
+    fn upsert_clears_bearer_on_empty_resets_ema_and_dedups_across_roles() {
+        let mut reg = UpstreamRegistry::default();
+        let mut init = req("http://a:8080/v1");
+        init.id = Some("node-1".into());
+        init.bearer_token = Some("secret".into());
+        let res = reg.upsert("main", init);
+        assert_eq!(res.node.endpoint_url, "http://a:8080/v1/chat/completions");
+        assert_eq!(res.node.bearer_token.as_deref(), Some("secret"));
+
+        reg.record_request_latency("node-1", 120);
+        assert_eq!(reg.get("node-1").unwrap().latency_ema_ms, Some(120));
+
+        // Moving node-1 to auxiliary with a new URL & empty bearer clears bearer,
+        // resets latency_ema_ms, and removes node-1 from main.
+        let upd = RegisterUpstreamRequest {
+            id: Some("node-1".into()),
+            endpoint_url: Some("http://b:11434".into()),
+            bearer_token: Some(String::new()),
+            ..Default::default()
+        };
+        let res2 = reg.upsert("auxiliary", upd);
+        assert_eq!(res2.node.role, "auxiliary");
+        assert_eq!(res2.node.endpoint_url, "http://b:11434/v1/chat/completions");
+        assert_eq!(res2.node.bearer_token, None);
+        assert_eq!(res2.node.latency_ema_ms, None);
+        assert_eq!(reg.nodes().len(), 1);
+    }
+
+    #[test]
+    fn get_by_role_active_does_not_mutate_rr_cursor() {
+        let mut reg = UpstreamRegistry::default();
+        let mut r1 = req("http://n1:8080/v1/chat/completions");
+        r1.id = Some("a".into());
+        let mut r2 = req("http://n2:8080/v1/chat/completions");
+        r2.id = Some("b".into());
+        reg.upsert("main", r1);
+        reg.upsert("main", r2);
+
+        let peek1 = reg.get_by_role_active("main").unwrap().id;
+        let peek2 = reg.get_by_role_active("main").unwrap().id;
+        assert_eq!(peek1, peek2);
+        let picked = reg.pick("main").unwrap().id;
+        assert_eq!(picked, peek1);
+    }
+
+    #[test]
+    fn force_model_multipart_ignores_filename_model() {
+        let body = b"--XB\r\nContent-Disposition: form-data; name=\"file\"; filename=\"model\"\r\n\r\nAUDIO\r\n--XB\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nold\r\n--XB--\r\n";
+        let out = force_model_multipart(body, "multipart/form-data; boundary=XB", "new").unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("filename=\"model\"\r\n\r\nAUDIO\r\n"));
+        assert!(text.contains("name=\"model\"\r\n\r\nnew\r\n"));
+    }
+
+    #[tokio::test]
+    async fn probe_node_supports_anthropic_headers_and_401_404_fallbacks() {
+        use axum::{http::HeaderMap, response::IntoResponse, routing::get, Router};
+        let app = Router::new()
+            .route("/health", get(|| async { axum::http::StatusCode::UNAUTHORIZED }))
+            .route(
+                "/v1/models",
+                get(|headers: HeaderMap| async move {
+                    if headers.get("x-api-key").and_then(|v| v.to_str().ok()) == Some("sk-ant")
+                        && headers.contains_key("anthropic-version")
+                    {
+                        axum::http::StatusCode::OK.into_response()
+                    } else {
+                        axum::http::StatusCode::UNAUTHORIZED.into_response()
+                    }
+                }),
+            )
+            .route("/only404/health", get(|| async { axum::http::StatusCode::NOT_FOUND }))
+            .route("/only404/v1/models", get(|| async { axum::http::StatusCode::NOT_FOUND }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{}", addr);
+
+        let client = reqwest::Client::new();
+        // Anthropic: primary /v1/models with x-api-key + anthropic-version -> true
+        assert!(
+            probe_node(
+                &client,
+                &format!("{}/v1/models", base),
+                &format!("{}/health", base),
+                Some("sk-ant"),
+                Some("anthropic"),
+            )
+            .await
+        );
+        // Non-anthropic: primary 401 -> fallback /v1/models (also 401 without anthropic headers) -> false
+        assert!(
+            !probe_node(
+                &client,
+                &format!("{}/health", base),
+                &format!("{}/v1/models", base),
+                Some("wrong"),
+                None,
+            )
+            .await
+        );
+        // 404 on both primary and fallback -> true (404-only worker stays in pool)
+        assert!(
+            probe_node(
+                &client,
+                &format!("{}/only404/health", base),
+                &format!("{}/only404/v1/models", base),
+                None,
+                None,
+            )
+            .await
+        );
     }
 }

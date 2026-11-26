@@ -38,9 +38,13 @@ const LINGUA_MIN_CHARS: usize = 20;
 
 /// German function words. Precise enough to trust on short fragments, where
 /// the statistical detector is not — this runs first and is what makes
-/// "Hallo, was gilt?" resolve to `de` instead of `UNKNOWN_LANG`.
-const GERMAN_INDICATORS: [&str; 14] = [
-    " ist ", " die ", " der ", " das ", " nicht ", " bist ", " wer ", " was ", " wie ", " ä", " ö",
+/// "Hallo, wie geht es?" resolve to `de` instead of `UNKNOWN_LANG`.
+///
+/// Note: English words `" was "` and `" die "` are intentionally excluded so
+/// English questions ("What was the error?", "Why did it die?") are not
+/// misclassified as German.
+const GERMAN_INDICATORS: [&str; 12] = [
+    " ist ", " der ", " das ", " nicht ", " bist ", " wer ", " wie ", " ä", " ö",
     " ü", "ß", " ich ",
 ];
 
@@ -100,7 +104,7 @@ pub fn extract_text(messages: &[ChatMessage]) -> String {
             }
         }
     }
-    info!(
+    debug!(
         "EXTRACT_TEXT: final_aggregated_length={}, text_preview={:?}",
         text.len(),
         text.chars().take(200).collect::<String>()
@@ -135,11 +139,22 @@ pub fn get_small_model_system_prompt(language: &str) -> String {
     format!("{}{}", base, FALLBACK_INSTRUCTION)
 }
 
-/// Append the cascade fallback instruction to the active system message.
-/// The instruction tells the small model to emit `<CASCADE_FALLBACK>` when
-/// the task exceeds its capability, which the stream parser then reroutes.
+/// Append the cascade fallback instruction to the active system message, or
+/// insert a system message if none exists yet (e.g. English prompts where
+/// `inject_language_prompt` skipped adding one).
 pub fn append_fallback_instruction(payload: &mut ChatCompletionRequest) {
     if let Some(sys_msg) = payload.messages.iter_mut().find(|m| m.role == "system") {
+        let already_present = match &sys_msg.content {
+            Some(MessageContent::Text(t)) => t.contains("<CASCADE_FALLBACK>"),
+            Some(MessageContent::Parts(parts)) => parts.iter().any(|p| match p {
+                MessageContentPart::Text { text } => text.contains("<CASCADE_FALLBACK>"),
+                _ => false,
+            }),
+            None => false,
+        };
+        if already_present {
+            return;
+        }
         let suffix = FALLBACK_INSTRUCTION.to_string();
         match &mut sys_msg.content {
             Some(MessageContent::Text(text)) => {
@@ -149,9 +164,24 @@ pub fn append_fallback_instruction(payload: &mut ChatCompletionRequest) {
                 parts.push(MessageContentPart::Text { text: suffix });
             }
             None => {
-                sys_msg.content = Some(MessageContent::Text(suffix));
+                sys_msg.content = Some(MessageContent::Text(
+                    FALLBACK_INSTRUCTION.trim_start().to_string(),
+                ));
             }
         }
+    } else {
+        payload.messages.insert(
+            0,
+            ChatMessage {
+                role: "system".to_string(),
+                content: Some(MessageContent::Text(
+                    FALLBACK_INSTRUCTION.trim_start().to_string(),
+                )),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+        );
     }
 }
 
@@ -263,7 +293,7 @@ mod tests {
     #[test]
     fn short_german_fragment_is_detected() {
         assert_eq!(
-            detect_language(&request(user("Hallo, was gilt hier?")).messages),
+            detect_language(&request(user("Hallo, wie ist das?")).messages),
             "de"
         );
     }
@@ -354,5 +384,45 @@ mod tests {
             }
             other => panic!("expected parts, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn english_with_was_or_die_is_not_classified_as_german() {
+        assert_eq!(
+            detect_language(&request(user("What was the error in the logs?")).messages),
+            UNKNOWN_LANG
+        );
+        assert_eq!(
+            detect_language(&request(user("Why did the worker die?")).messages),
+            UNKNOWN_LANG
+        );
+    }
+
+    #[test]
+    fn append_fallback_instruction_inserts_system_message_when_missing() {
+        let mut payload = request(user("Hello world"));
+        append_fallback_instruction(&mut payload);
+        assert_eq!(payload.messages.len(), 2);
+        assert_eq!(payload.messages[0].role, "system");
+        assert!(first_system(&payload).unwrap().contains("<CASCADE_FALLBACK>"));
+
+        // Idempotent when called a second time.
+        let before = first_system(&payload).unwrap();
+        append_fallback_instruction(&mut payload);
+        assert_eq!(payload.messages.len(), 2);
+        assert_eq!(first_system(&payload).unwrap(), before);
+    }
+
+    #[test]
+    fn append_fallback_instruction_appends_to_existing_system_message() {
+        let mut payload = request(json!([
+            { "role": "system", "content": "Be concise." },
+            { "role": "user", "content": "Hello" },
+        ]));
+        append_fallback_instruction(&mut payload);
+        assert_eq!(payload.messages.len(), 2);
+        let sys = first_system(&payload).unwrap();
+        assert!(sys.starts_with("Be concise."));
+        assert!(sys.contains("<CASCADE_FALLBACK>"));
     }
 }

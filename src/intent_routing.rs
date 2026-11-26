@@ -154,36 +154,20 @@ const META_KEYWORDS_EN: &[&str] = &[
 
 // ── Intent detection ──────────────────────────────────────────────────────────
 
-fn classify_by_keywords(lowercase: &str, keywords: &[&str]) -> usize {
-    keywords.iter().filter(|kw| lowercase.contains(*kw)).count()
+fn classify_bilingual(lowercase: &str, de: &[&str], en: &[&str]) -> usize {
+    let de_hits = de.iter().filter(|kw| lowercase.contains(**kw)).count();
+    let en_hits = en
+        .iter()
+        .filter(|kw| !de.contains(kw) && lowercase.contains(**kw))
+        .count();
+    de_hits + en_hits
 }
 
 fn detect_intent_class(lowercase: &str) -> Intent {
-    let lang = if lowercase.contains(" die ") || lowercase.contains(" der ") || lowercase.contains(" das ") {
-        "de"
-    } else {
-        "en"
-    };
-
-    let (plan_kw, design_kw, sec_kw, meta_kw) = match lang {
-        "de" => (
-            PLANNING_KEYWORDS_DE,
-            DESIGN_KEYWORDS_DE,
-            SECURITY_KEYWORDS_DE,
-            META_KEYWORDS_DE,
-        ),
-        _ => (
-            PLANNING_KEYWORDS_EN,
-            DESIGN_KEYWORDS_EN,
-            SECURITY_KEYWORDS_EN,
-            META_KEYWORDS_EN,
-        ),
-    };
-
-    let plan_score  = classify_by_keywords(lowercase, plan_kw);
-    let design_score = classify_by_keywords(lowercase, design_kw);
-    let sec_score   = classify_by_keywords(lowercase, sec_kw);
-    let meta_score  = classify_by_keywords(lowercase, meta_kw);
+    let plan_score = classify_bilingual(lowercase, PLANNING_KEYWORDS_DE, PLANNING_KEYWORDS_EN);
+    let design_score = classify_bilingual(lowercase, DESIGN_KEYWORDS_DE, DESIGN_KEYWORDS_EN);
+    let sec_score = classify_bilingual(lowercase, SECURITY_KEYWORDS_DE, SECURITY_KEYWORDS_EN);
+    let meta_score = classify_bilingual(lowercase, META_KEYWORDS_DE, META_KEYWORDS_EN);
 
     let max = plan_score.max(design_score).max(sec_score).max(meta_score);
     if max == 0 {
@@ -286,6 +270,7 @@ pub struct LogprobMonitor {
     window: Vec<f64>,
     pos: usize,
     count: usize,
+    threshold: f64,
 }
 
 impl Default for LogprobMonitor {
@@ -300,6 +285,26 @@ impl LogprobMonitor {
             window: vec![0.0; MA_WINDOW],
             pos: 0,
             count: 0,
+            threshold: MA_THRESHOLD,
+        }
+    }
+
+    /// Build a monitor from the gateway's `CONFIDENCE_THRESHOLD` (probability in
+    /// `[0.0, 1.0]`, e.g. `0.7` -> `ln(0.7)`). Negative values are accepted
+    /// directly as raw logprob thresholds; `0.0` disables uncertainty triggers.
+    pub fn with_confidence_threshold(confidence_threshold: f64) -> Self {
+        let threshold = if confidence_threshold < 0.0 {
+            confidence_threshold
+        } else if confidence_threshold <= 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            confidence_threshold.min(1.0).ln()
+        };
+        Self {
+            window: vec![0.0; MA_WINDOW],
+            pos: 0,
+            count: 0,
+            threshold,
         }
     }
 
@@ -320,7 +325,7 @@ impl LogprobMonitor {
     }
 
     pub fn is_uncertain(&self) -> bool {
-        self.count >= 3 && self.moving_average() < MA_THRESHOLD
+        self.count >= 3 && self.moving_average() < self.threshold
     }
 }
 
@@ -333,18 +338,8 @@ pub fn contains_fallback_tag(chunk: &str) -> bool {
     chunk.contains(FALLBACK_TAG)
 }
 
-/// Extract token-level logprobs from an SSE chunk and feed them into the monitor.
-/// Returns true when the MA over the last tokens drops below the threshold.
-pub fn check_chunk_logprobs(chunk: &str, monitor: &mut LogprobMonitor) -> bool {
-    // Fast-path: no logprobs array in this chunk.
-    if !chunk.contains("\"logprobs\"") || !chunk.contains("\"content\"") {
-        return false;
-    }
-    // SSE chunks carry a "data: " prefix — strip it before JSON parsing.
-    let trimmed = chunk.trim();
-    let trimmed = trimmed.strip_prefix("data: ").unwrap_or(trimmed);
-    let trimmed = trimmed.strip_prefix("data:").unwrap_or(trimmed).trim();
-    let Ok(val): Result<serde_json::Value, _> = serde_json::from_str(trimmed) else {
+fn check_single_json_logprobs(json_str: &str, monitor: &mut LogprobMonitor) -> bool {
+    let Ok(val): Result<serde_json::Value, _> = serde_json::from_str(json_str) else {
         return false;
     };
     let Some(choices) = val.get("choices").and_then(|c| c.as_array()) else {
@@ -365,6 +360,34 @@ pub fn check_chunk_logprobs(chunk: &str, monitor: &mut LogprobMonitor) -> bool {
             if monitor.push(lp) {
                 any_below = true;
             }
+        }
+    }
+    any_below
+}
+
+/// Extract token-level logprobs from an SSE chunk (or multi-frame SSE buffer)
+/// and feed them into the monitor.
+/// Returns true when the MA over the last tokens drops below the threshold.
+pub fn check_chunk_logprobs(chunk: &str, monitor: &mut LogprobMonitor) -> bool {
+    // Fast-path: no logprobs array in this chunk.
+    if !chunk.contains("\"logprobs\"") || !chunk.contains("\"content\"") {
+        return false;
+    }
+    let trimmed = chunk.trim();
+    let single = trimmed.strip_prefix("data:").unwrap_or(trimmed).trim();
+    if single.starts_with('{') && serde_json::from_str::<serde_json::Value>(single).is_ok() {
+        return check_single_json_logprobs(single, monitor);
+    }
+    // Multi-frame / multi-line buffer: inspect each JSON / `data:` line independently.
+    let mut any_below = false;
+    for line in trimmed.lines() {
+        let line = line.trim();
+        let json_part = line.strip_prefix("data:").unwrap_or(line).trim();
+        if json_part.is_empty() || json_part == "[DONE]" {
+            continue;
+        }
+        if check_single_json_logprobs(json_part, monitor) {
+            any_below = true;
         }
     }
     any_below
@@ -575,5 +598,92 @@ mod tests {
         let result = inspect_intent(&payload);
         // System-prompt mode + tools → direct_to_large
         assert!(result.direct_to_large);
+    }
+
+    #[test]
+    fn bilingual_intent_detects_en_keywords_even_with_german_articles() {
+        let payload = ChatCompletionRequest {
+            model: "test".into(),
+            messages: vec![crate::types::ChatMessage {
+                role: "user".into(),
+                content: Some(MessageContent::Text(
+                    "Explain why the system architecture has a vulnerability when die service restarts".into(),
+                )),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            }],
+            stream: None,
+            temperature: None,
+            max_tokens: None,
+            logprobs: None,
+            top_logprobs: None,
+            tools: None,
+            tool_choice: None,
+            functions: None,
+            function_call: None,
+            user: None,
+            stop: None,
+            response_format: None,
+            metadata: None,
+            route_hint: None,
+            stream_options: None,
+        };
+        let result = inspect_intent(&payload);
+        assert!(result.direct_to_large);
+        assert_ne!(result.intent, Intent::General);
+    }
+
+    #[test]
+    fn bilingual_intent_detects_de_keywords_without_articles() {
+        let payload = ChatCompletionRequest {
+            model: "test".into(),
+            messages: vec![crate::types::ChatMessage {
+                role: "user".into(),
+                content: Some(MessageContent::Text(
+                    "Erstelle Projektplan und Implementierungsplan".into(),
+                )),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            }],
+            stream: None,
+            temperature: None,
+            max_tokens: None,
+            logprobs: None,
+            top_logprobs: None,
+            tools: None,
+            tool_choice: None,
+            functions: None,
+            function_call: None,
+            user: None,
+            stop: None,
+            response_format: None,
+            metadata: None,
+            route_hint: None,
+            stream_options: None,
+        };
+        let result = inspect_intent(&payload);
+        assert!(result.direct_to_large);
+        assert_eq!(result.intent, Intent::Planning);
+    }
+
+    #[test]
+    fn logprob_monitor_with_confidence_threshold_honors_probability() {
+        // 0.7 -> ln(0.7) ~= -0.3567
+        let mut m = LogprobMonitor::with_confidence_threshold(0.7);
+        assert!(!m.push(-0.2));
+        assert!(!m.push(-0.2));
+        assert!(!m.push(-0.2)); // avg -0.2 > -0.3567 -> confident
+        assert!(m.push(-1.2)); // avg (-0.6 - 1.2)/4 = -0.45 < -0.3567 -> uncertain
+    }
+
+    #[test]
+    fn check_chunk_logprobs_handles_multi_frame_buffer() {
+        let mut m = LogprobMonitor::with_confidence_threshold(0.7);
+        let multi = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"logprobs\":{\"content\":[{\"token\":\"a\",\"logprob\":-1.0}]}}]}\n\n\
+                     data: {\"choices\":[{\"delta\":{\"content\":\"b\"},\"logprobs\":{\"content\":[{\"token\":\"b\",\"logprob\":-1.0}]}}]}\n\n\
+                     data: {\"choices\":[{\"delta\":{\"content\":\"c\"},\"logprobs\":{\"content\":[{\"token\":\"c\",\"logprob\":-1.0}]}}]}\n\n";
+        assert!(check_chunk_logprobs(multi, &mut m));
     }
 }

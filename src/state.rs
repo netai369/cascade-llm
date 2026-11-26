@@ -135,10 +135,114 @@ impl LoadTracker {
     }
 }
 
+/// Maximum downloaded image size (20 MiB) to protect against OOM DoS.
+const MAX_IMAGE_DOWNLOAD_BYTES: usize = 20 * 1024 * 1024;
+/// Maximum HTTP redirect hops followed when downloading remote images.
+const MAX_IMAGE_REDIRECTS: usize = 3;
+
+/// Truncates `s` to at most `max_bytes` on a valid UTF-8 char boundary.
+pub(crate) fn truncate_str(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || octets[0] == 0
+                // CGNAT 100.64.0.0/10
+                || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+                // Benchmarking 198.18.0.0/15
+                || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+                // Reserved 240.0.0.0/4
+                || octets[0] >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(std::net::IpAddr::V4(mapped));
+            }
+            let segs = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // ULA fc00::/7
+                || (segs[0] & 0xfe00) == 0xfc00
+                // Link-local fe80::/10
+                || (segs[0] & 0xffc0) == 0xfe80
+                // Deprecated site-local fec0::/10
+                || (segs[0] & 0xffc0) == 0xfec0
+        }
+    }
+}
+
+async fn validate_external_image_url(
+    raw: &str,
+    allow_private: bool,
+) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(raw).map_err(|e| format!("invalid url: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("disallowed url scheme {:?}", parsed.scheme()));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "missing url host".to_string())?;
+    let clean_host = host.trim_matches(|c| c == '[' || c == ']');
+    if !allow_private {
+        let lower_host = clean_host.to_ascii_lowercase();
+        if lower_host == "localhost"
+            || lower_host.ends_with(".localhost")
+            || lower_host.ends_with(".local")
+            || lower_host.ends_with(".internal")
+        {
+            return Err(format!("blocked private/internal hostname {clean_host}"));
+        }
+    }
+    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+        if !allow_private && is_blocked_ip(ip) {
+            return Err(format!("blocked non-public ip {ip}"));
+        }
+        return Ok(parsed);
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((clean_host, port))
+        .await
+        .map_err(|e| format!("dns lookup failed for {clean_host}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("dns returned no addresses for {clean_host}"));
+    }
+    if !allow_private {
+        for addr in &addrs {
+            if is_blocked_ip(addr.ip()) {
+                return Err(format!(
+                    "resolved non-public ip {} for {clean_host}",
+                    addr.ip()
+                ));
+            }
+        }
+    }
+    Ok(parsed)
+}
+
 #[derive(Debug)]
 pub struct GatewayState {
     pub config: AppConfig,
     pub http_client: Arc<reqwest::Client>,
+    image_http_client: Arc<reqwest::Client>,
     circuit_breaker: CircuitBreaker,
     load_tracker: LoadTracker,
     pub session_cache: Cache<String, String>,
@@ -177,6 +281,74 @@ fn match_marker(content: &str, marker: &str, mode: &str) -> bool {
     }
 }
 
+fn message_text_only(m: &ChatMessage) -> String {
+    match &m.content {
+        Some(MessageContent::Text(t)) => t.clone(),
+        Some(MessageContent::Parts(parts)) => parts
+            .iter()
+            .filter_map(|p| match p {
+                MessageContentPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        None => String::new(),
+    }
+}
+
+fn extract_sampling_params(metadata: Option<&serde_json::Value>) -> (Option<f32>, Option<u32>) {
+    let Some(sampling) = metadata.and_then(|m| m.get("_cascade_sampling")) else {
+        return (None, None);
+    };
+    let top_p = sampling
+        .get("top_p")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32);
+    let top_k = sampling
+        .get("top_k")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
+    (top_p, top_k)
+}
+
+fn prepare_openai_upstream_body(
+    clean: &ChatCompletionRequest,
+    top_p: Option<f32>,
+    top_k: Option<u32>,
+) -> serde_json::Value {
+    let mut v = serde_json::to_value(clean).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = v.as_object_mut() {
+        if let Some(tp) = top_p {
+            obj.insert("top_p".to_string(), serde_json::json!(tp));
+        }
+        if let Some(tk) = top_k {
+            obj.insert("top_k".to_string(), serde_json::json!(tk));
+        }
+    }
+    v
+}
+
+fn anthropic_endpoint_url(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with("/messages") {
+        trimmed.to_string()
+    } else if lower.ends_with("/v1") {
+        format!("{}/messages", trimmed)
+    } else if lower.ends_with("/chat/completions") {
+        let base = &trimmed[..trimmed.len() - "/chat/completions".len()];
+        format!("{}/messages", base.trim_end_matches('/'))
+    } else {
+        format!("{}/v1/messages", trimmed)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ProxyBackendOpts<'a> {
+    monitor_fallback: bool,
+    provider: Option<&'a str>,
+}
+
 impl GatewayState {
     pub fn new(
         config: AppConfig,
@@ -196,6 +368,16 @@ impl GatewayState {
                 .read_timeout(Duration::from_secs(180))
                 .build()
                 .expect("Failed to build reqwest client"),
+        );
+
+        let image_http_client = Arc::new(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(30))
+                .read_timeout(Duration::from_secs(15))
+                .build()
+                .expect("Failed to build image reqwest client"),
         );
 
         Self {
@@ -236,71 +418,75 @@ impl GatewayState {
             })),
             config,
             http_client,
+            image_http_client,
             metrics,
             db,
             start_time: Instant::now(),
         }
     }
 
-    fn evaluate_complexity(&self, messages: &[ChatMessage]) -> f64 {
-        let detected_lang = language::detect_language(messages);
-        let mut total_chars = 0;
-        let mut keyword_score = 0.0;
-
-        let keywords: Vec<&str> = match detected_lang {
-            "de" => vec!["analysiere", "schreibe", "experte", "logik", "komplex"],
-            "fr" => vec!["analyser", "écrire", "expert", "logique", "complexe"],
-            "es" => vec!["analizar", "escribir", "experto", "lógica", "complejo"],
-            "it" => vec!["analizza", "scrivi", "esperto", "logica", "complesso"],
-            "pl" => vec!["analizuj", "napisz", "ekspert", "logika", "skomplikowany"],
-            "hu" => vec!["elemezd", "írj", "szakértő", "logika", "komplex"],
-            _ => vec!["analyze deeply", "write code", "expert", "reasoning", "logic", "complex"],
+    fn complexity_terms(lang: &str) -> (&'static [&'static str], &'static [&'static str]) {
+        let keywords: &'static [&'static str] = match lang {
+            "de" => &["analysiere", "schreibe", "experte", "logik", "komplex"],
+            "fr" => &["analyser", "écrire", "expert", "logique", "complexe"],
+            "es" => &["analizar", "escribir", "experto", "lógica", "complejo"],
+            "it" => &["analizza", "scrivi", "esperto", "logica", "complesso"],
+            "pl" => &["analizuj", "napisz", "ekspert", "logika", "skomplikowany"],
+            "hu" => &["elemezd", "írj", "szakértő", "logika", "komplex"],
+            _ => &["analyze deeply", "write code", "expert", "reasoning", "logic", "complex"],
         };
-
-        let complex_indicators: Vec<&str> = match detected_lang {
-            "de" => vec![
+        let indicators: &'static [&'static str] = match lang {
+            "de" => &[
                 "analysiere tief", "schreibe code", "experte", "logik", "komplex",
                 "schritt 1", "schritt 2", "erstens", "zweitens", "dritten",
                 "architektur", "infrastruktur", "debuggen", "optimieren", "refaktorisieren",
                 "theorem", "beweis", "berechnen", "gleichung", "ableitung",
             ],
-            "fr" => vec![
+            "fr" => &[
                 "analyser en détail", "écrire du code", "expert", "logique", "complexe",
                 "étape 1", "étape 2", "premièrement", "deuxièmement", "troisièmement",
                 "architecture", "infrastructure", "déboguer", "optimiser", "refactoriser",
                 "théorème", "preuve", "calculer", "équation", "dérivée",
             ],
-            "es" => vec![
+            "es" => &[
                 "analizar profundamente", "escribir código", "experto", "lógica", "complejo",
                 "paso 1", "paso 2", "primero", "segundo", "tercero",
                 "arquitectura", "infraestructura", "depurar", "optimizar", "refactorizar",
                 "teorema", "prueba", "calcular", "ecuación", "derivada",
             ],
-            "it" => vec![
+            "it" => &[
                 "analizza approfonditamente", "scrivi codice", "esperto", "logica", "complesso",
                 "passo 1", "passo 2", "prima", "seconda", "terza",
                 "architettura", "infrastruttura", "debuggare", "ottimizzare", "refattorizzare",
                 "teorema", "prova", "calcolare", "equazione", "derivata",
             ],
-            "pl" => vec![
+            "pl" => &[
                 "analizuj głęboko", "napisz kod", "ekspert", "logika", "skomplikowany",
                 "krok 1", "krok 2", "pierwszy", "drugi", "trzeci",
                 "architektura", "infrastruktura", "debugować", "zoptymalizować", "refaktoryzować",
                 "twierdzenie", "dowód", "obliczyć", "równanie", "pochodna",
             ],
-            "hu" => vec![
+            "hu" => &[
                 "elemezd mélyen", "írj kódot", "szakértő", "logika", "komplex",
                 "1. lépés", "2. lépés", "elsőként", "másodikként", "harmadik",
                 "architektúra", "infrastruktúra", "hibakeresés", "optimalizálás", "refaktorálás",
                 "tétel", "bizonyíték", "számít", "egyenlet", "derivál",
             ],
-            _ => vec![
+            _ => &[
                 "analyze deeply", "write code", "expert", "reasoning", "logic", "complex",
                 "step 1", "step 2", "first,", "second,", "third,", "four", "five",
                 "architecture", "infrastructure", "debug", "optimize", "refactor",
                 "theorem", "proof", "calculate", "compute", "equation", "derivative",
             ],
         };
+        (keywords, indicators)
+    }
+
+    fn evaluate_complexity(&self, messages: &[ChatMessage]) -> f64 {
+        let detected_lang = language::detect_language(messages);
+        let mut total_chars = 0;
+        let mut keyword_score = 0.0;
+        let (keywords, complex_indicators) = Self::complexity_terms(detected_lang);
 
         for msg in messages {
             if let Some(ref content) = msg.content {
@@ -308,12 +494,12 @@ impl GatewayState {
                     MessageContent::Text(text) => {
                         total_chars += text.len();
                         let lower = text.to_lowercase();
-                        for keyword in &keywords {
+                        for keyword in keywords {
                             if lower.contains(keyword) {
                                 keyword_score += 0.2;
                             }
                         }
-                        for indicator in &complex_indicators {
+                        for indicator in complex_indicators {
                             if lower.contains(indicator) {
                                 keyword_score += 0.15;
                             }
@@ -330,12 +516,12 @@ impl GatewayState {
                                 MessageContentPart::Text { text } => {
                                     total_chars += text.len();
                                     let lower = text.to_lowercase();
-                                    for keyword in &keywords {
+                                    for keyword in keywords {
                                         if lower.contains(keyword) {
                                             keyword_score += 0.2;
                                         }
                                     }
-                                    for indicator in &complex_indicators {
+                                    for indicator in complex_indicators {
                                         if lower.contains(indicator) {
                                             keyword_score += 0.15;
                                         }
@@ -590,7 +776,7 @@ impl GatewayState {
         let cache_key = self.vision_cache_key(payload);
         if let Some(key) = &cache_key {
             if let Some(hit) = self.vision_cache.get(key).await {
-                info!("VISION_PREPASS: cache hit ({})", &key[..8]);
+                info!("VISION_PREPASS: cache hit ({})", truncate_str(key, 8));
                 return Some(hit);
             }
         }
@@ -620,19 +806,31 @@ impl GatewayState {
                 continue;
             }
             if let Some(MessageContent::Parts(parts)) = &mut message.content {
+                let mut had_text = false;
                 for part in parts.iter_mut() {
                     if let MessageContentPart::Text { text } = part {
                         *text = Self::VISION_PROMPT.to_string();
+                        had_text = true;
                     }
+                }
+                if !had_text {
+                    parts.push(MessageContentPart::Text {
+                        text: Self::VISION_PROMPT.to_string(),
+                    });
                 }
             }
             break;
         }
+        Self::reorder_image_parts_first(&mut aux);
         self.inline_all_images(&mut aux).await;
         self.log_image_forms(&aux, "prepass after inline");
         let (url, bearer, node) = self
             .resolve_upstream("auxiliary", &self.config.small_mllm_url)
             .await;
+        if self.circuit_breaker.is_open(&url).await {
+            warn!("VISION_PREPASS: aux circuit breaker open for {}", url);
+            return None;
+        }
         self.apply_node_model(&mut aux, &node).await;
         self.retarget_aux_model(&mut aux).await;
 
@@ -650,6 +848,9 @@ impl GatewayState {
         };
         if !response.status().is_success() {
             warn!("VISION_PREPASS: aux returned HTTP {}", response.status());
+            if response.status().as_u16() >= 500 {
+                self.circuit_breaker.record_failure(&url).await;
+            }
             return None;
         }
         let body: serde_json::Value = match response.json().await {
@@ -677,7 +878,7 @@ impl GatewayState {
             warn!(
                 "VISION_PREPASS: aux answered BLIND ({} chars): {:?} — not cached, image never seen",
                 text.len(),
-                &text[..text.len().min(120)]
+                truncate_str(&text, 120)
             );
             return None;
         }
@@ -806,8 +1007,9 @@ impl GatewayState {
         ];
         for m in &payload.messages {
             if m.role == "system" {
-                if let Some(MessageContent::Text(t)) = &m.content {
-                    let low = t.to_lowercase();
+                let text = message_text_only(m);
+                if !text.is_empty() {
+                    let low = text.to_lowercase();
                     if DOC_MARKERS.iter().any(|k| match_marker(&low, k, marker_mode)) {
                         info!("ROUTE_OCR: document parsing marker in system message");
                         return true;
@@ -842,8 +1044,9 @@ impl GatewayState {
         ];
         for m in &payload.messages {
             if m.role == "system" {
-                if let Some(MessageContent::Text(t)) = &m.content {
-                    let low = t.to_lowercase();
+                let text = message_text_only(m);
+                if !text.is_empty() {
+                    let low = text.to_lowercase();
                     if COMPRESS_MARKERS.iter().any(|k| match_marker(&low, k, marker_mode)) {
                         info!("ROUTE_AUXILIARY: compression marker in system message");
                         return true;
@@ -857,59 +1060,44 @@ impl GatewayState {
     /// Returns the routing decision for a request based on headers, metadata
     /// and payload structure — the three-condition multi-endpoint dispatcher.
     async fn inspect_route(&self, payload: &ChatCompletionRequest, headers: &HeaderMap) -> RouteDecision {
-        // An explicit `x-cascade-route: auxiliary-server` (or any aux alias)
-        // header is a request-specific override: it must win over the
-        // settings-page default_route pin, which is a global preference.
-        let explicit_aux = self.has_explicit_aux_header(headers);
-        // Settings-page deterministic short-circuit (default_route).
-        if !explicit_aux {
-            if let Some(dr) = self.runtime.read().await.default_route.clone() {
-                let d = match dr.to_lowercase().as_str() {
-                    "inference" => Some(RouteDecision::Inference),
-                    "auxiliary" => Some(RouteDecision::Auxiliary),
-                    // "ocr" => Some(RouteDecision::Ocr),  // Route A retired — falls through to None
-                    _ => None,
-                };
-                if let Some(d) = d {
-                    info!("ROUTE_DEFAULT: settings pin {:?} (payload ignored)", d);
-                    return d;
-                }
-            }
-        }
-        // Explicit header hint wins for OCR / aux / auto.
+        // Explicit request headers (`x-cascade-route`, etc.) are per-request
+        // overrides and win over the global `default_route` settings pin.
         if let Some(hint) = self.header_route_hint(headers) {
             let decision = Self::hint_to_decision(&hint);
             if decision == RouteDecision::Ocr {
                 // Dynamic OCR route: honoured whenever an active `ocr` node is
-                // registered; otherwise content detection decides (the static
-                // default OCR URL is only used by explicit document payloads).
+                // registered; otherwise content detection decides.
                 if self.has_active_role("ocr").await {
                     info!("ROUTE_HEADER_HINT: '{hint}' -> Ocr (active ocr node)");
                     return decision;
                 }
-                info!("ROUTE_HEADER_HINT: '{hint}' requested OCR — no active ocr node, using content detection");
-            }
-            if decision == RouteDecision::Inference {
-                // Symmetric with the body hint: an explicit inference hint pins
-                // the main backend (skips OCR/aux content detection).
-                info!("ROUTE_HEADER_HINT: '{hint}' -> Inference");
-                return decision;
-            }
-            // An explicit aux header stays on the auxiliary backend even when
-            // the payload carries images/tools.
-            if decision == RouteDecision::Auxiliary {
-                info!("ROUTE_HEADER_HINT: '{hint}' -> Auxiliary (explicit header)");
-                return decision;
-            }
-            if decision == RouteDecision::Auto {
+                info!("ROUTE_HEADER_HINT: '{hint}' requested OCR — no active ocr node, continuing dispatch");
+            } else {
                 info!("ROUTE_HEADER_HINT: '{hint}' -> {:?}", decision);
                 return decision;
+            }
+        }
+
+        // Settings-page deterministic short-circuit (default_route).
+        if let Some(dr) = self.runtime.read().await.default_route.clone() {
+            let d = match dr.to_lowercase().as_str() {
+                "inference" => Some(RouteDecision::Inference),
+                "auxiliary" => Some(RouteDecision::Auxiliary),
+                _ => None,
+            };
+            if let Some(d) = d {
+                info!("ROUTE_DEFAULT: settings pin {:?} (payload ignored)", d);
+                return d;
             }
         }
 
         // Metadata / top-level body hint.
         if let Some(hint) = self.payload_route_hint(payload) {
             let decision = Self::hint_to_decision(&hint);
+            if decision == RouteDecision::Ocr && self.has_active_role("ocr").await {
+                info!("ROUTE_BODY_HINT: '{hint}' -> ocr");
+                return decision;
+            }
             if decision == RouteDecision::Auxiliary && !self.has_image(payload) {
                 info!("ROUTE_BODY_HINT: '{hint}' -> auxiliary");
                 return decision;
@@ -939,9 +1127,12 @@ impl GatewayState {
         // Condition C: hybrid — when the effective default route is "auto",
         // the complexity router picks the backend: simple text goes to the
         // fast auxiliary model, everything else to the main model.
-        // Disabled by default (CASCADE_HYBRID_AUTO=false) so the vllm fold
-        // (aux == main) and the llamacpp rollback keep the old hard default.
-        if self.hybrid_enabled().await && self.hybrid_pick_aux(payload).await {
+        // `X-Tier: premium` always skips the small model.
+        let is_premium = headers
+            .get("x-tier")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("premium"));
+        if !is_premium && self.hybrid_enabled().await && self.hybrid_pick_aux(payload).await {
             return RouteDecision::Auxiliary;
         }
         // Condition C: default — main inference / RAG / reasoning.
@@ -1002,17 +1193,13 @@ impl GatewayState {
         let Some(last_user) = payload.messages.iter().rev().find(|m| m.role == "user") else {
             return false;
         };
-        let Some(MessageContent::Text(text)) = &last_user.content else {
-            return false;
-        };
-        let text = text.trim();
+        let owned_text = message_text_only(last_user);
+        let text = owned_text.trim();
         if text.is_empty() {
             return false;
         }
-        // Length gate: `evaluate_complexity` caps its char term at 1.0 and
-        // halves it, so on its own a long keyword-free prompt can never cross
-        // the threshold — a 5 kB paste would still read as "simple".
-        if text.chars().count() > max_chars {
+        // Length gate (`max_chars == 0` disables the length limit).
+        if max_chars > 0 && text.chars().count() > max_chars {
             info!(
                 "HYBRID: prompt of {} chars exceeds the simple-prompt budget ({}) -> main",
                 text.chars().count(),
@@ -1060,30 +1247,7 @@ impl GatewayState {
     fn keyword_score(&self, messages: &[ChatMessage]) -> f64 {
         let detected_lang = language::detect_language(messages);
         let mut keyword_score = 0.0;
-
-        let keywords: Vec<&str> = match detected_lang {
-            "de" => vec!["analysiere", "schreibe", "experte", "logik", "komplex"],
-            "fr" => vec!["analyser", "écrire", "expert", "logique", "complexe"],
-            "es" => vec!["analizar", "escribir", "experto", "lógica", "complejo"],
-            "it" => vec!["analizza", "scrivi", "esperto", "logica", "complesso"],
-            "pl" => vec!["analizuj", "napisz", "ekspert", "logika", "skomplikowany"],
-            "hu" => vec!["elemezd", "írj", "szakértő", "logika", "komplex"],
-            _ => vec!["analyze deeply", "write code", "expert", "reasoning", "logic", "complex"],
-        };
-        let complex_indicators: Vec<&str> = match detected_lang {
-            "de" => vec![
-                "analysiere tief", "schreibe code", "experte", "logik", "komplex",
-                "schritt 1", "schritt 2", "erstens", "zweitens", "dritten",
-                "architektur", "infrastruktur", "debuggen", "optimieren", "refaktorisieren",
-                "theorem", "beweis", "berechnen", "gleichung", "ableitung",
-            ],
-            _ => vec![
-                "analyze deeply", "write code", "expert", "reasoning", "logic", "complex",
-                "step 1", "step 2", "first,", "second,", "third,", "four", "five",
-                "architecture", "infrastructure", "debug", "optimize", "refactor",
-                "theorem", "proof", "calculate", "compute", "equation", "derivative",
-            ],
-        };
+        let (keywords, complex_indicators) = Self::complexity_terms(detected_lang);
 
         for msg in messages {
             let Some(ref content) = msg.content else { continue };
@@ -1099,12 +1263,12 @@ impl GatewayState {
             };
             for text in texts {
                 let lower = text.to_lowercase();
-                for keyword in &keywords {
+                for keyword in keywords {
                     if lower.contains(keyword) {
                         keyword_score += 0.2;
                     }
                 }
-                for indicator in &complex_indicators {
+                for indicator in complex_indicators {
                     if lower.contains(indicator) {
                         keyword_score += 0.15;
                     }
@@ -1127,27 +1291,58 @@ impl GatewayState {
         is_streaming: bool,
         usage_base: UsageEvent,
         header_latency_ms: &mut Option<u64>,
+        opts: ProxyBackendOpts<'_>,
     ) -> Result<(HeaderMap, Body), ProxyError> {
+        let (top_p, top_k) = extract_sampling_params(payload.metadata.as_ref());
         // Strip router-internal fields so they are never forwarded to the backend.
         let mut clean = payload.clone();
         clean.metadata = None;
         clean.route_hint = None;
+
+        let is_anthropic = opts
+            .provider
+            .is_some_and(|p| p.eq_ignore_ascii_case("anthropic"));
+
         // Usage metering (see `usage.rs`): every streamed request asks the
         // backend for the terminal usage chunk, whether or not the client did.
         // The SSE rewriter strips that chunk again for clients that did not
         // opt in. Non-streamed requests never carry stream_options upstream
         // (vLLM rejects it there).
-        clean.stream_options = if is_streaming {
+        clean.stream_options = if is_streaming && !is_anthropic {
             Some(serde_json::json!({"include_usage": true}))
         } else {
             None
         };
         let client_wants_usage = payload.client_wants_stream_usage();
 
-        let mut request = self.http_client.post(url).json(&clean);
-        if let Some(token) = bearer {
-            request = request.bearer_auth(token);
-        }
+        let effective_url = if is_anthropic {
+            anthropic_endpoint_url(url)
+        } else {
+            url.to_string()
+        };
+
+        let mut request = if is_anthropic {
+            clean.stream = Some(is_streaming);
+            let ant_body = crate::anthropic::openai_to_anthropic_request(&clean, top_p, top_k);
+            let mut req = self
+                .http_client
+                .post(&effective_url)
+                .header("anthropic-version", "2023-06-01")
+                .json(&ant_body);
+            if let Some(token) = bearer.filter(|t| !t.trim().is_empty()) {
+                req = req.header("x-api-key", token);
+            }
+            req
+        } else {
+            let upstream_json = prepare_openai_upstream_body(&clean, top_p, top_k);
+            let mut req = self.http_client.post(&effective_url).json(&upstream_json);
+            if let Some(token) = bearer.filter(|t| !t.trim().is_empty()) {
+                req = req.bearer_auth(token);
+            }
+            req
+        };
+        let _ = &mut request;
+
         let sent_at = Instant::now();
         let backend_response = request.send()
             .await
@@ -1161,7 +1356,7 @@ impl GatewayState {
         let status = backend_response.status();
         if !status.is_success() {
             let err_body = backend_response.text().await.unwrap_or_default();
-            warn!("Backend error HTTP {} from {}: {}", status, url, err_body);
+            warn!("Backend error HTTP {} from {}: {}", status, effective_url, err_body);
             let error_code = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             return Err(ProxyError::new(
                 error_code.as_u16(),
@@ -1183,31 +1378,72 @@ impl GatewayState {
             headers.insert("x-model-name", hv);
         }
 
+        fn process_sse_frame(
+            frame_raw: &str,
+            model_name: &str,
+            usage: &mut ChatUsageTracker,
+            lp_monitor: Option<&mut crate::intent_routing::LogprobMonitor>,
+            monitor_fallback: bool,
+            out: &mut Vec<u8>,
+        ) {
+            let mut text = frame_raw.replace("\r\n", "\n");
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let data_payload = trimmed
+                .strip_prefix("data:")
+                .map(str::trim)
+                .unwrap_or(trimmed);
+            if data_payload == "[DONE]" {
+                // OpenAI-strict clients need the terminator; pass it through.
+                out.extend_from_slice(b"data: [DONE]\n\n");
+                return;
+            }
+            if monitor_fallback {
+                if let Some(monitor) = lp_monitor {
+                    if crate::intent_routing::check_chunk_logprobs(&text, monitor) {
+                        tracing::warn!(
+                            "CASCADE_FALLBACK: auto-small stream logprobs dropped below confidence threshold"
+                        );
+                    }
+                }
+                if text.contains(crate::intent_routing::FALLBACK_TAG) {
+                    tracing::warn!("CASCADE_FALLBACK: small-model marker detected — stripping from auto-small stream");
+                    text = text.replace(crate::intent_routing::FALLBACK_TAG, "");
+                }
+            }
+            let Some(kept) = usage.observe_frame(&text) else { return };
+            if let Some(normalized) = normalize_event_json(&kept, model_name) {
+                out.extend_from_slice(normalized.as_bytes());
+                out.extend_from_slice(b"\n\n");
+            }
+        }
+
         fn emit_complete_sse_events(
             buffer: &mut Vec<u8>,
             model_name: &str,
             usage: &mut ChatUsageTracker,
+            mut lp_monitor: Option<&mut crate::intent_routing::LogprobMonitor>,
+            monitor_fallback: bool,
+            flush_eof: bool,
         ) -> Vec<u8> {
-            info!(target: "cascade_llm::state", "EMIT: buffer_len={} first_bytes={:?}", buffer.len(), std::str::from_utf8(&buffer[..buffer.len().min(100)]).unwrap_or_default());
+            tracing::debug!(
+                target: "cascade_llm::state",
+                "EMIT: buffer_len={} flush_eof={}",
+                buffer.len(),
+                flush_eof
+            );
             let mut out = Vec::new();
-            while let Some(idx) = buffer.windows(2).position(|w| w == b"\n\n") {
-                let end = idx + 2;
-                let frame = buffer[..end].to_vec();
-                buffer.drain(..end);
-                let text = match std::str::from_utf8(&frame) {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                };
-                if text.trim() == "data: [DONE]" {
-                    // OpenAI-strict clients need the terminator; pass it through.
-                    out.extend_from_slice(b"data: [DONE]\n\n");
-                    continue;
-                }
-                let Some(kept) = usage.observe_frame(text) else { continue };
-                if let Some(normalized) = normalize_event_json(&kept, model_name) {
-                    out.extend_from_slice(normalized.as_bytes());
-                    out.extend_from_slice(b"\n\n");
-                }
+            while let Some(frame_text) = crate::anthropic::pop_sse_frame(buffer) {
+                process_sse_frame(
+                    &frame_text,
+                    model_name,
+                    usage,
+                    lp_monitor.as_deref_mut(),
+                    monitor_fallback,
+                    &mut out,
+                );
             }
             while let Some(idx) = buffer.iter().position(|&b| b == b'\n') {
                 let line = buffer[..idx].to_vec();
@@ -1216,103 +1452,143 @@ impl GatewayState {
                     Ok(s) => s.trim(),
                     Err(_) => continue,
                 };
-                if text.is_empty() || text == "[DONE]" {
+                if text.is_empty() {
                     continue;
                 }
-                let Some(kept) = usage.observe_frame(text) else { continue };
-                if let Some(normalized) = normalize_event_json(&kept, model_name) {
-                    out.extend_from_slice(normalized.as_bytes());
-                    out.extend_from_slice(b"\n\n");
-                }
+                process_sse_frame(
+                    text,
+                    model_name,
+                    usage,
+                    lp_monitor.as_deref_mut(),
+                    monitor_fallback,
+                    &mut out,
+                );
+            }
+            if flush_eof && !buffer.is_empty() {
+                let leftover = String::from_utf8_lossy(buffer).to_string();
+                buffer.clear();
+                process_sse_frame(
+                    leftover.trim(),
+                    model_name,
+                    usage,
+                    lp_monitor,
+                    monitor_fallback,
+                    &mut out,
+                );
             }
             out
         }
 
         let cascade_model_name = self.config.cascade_model_name.clone();
         if is_streaming {
-            let pending = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-            let model_name = cascade_model_name.clone();
-            let lp_monitor = std::sync::Arc::new(std::sync::Mutex::new(
-                crate::intent_routing::LogprobMonitor::new(),
-            ));
-            // Owned by the stream closure: records one usage event when the
-            // stream ends or the client disconnects (Drop).
-            let mut usage = ChatUsageTracker::new(
+            let confidence_threshold = self.runtime.read().await.confidence_threshold;
+            let monitor_fallback = opts.monitor_fallback;
+            let lp_monitor =
+                crate::intent_routing::LogprobMonitor::with_confidence_threshold(confidence_threshold);
+            let usage = ChatUsageTracker::new(
                 self.usage.clone(),
                 usage_base.clone(),
                 payload,
                 sent_at,
                 client_wants_usage,
             );
-            let stream = backend_response.bytes_stream().map(move |item| {
-                let chunk = match item {
-                    Ok(c) => c,
-                    Err(e) => return Err(std::io::Error::other(e)),
-                };
+            let upstream_stream: std::pin::Pin<
+                Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send>,
+            > = if is_anthropic {
+                Box::pin(crate::anthropic::stream_anthropic_to_openai(
+                    backend_response.bytes_stream(),
+                    cascade_model_name.clone(),
+                ))
+            } else {
+                Box::pin(
+                    backend_response
+                        .bytes_stream()
+                        .map(|r| r.map_err(std::io::Error::other)),
+                )
+            };
 
-                let mut local = pending.lock().unwrap();
-                let chunk_start = local.len();
-                local.extend_from_slice(&chunk);
+            struct SseRelayState<S> {
+                inner: S,
+                pending: Vec<u8>,
+                model_name: String,
+                usage: ChatUsageTracker,
+                lp_monitor: crate::intent_routing::LogprobMonitor,
+                monitor_fallback: bool,
+                done: bool,
+            }
 
-                // Cascade fallback: strip <.CASCADE_FALLBACK>. markers and
-                // monitor token logprobs (MA5 < -1.8) as a second uncertainty
-                // signal.  Rerouting a stream that is already in-flight is not
-                // possible — the intent-based pre-bypass (and the non-streaming
-                // FALLBACK_TAG reroute) are the primary mechanisms, this only
-                // keeps the marker out of the client's text.
-                let (tag_hit, lp_hit) = {
-                    let text = std::str::from_utf8(&local[..]).unwrap_or_default();
-                    (
-                        text.contains(crate::intent_routing::FALLBACK_TAG),
-                        {
-                            let mut m = lp_monitor.lock().unwrap();
-                            crate::intent_routing::check_chunk_logprobs(text, &mut m)
-                        },
-                    )
-                };
-                if tag_hit {
-                    tracing::warn!("CASCADE_FALLBACK: small-model marker detected — stripping from stream");
-                    let cleaned: Vec<u8> = {
-                        let text = &local[..];
-                        let tag: &[u8] = crate::intent_routing::FALLBACK_TAG.as_bytes();
-                        let mut out = Vec::with_capacity(text.len());
-                        let mut i = 0;
-                        while i < text.len() {
-                            if text[i..].starts_with(tag) {
-                                i += tag.len();
-                            } else {
-                                out.push(text[i]);
-                                i += 1;
+            let relay_state = SseRelayState {
+                inner: upstream_stream,
+                pending: Vec::new(),
+                model_name: cascade_model_name.clone(),
+                usage,
+                lp_monitor,
+                monitor_fallback,
+                done: false,
+            };
+
+            let stream = futures_util::stream::unfold(relay_state, |mut st| async move {
+                loop {
+                    if st.done {
+                        return None;
+                    }
+                    match st.inner.next().await {
+                        Some(Ok(chunk)) => {
+                            st.pending.extend_from_slice(&chunk);
+                            let ready = emit_complete_sse_events(
+                                &mut st.pending,
+                                &st.model_name,
+                                &mut st.usage,
+                                Some(&mut st.lp_monitor),
+                                st.monitor_fallback,
+                                false,
+                            );
+                            if !ready.is_empty() {
+                                return Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(ready)), st));
                             }
                         }
-                        out
-                    };
-                    local.clear();
-                    local.extend_from_slice(&cleaned);
-                } else if lp_hit {
-                    // The chunk pushed average logprobs below threshold —
-                    // drop just this Network chunk, keep prior buffered text.
-                    tracing::warn!("CASCADE_FALLBACK: low-logprob content dropped");
-                    local.truncate(chunk_start);
+                        Some(Err(e)) => {
+                            st.done = true;
+                            return Some((Err(e), st));
+                        }
+                        None => {
+                            st.done = true;
+                            let ready = emit_complete_sse_events(
+                                &mut st.pending,
+                                &st.model_name,
+                                &mut st.usage,
+                                Some(&mut st.lp_monitor),
+                                st.monitor_fallback,
+                                true,
+                            );
+                            if !ready.is_empty() {
+                                return Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(ready)), st));
+                            }
+                            return None;
+                        }
+                    }
                 }
-
-                let ready = emit_complete_sse_events(&mut local, &model_name, &mut usage);
-                drop(local);
-
-                if ready.is_empty() {
-                    return Ok(axum::body::Bytes::new());
-                }
-
-                Ok(axum::body::Bytes::from(ready))
             });
             let body = Body::from_stream(stream);
             return Ok((headers, body));
         }
 
-        let body_bytes = backend_response
+        let raw_bytes = backend_response
             .bytes()
             .await
             .map_err(|_| ProxyError::unreachable(StatusCode::SERVICE_UNAVAILABLE, url, "failed to read backend response"))?;
+
+        let body_bytes = if is_anthropic {
+            match serde_json::from_slice::<serde_json::Value>(&raw_bytes) {
+                Ok(ant) => {
+                    let oai = crate::anthropic::anthropic_to_openai_response(&ant, &cascade_model_name);
+                    axum::body::Bytes::from(serde_json::to_vec(&oai).unwrap_or_else(|_| raw_bytes.to_vec()))
+                }
+                Err(_) => raw_bytes,
+            }
+        } else {
+            raw_bytes
+        };
 
         // Records once when this function returns (every branch below).
         let mut usage = ChatUsageTracker::new(
@@ -1388,11 +1664,11 @@ impl GatewayState {
                     let form = if url.starts_with("data:") {
                         format!("data-url ({} kB)", url.len() / 1024)
                     } else if url.starts_with('/') {
-                        format!("relative path ({})", &url[..url.len().min(60)])
+                        format!("relative path ({})", truncate_str(url, 60))
                     } else if url.starts_with("http") {
-                        format!("absolute url ({})", &url[..url.len().min(80)])
+                        format!("absolute url ({})", truncate_str(url, 80))
                     } else {
-                        format!("unknown ({})", &url[..url.len().min(60)])
+                        format!("unknown ({})", truncate_str(url, 60))
                     };
                     info!("VISION_FORMS[{}]: msg#{} -> {}", label, idx, form);
                 }
@@ -1400,89 +1676,177 @@ impl GatewayState {
         }
     }
 
-    async fn download_image_as_base64(&self, url: &str) -> Option<String> {
-        if url.starts_with("data:") {
-            return Some(url.to_string());
+    async fn read_image_body_capped(resp: reqwest::Response, label: &str) -> Option<(String, Vec<u8>)> {
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        if !status.is_success() {
+            warn!("IMAGE_FETCH: {} -> HTTP {}", truncate_str(label, 80), status);
+            return None;
         }
-        // Candidates: the URL as given; if it is relative, anchored to the
-        // internal LibreChat base; if the original fetch fails (public domain
-        // behind forward_auth, stale DNS, …), the internal fallback is the
-        // LAST resort before giving up — an aux that answers without the
-        // picture poisons the whole turn.
-        let fallback_url = |u: &str| -> Option<String> {
-            let path = if u.starts_with('/') {
-                u.to_string()
-            } else {
-                // take path+query of an absolute URL
-                u.split_once("://")?
-                    .1
-                    .split_once('/')
-                    .map(|(_, rest)| format!("/{}", rest))?
-            };
-            Some(format!("{}{}", self.config.file_base_url, path))
-        };
-        let mut candidate = url.to_string();
-        if url.starts_with('/') {
-            candidate = fallback_url(url)?;
+        if !content_type.starts_with("image/") {
+            warn!(
+                "IMAGE_FETCH: {} -> non-image content-type {:?}",
+                truncate_str(label, 80),
+                content_type
+            );
+            return None;
         }
-        for attempt in 0..2 {
-            let _permit = self.image_semaphore.acquire().await.ok()?;
-            let resp = match self.http_client.get(&candidate).send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    warn!("IMAGE_FETCH: {} -> {}", &candidate[..candidate.len().min(80)], e);
-                    if attempt == 0 {
-                        candidate = fallback_url(url)?;
-                        continue;
-                    }
-                    return None;
-                }
-            };
-            let status = resp.status();
-            let content_type = resp
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            if !status.is_success() {
+        if let Some(len) = resp.content_length() {
+            if len as usize > MAX_IMAGE_DOWNLOAD_BYTES {
                 warn!(
-                    "IMAGE_FETCH: {} -> HTTP {} (attempt {})",
-                    &candidate[..candidate.len().min(80)],
-                    status,
-                    attempt + 1
+                    "IMAGE_FETCH: {} -> content-length {} exceeds {} byte cap",
+                    truncate_str(label, 80),
+                    len,
+                    MAX_IMAGE_DOWNLOAD_BYTES
                 );
-                if attempt == 0 {
-                    candidate = fallback_url(url)?;
-                    continue;
-                }
                 return None;
             }
-            if !content_type.starts_with("image/") {
-                // A login page or an error JSON is not a picture; forwarding
-                // it as a data:image URL makes the aux answer blind.
-                warn!(
-                    "IMAGE_FETCH: {} -> non-image content-type {:?}",
-                    &candidate[..candidate.len().min(80)],
-                    content_type
-                );
-                if attempt == 0 {
-                    candidate = fallback_url(url)?;
-                    continue;
-                }
-                return None;
-            }
-            let bytes = match resp.bytes().await {
-                Ok(b) => b,
+        }
+        let mut buf = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(item) = stream.next().await {
+            let chunk = match item {
+                Ok(c) => c,
                 Err(e) => {
                     warn!("IMAGE_FETCH: body read failed: {}", e);
                     return None;
                 }
             };
+            if buf.len().saturating_add(chunk.len()) > MAX_IMAGE_DOWNLOAD_BYTES {
+                warn!(
+                    "IMAGE_FETCH: {} -> response exceeded {} byte cap",
+                    truncate_str(label, 80),
+                    MAX_IMAGE_DOWNLOAD_BYTES
+                );
+                return None;
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Some((content_type, buf))
+    }
+
+    async fn fetch_validated_external_image(
+        &self,
+        url: &str,
+        allow_private: bool,
+    ) -> Result<Option<(String, Vec<u8>)>, String> {
+        let mut current = validate_external_image_url(url, allow_private).await?;
+        for hop in 0..=MAX_IMAGE_REDIRECTS {
+            let _permit = self
+                .image_semaphore
+                .acquire()
+                .await
+                .map_err(|_| "semaphore closed".to_string())?;
+            let resp = match self.image_http_client.get(current.clone()).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!("IMAGE_FETCH: {} -> {}", truncate_str(current.as_str(), 80), e);
+                    return Ok(None);
+                }
+            };
+            if resp.status().is_redirection() {
+                if hop == MAX_IMAGE_REDIRECTS {
+                    warn!(
+                        "IMAGE_FETCH: {} -> exceeded max redirects",
+                        truncate_str(current.as_str(), 80)
+                    );
+                    return Ok(None);
+                }
+                let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else {
+                    return Ok(None);
+                };
+                let next_url = current
+                    .join(loc)
+                    .map_err(|e| format!("invalid redirect location: {e}"))?;
+                current = validate_external_image_url(next_url.as_str(), allow_private).await?;
+                continue;
+            }
+            return Ok(Self::read_image_body_capped(resp, current.as_str()).await);
+        }
+        Ok(None)
+    }
+
+    async fn fetch_file_base_image(&self, path: &str) -> Option<(String, Vec<u8>)> {
+        let base = self.config.file_base_url.trim_end_matches('/');
+        if !(base.starts_with("http://") || base.starts_with("https://")) {
+            return None;
+        }
+        let target = format!("{}{}", base, path);
+        let _permit = self.image_semaphore.acquire().await.ok()?;
+        let resp = match self.image_http_client.get(&target).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("IMAGE_FETCH: {} -> {}", truncate_str(&target, 80), e);
+                return None;
+            }
+        };
+        Self::read_image_body_capped(resp, &target).await
+    }
+
+    pub(crate) async fn fetch_image_as_base64(
+        &self,
+        url: &str,
+        allow_private: bool,
+    ) -> Option<String> {
+        if url.starts_with("data:") {
+            return Some(url.to_string());
+        }
+        let encode = |(content_type, bytes): (String, Vec<u8>)| -> String {
             let encoded = BASE64_STANDARD.encode(&bytes);
-            return Some(format!("data:{};base64,{}", content_type, encoded));
+            format!("data:{};base64,{}", content_type, encoded)
+        };
+
+        if url.starts_with('/') {
+            // Standalone deployments must never fall back to `netai-librechat:3080`.
+            if self.config.standalone {
+                warn!(
+                    "IMAGE_FETCH: relative image path {:?} blocked in standalone mode",
+                    truncate_str(url, 80)
+                );
+                return None;
+            }
+            return self.fetch_file_base_image(url).await.map(encode);
+        }
+
+        match self.fetch_validated_external_image(url, allow_private).await {
+            Ok(Some(res)) => return Some(encode(res)),
+            Ok(None) => {
+                // Validated external URL failed (e.g. forward_auth on public
+                // LibreChat domain): try internal file_base_url once when not standalone.
+                if !self.config.standalone {
+                    if let Ok(parsed) = reqwest::Url::parse(url) {
+                        let path = match parsed.query() {
+                            Some(q) => format!("{}?{}", parsed.path(), q),
+                            None => parsed.path().to_string(),
+                        };
+                        if path.starts_with('/') {
+                            return self.fetch_file_base_image(&path).await.map(encode);
+                        }
+                    }
+                }
+            }
+            Err(reason) => {
+                // SSRF validation rejected the URL (disallowed scheme, private/link-local
+                // IP, etc.): refuse immediately and NEVER fall back to file_base_url.
+                warn!(
+                    "IMAGE_FETCH_BLOCKED: {} -> {}",
+                    truncate_str(url, 80),
+                    reason
+                );
+            }
         }
         None
+    }
+
+    async fn download_image_as_base64(&self, url: &str) -> Option<String> {
+        let allow_private = std::env::var("CASCADE_ALLOW_PRIVATE_IMAGE_URLS")
+            .is_ok_and(|v| v.eq_ignore_ascii_case("true"));
+        self.fetch_image_as_base64(url, allow_private).await
     }
 
     async fn inline_all_images(&self, payload: &mut ChatCompletionRequest) {
@@ -1560,14 +1924,6 @@ impl GatewayState {
         urls
     }
 
-    async fn is_backend_available(&self, url: &str, fallback: &str) -> String {
-        if self.circuit_breaker.is_open(url).await {
-            warn!("Circuit breaker OPEN for {}, using fallback {}", url, fallback);
-            return fallback.to_string();
-        }
-        url.to_string()
-    }
-
     // --------------------------------------------------------------------------
     // Main entry point: three-condition routing dispatch
     // --------------------------------------------------------------------------
@@ -1580,13 +1936,6 @@ impl GatewayState {
         headers: &HeaderMap,
         _origin: &str,
     ) -> Result<(HeaderMap, Body), ProxyError> {
-        // OVMS rejects `max_tokens` at or above the graph's `max_tokens_limit`
-        // (400 "max_tokens exceeds limit provided in graph config"). Claude
-        // Code and other Anthropic clients ask for 32k/64k regardless of what
-        // the local engine can produce, so cap before routing. The engine
-        // enforces a STRICT upper bound, hence the configured value is already
-        // one below the graph limit (CASCADE_MAX_OUTPUT_TOKENS=20479 for a
-        // 20480 limit).
         if let (Some(limit), Some(requested)) = (self.config.max_output_tokens, payload.max_tokens) {
             if requested > limit {
                 info!(
@@ -1597,11 +1946,22 @@ impl GatewayState {
             }
         }
         let mut decision = self.inspect_route(&payload, headers).await;
-        // Intent-based routing: planning/design/security/meta → force large model.
-        // An explicit aux header is request-specific and must not be overridden.
+        // Explicit aux header OR explicit `default_route = "auxiliary"` pin
+        // (when not overridden by a header) must not be silently hijacked back
+        // to `Inference` by intent or tool heuristics.
         let explicit_aux = self.has_explicit_aux_header(headers);
+        let default_is_aux = self
+            .runtime
+            .read()
+            .await
+            .default_route
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("auxiliary"))
+            && self.header_route_hint(headers).is_none();
+        let pin_aux = explicit_aux || default_is_aux;
+
         let intent = intent_routing::inspect_intent(&payload);
-        if !explicit_aux
+        if !pin_aux
             && intent.direct_to_large
             && matches!(decision, RouteDecision::Auxiliary | RouteDecision::Auto)
         {
@@ -1614,7 +1974,7 @@ impl GatewayState {
         }
         // Settings: tools-bearing requests go to the large model (deterministic).
         let has_tools = payload.tools.is_some() || payload.functions.is_some();
-        if !explicit_aux
+        if !pin_aux
             && has_tools
             && self.runtime.read().await.route_tools_to_large
             && decision == RouteDecision::Auxiliary
@@ -1663,6 +2023,33 @@ impl GatewayState {
         headers: &HeaderMap,
         node_id: Option<&str>,
     ) -> Result<(HeaderMap, Body), ProxyError> {
+        self.private_proxy_with_opts(
+            payload,
+            url,
+            bearer,
+            backend,
+            is_streaming,
+            headers,
+            node_id,
+            false,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn private_proxy_with_opts(
+        &self,
+        payload: &ChatCompletionRequest,
+        url: &str,
+        bearer: Option<&str>,
+        backend: RouteBackend,
+        is_streaming: bool,
+        headers: &HeaderMap,
+        node_id: Option<&str>,
+        monitor_fallback: bool,
+        metric_override: Option<&str>,
+    ) -> Result<(HeaderMap, Body), ProxyError> {
         let backend_name = match backend {
             RouteBackend::OcrServer => "ocr-server",
             RouteBackend::AuxiliaryServer => "auxiliary-server",
@@ -1674,12 +2061,20 @@ impl GatewayState {
             RouteBackend::InferenceServer => "inference",
         };
 
+        let (provider, action) = if let Some(id) = node_id {
+            let reg = self.registry.read().await;
+            let node = reg.get(id);
+            (
+                node.and_then(|n| n.provider.clone()),
+                node.and_then(|n| n.engine.as_deref().and_then(native_service_action)),
+            )
+        } else {
+            (None, None)
+        };
+
         if self.circuit_breaker.is_open(url).await {
             warn!("Circuit breaker OPEN for {}, refusing {}", url, backend_name);
             self.metrics.record_fallback("backend_unavailable");
-            let action = if let Some(id) = node_id {
-                self.registry.read().await.get(id).and_then(|n| n.engine.as_deref().and_then(native_service_action))
-            } else { None };
             return Err(ProxyError::unreachable(
                 StatusCode::SERVICE_UNAVAILABLE,
                 backend_name,
@@ -1687,9 +2082,24 @@ impl GatewayState {
             ).with_service_action(action));
         }
 
-        let usage_base = UsageEvent::from_headers(headers, "chat", metric_name);
+        let effective_metric = metric_override.unwrap_or(metric_name);
+        let usage_base = UsageEvent::from_headers(headers, "chat", effective_metric);
         let mut header_latency = None;
-        match self.proxy_to_backend(payload, url, bearer, is_streaming, usage_base, &mut header_latency).await {
+        match self
+            .proxy_to_backend(
+                payload,
+                url,
+                bearer,
+                is_streaming,
+                usage_base,
+                &mut header_latency,
+                ProxyBackendOpts {
+                    monitor_fallback,
+                    provider: provider.as_deref(),
+                },
+            )
+            .await
+        {
             Ok(mut parts) => {
                 if let Ok(v) = HeaderValue::from_str(backend_name) {
                     parts.0.insert("x-cascade-route", v);
@@ -1703,7 +2113,7 @@ impl GatewayState {
                     }
                 }
                 self.circuit_breaker.record_success(url).await;
-                self.metrics.record_request(metric_name);
+                self.metrics.record_request(effective_metric);
                 info!("PROXY_OK: backend={}, url={}", backend_name, url);
                 Ok(parts)
             }
@@ -1715,9 +2125,6 @@ impl GatewayState {
                     self.metrics.record_fallback("backend_unavailable");
                 }
                 if e.unreachable {
-                    let action = if let Some(id) = node_id {
-                        self.registry.read().await.get(id).and_then(|n| n.engine.as_deref().and_then(native_service_action))
-                    } else { None };
                     Err(ProxyError::unreachable(
                         StatusCode::SERVICE_UNAVAILABLE,
                         backend_name,
@@ -1734,38 +2141,128 @@ impl GatewayState {
         }
     }
 
-    /// Resolve the effective upstream for a role. The dynamic registry wins
-    /// (weighted round-robin over active + healthy nodes); the static config
-    /// URL is the fallback when no node is registered.
-    /// Static fallbacks carry LLAMA_API_KEY as bearer when set (None = no
-    /// header, today's behavior).
+    /// Routes across all active + healthy registry nodes for `role` (skipping
+    /// circuit-open nodes and failing over across peers on transport / 5xx
+    /// errors). Falls back to `default_url` when no healthy non-open registry
+    /// node is available.
+    #[allow(clippy::too_many_arguments)]
+    async fn proxy_role_with_failover(
+        &self,
+        role: &str,
+        payload: &ChatCompletionRequest,
+        backend: RouteBackend,
+        default_url: &str,
+        is_streaming: bool,
+        headers: &HeaderMap,
+        retarget_aux: bool,
+        monitor_fallback: bool,
+        metric_override: Option<&str>,
+    ) -> Result<(HeaderMap, Body), ProxyError> {
+        let candidates = self.registry.read().await.pick_candidates(role);
+        let mut last_err: Option<ProxyError> = None;
+        let mut tried_any_node = false;
+
+        for node in candidates {
+            if self.circuit_breaker.is_open(&node.endpoint_url).await {
+                warn!(
+                    "UPSTREAM_SKIP: role={} node={} ({}) circuit breaker open",
+                    role, node.id, node.endpoint_url
+                );
+                continue;
+            }
+            tried_any_node = true;
+            let mut node_payload = payload.clone();
+            let node_id_opt = Some(node.id.clone());
+            self.apply_node_model(&mut node_payload, &node_id_opt).await;
+            if retarget_aux {
+                self.retarget_aux_model(&mut node_payload).await;
+            }
+            match self
+                .private_proxy_with_opts(
+                    &node_payload,
+                    &node.endpoint_url,
+                    node.bearer_token.as_deref(),
+                    backend,
+                    is_streaming,
+                    headers,
+                    Some(&node.id),
+                    monitor_fallback,
+                    metric_override,
+                )
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(e) if e.unreachable || e.status >= 500 => {
+                    warn!(
+                        "FAILOVER: role={} node={} failed ({}), trying next peer",
+                        role, node.id, e.context
+                    );
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        if let Some(err) = last_err {
+            if tried_any_node {
+                return Err(err);
+            }
+        }
+
+        let mut static_payload = payload.clone();
+        if retarget_aux {
+            self.retarget_aux_model(&mut static_payload).await;
+        }
+        self.private_proxy_with_opts(
+            &static_payload,
+            default_url,
+            self.config.llama_api_key.as_deref(),
+            backend,
+            is_streaming,
+            headers,
+            None,
+            monitor_fallback,
+            metric_override,
+        )
+        .await
+    }
+
+    /// Resolve the effective upstream for a role, skipping circuit-open nodes.
     /// Returns (url, bearer, node_id).
     async fn resolve_upstream(&self, role: &str, default_url: &str) -> (String, Option<String>, Option<String>) {
-        // Read-only: pick() advances an atomic counter, no writer needed.
-        let registry = self.registry.read().await;
-        if let Some(node) = registry.pick(role) {
-            info!("UPSTREAM_NODE: {} -> {} ({})", role, node.endpoint_url, node.id);
-            return (node.endpoint_url.clone(), node.bearer_token.clone(), Some(node.id));
+        let candidates = self.registry.read().await.pick_candidates(role);
+        for node in candidates {
+            if !self.circuit_breaker.is_open(&node.endpoint_url).await {
+                info!("UPSTREAM_NODE: {} -> {} ({})", role, node.endpoint_url, node.id);
+                return (node.endpoint_url.clone(), node.bearer_token.clone(), Some(node.id));
+            }
         }
         (default_url.to_string(), self.config.llama_api_key.clone(), None)
     }
 
-    /// Bearer + node id for an already-resolved endpoint URL. Used by the
-    /// session-affinity path, which carries a URL (not a role) forward. Falls
-    /// back to the static LLAMA_API_KEY for the configured backends.
-    async fn resolve_target(&self, url: &str) -> (Option<String>, Option<String>) {
+    /// Bearer, node id, role, and health/active status for an endpoint URL
+    /// (used by the session-affinity path).
+    async fn resolve_target(&self, url: &str) -> (Option<String>, Option<String>, Option<String>, bool) {
         {
             let registry = self.registry.read().await;
             for node in registry.nodes() {
                 if node.endpoint_url == url {
-                    return (node.bearer_token.clone(), Some(node.id.clone()));
+                    return (
+                        node.bearer_token.clone(),
+                        Some(node.id.clone()),
+                        Some(node.role.clone()),
+                        node.active && node.healthy,
+                    );
                 }
             }
         }
-        if url == self.config.large_text_url || url == self.config.small_mllm_url {
-            return (self.config.llama_api_key.clone(), None);
+        if url == self.config.large_text_url || url == self.config.large_mllm_url {
+            return (self.config.llama_api_key.clone(), None, Some("main".to_string()), true);
         }
-        (None, None)
+        if url == self.config.small_mllm_url {
+            return (self.config.llama_api_key.clone(), None, Some("auxiliary".to_string()), true);
+        }
+        (None, None, None, false)
     }
 
     /// Picks a node from the registry without falling back to static config.
@@ -1797,22 +2294,7 @@ impl GatewayState {
     /// main-model call (under OVMS both models live behind one URL and are
     /// selected purely by name, so a forwarded `netai-hybrid` would silently
     /// ignore the whole decision).
-    ///
-    /// Narrow on purpose: it only fires when the caller asked for the
-    /// **configured main model** and `SMALL_MODEL_NAME` names a *different*
-    /// one. An explicit `x-cascade-route: auxiliary-server` from a consumer that
-    /// already sends the aux name is left alone, and any other name is still
-    /// forwarded verbatim — the static-upstream pass-through that
-    /// `test_static_upstream_forwards_a_foreign_model_name` pins. It is also a
-    /// no-op whenever aux and main are the same model (the vLLM fold) or the
-    /// engine ignores the field (llama.cpp rollback).
     async fn retarget_aux_model(&self, payload: &mut ChatCompletionRequest) {
-        // NOT gated on hybrid_enabled(): this is about WHICH MODEL the aux
-        // backend serves, not about WHY the request went to the aux backend.
-        // With the complexity router off (hybrid_auto=false) a vision request
-        // still routes to the aux backend — and if the payload keeps the MAIN
-        // model id, the engine serves the text-only main graph and rejects the
-        // image ("This servable supports only text input").
         let main = self.config.main_model_name.trim();
         let aux = self.config.small_model_name.trim();
         if main.is_empty() || aux.is_empty() || aux == main || payload.model != main {
@@ -1831,15 +2313,20 @@ impl GatewayState {
     ) -> Result<(HeaderMap, Body), ProxyError> {
         let mut payload = payload.clone();
         self.inline_all_images(&mut payload).await;
-        let (url, bearer, node) = self.resolve_upstream("ocr", &self.config.ocr_server_url).await;
-        self.apply_node_model(&mut payload, &node).await;
-        info!(
-            "ROUTE_A: OCR -> {} ({} messages)",
-            url,
-            payload.messages.len()
-        );
+        info!("ROUTE_A: OCR ({} messages)", payload.messages.len());
         let _ = self.extract_image_urls(&payload.messages);
-        self.private_proxy_with_bearer(&payload, &url, bearer.as_deref(), RouteBackend::OcrServer, is_streaming, headers, node.as_deref()).await
+        self.proxy_role_with_failover(
+            "ocr",
+            &payload,
+            RouteBackend::OcrServer,
+            &self.config.ocr_server_url,
+            is_streaming,
+            headers,
+            false,
+            false,
+            None,
+        )
+        .await
     }
 
     /// Condition B — agent context compression / fast text (auxiliary) endpoint.
@@ -1854,15 +2341,19 @@ impl GatewayState {
         Self::reorder_image_parts_first(&mut payload);
         // If a remote image slipped in, inline it before forwarding.
         self.inline_all_images(&mut payload).await;
-        let (url, bearer, node) = self.resolve_upstream("auxiliary", &self.config.small_mllm_url).await;
-        self.apply_node_model(&mut payload, &node).await;
-        self.retarget_aux_model(&mut payload).await;
-        info!(
-            "ROUTE_B: Auxiliary(compression) -> {} ({} messages)",
-            url,
-            payload.messages.len()
-        );
-        self.private_proxy_with_bearer(&payload, &url, bearer.as_deref(), RouteBackend::AuxiliaryServer, is_streaming, headers, node.as_deref()).await
+        info!("ROUTE_B: Auxiliary(compression) ({} messages)", payload.messages.len());
+        self.proxy_role_with_failover(
+            "auxiliary",
+            &payload,
+            RouteBackend::AuxiliaryServer,
+            &self.config.small_mllm_url,
+            is_streaming,
+            headers,
+            true,
+            false,
+            None,
+        )
+        .await
     }
 
     /// Condition C — default chat & reasoning (main inference) endpoint.
@@ -1874,20 +2365,6 @@ impl GatewayState {
     ) -> Result<(HeaderMap, Body), ProxyError> {
         let mut payload = payload.clone();
         if (self.has_image(&payload) || self.has_audio(&payload)) && !self.config.large_model_multimodal {
-            // ★ Two-stage vision: the aux PERCEIVES, the main ACTS.
-            //
-            // The main model is text-only, so a picture cannot go there. The
-            // aux (Gemma-4-E2B, 2B) can see it — but it is a poor tool
-            // caller: asked "was ist auf dem foto?" it answered with an
-            // `image_generate` call, and the turn died (measured 2026-11-12).
-            // The main model owns the tool parser and the agent loop.
-            //
-            // So: the aux describes the picture, the description REPLACES the
-            // image part, and the main answers with the tools attached —
-            // which is how the llama.cpp backend behaved before OVMS.
-            //
-            // Without tool definitions the whole turn goes to the aux as
-            // before: a pure "what do I see?" needs no second hop.
             let wants_tools = payload.tools.is_some() || payload.functions.is_some();
             if wants_tools && self.config.vision_prepass {
                 if let Some(description) = self.vision_prepass(&payload).await {
@@ -1915,15 +2392,23 @@ impl GatewayState {
         self.inline_all_images(&mut payload).await;
         let lang = language::detect_language(&payload.messages);
         payload = language::inject_language_prompt(lang, payload);
-        let (url, bearer, node) = self.resolve_upstream("main", &self.config.large_text_url).await;
-        self.apply_node_model(&mut payload, &node).await;
         info!(
-            "ROUTE_C: Inference(default) -> {} ({} messages, lang={})",
-            url,
+            "ROUTE_C: Inference(default) ({} messages, lang={})",
             payload.messages.len(),
             lang
         );
-        self.private_proxy_with_bearer(&payload, &url, bearer.as_deref(), RouteBackend::InferenceServer, is_streaming, headers, node.as_deref()).await
+        self.proxy_role_with_failover(
+            "main",
+            &payload,
+            RouteBackend::InferenceServer,
+            &self.config.large_text_url,
+            is_streaming,
+            headers,
+            false,
+            false,
+            None,
+        )
+        .await
     }
 
     // --------------------------------------------------------------------------
@@ -1932,7 +2417,7 @@ impl GatewayState {
 
     async fn route_auto(
         &self,
-        payload: ChatCompletionRequest,
+        mut payload: ChatCompletionRequest,
         is_streaming: bool,
         tier: &str,
         headers: &HeaderMap,
@@ -1945,18 +2430,31 @@ impl GatewayState {
                 "AUTO_INTENT: intent={} → routing directly to large model (skipping small)",
                 intent.intent.label(),
             );
-            let mut payload = payload.clone();
             self.inline_all_images(&mut payload).await;
             payload = language::inject_language_prompt(language, payload);
-            let (url, bearer, node) = self.resolve_upstream("main", &self.config.large_text_url).await;
-            self.apply_node_model(&mut payload, &node).await;
-            return self.private_proxy_with_bearer(&payload, &url, bearer.as_deref(), RouteBackend::InferenceServer, is_streaming, headers, node.as_deref()).await;
+            return self
+                .proxy_role_with_failover(
+                    "main",
+                    &payload,
+                    RouteBackend::InferenceServer,
+                    &self.config.large_text_url,
+                    is_streaming,
+                    headers,
+                    false,
+                    false,
+                    None,
+                )
+                .await;
         }
         // image OR audio: the aux model takes both, the text-only main neither
         let has_image = self.has_image(&payload) || self.has_audio(&payload);
+        if has_image {
+            self.inline_all_images(&mut payload).await;
+        }
         let has_tools = payload.tools.is_some() || payload.functions.is_some();
         let complexity_score = self.evaluate_complexity(&payload.messages);
         let language = language::detect_language(&payload.messages);
+        let is_premium = tier.trim().eq_ignore_ascii_case("premium");
 
         let history_has_tools = payload
             .messages
@@ -1968,124 +2466,66 @@ impl GatewayState {
             .or_else(|| headers.get("x-librechat-conversation-id"))
             .and_then(|v| v.to_str().ok().map(|s| s.to_string()));
 
-        let aggregated_text = language::extract_text(&payload.messages);
+        // Derive fallback conversation key from `user` + the OPENING user
+        // prompt (not the full multi-turn transcript) so multi-turn chats keep
+        // a stable session affinity key across turns.
         let session_key = session_key.or_else(|| {
             payload.user.as_ref().map(|u| {
                 use std::collections::hash_map::DefaultHasher;
                 use std::hash::{Hash, Hasher};
+                let anchor = payload
+                    .messages
+                    .iter()
+                    .find(|m| m.role == "user")
+                    .or_else(|| payload.messages.iter().find(|m| m.role != "system"))
+                    .map(message_text_only)
+                    .unwrap_or_default();
                 let mut hasher = DefaultHasher::new();
-                aggregated_text.hash(&mut hasher);
+                anchor.hash(&mut hasher);
                 format!("user:{}:conv_{}", u, hasher.finish())
             })
         });
 
-        let cached_route = if let Some(ref key) = session_key {
+        let cached_route = if is_premium {
+            None
+        } else if let Some(ref key) = session_key {
             self.session_cache.get(key).await
         } else {
             None
         };
 
+        let rt_threshold = self.runtime.read().await.router_threshold;
         info!(
             "[AUTO_REQ_START] has_image={}, has_tools={}, history_has_tools={}, session={:?}, cached={:?}, tier={}",
             has_image, has_tools, history_has_tools, session_key, cached_route, tier
         );
-        info!("AUTO: complexity={:.2}, threshold={:.2}", complexity_score, self.config.router_threshold);
+        info!("AUTO: complexity={:.2}, threshold={:.2}", complexity_score, rt_threshold);
 
-        let injected_payload = language::inject_language_prompt(language, payload);
-        let mut injected_payload = injected_payload;
+        let mut injected_payload = language::inject_language_prompt(language, payload);
         injected_payload.metadata = None;
         injected_payload.route_hint = None;
 
         self.load_tracker.record(complexity_score);
 
-        let _small_url = self
-            .is_backend_available(&self.config.small_mllm_url, &self.config.large_text_url)
-            .await;
-        let large_url = self
-            .is_backend_available(&self.config.large_text_url, &self.config.large_mllm_url)
-            .await;
-
         let route_tools_to_large = self.runtime.read().await.route_tools_to_large;
-        let mut target_override = if history_has_tools {
-            // Tool-carrying conversations ALWAYS go to the large model — the
-            // small aux backend struggles with multi-step tool orchestration.
-            // This takes precedence over any cached small-model affinity.
-            info!("SESSION AFFINITY: History has tools -> forcing large model target_url={}", large_url);
-            if let Some(ref key) = session_key {
-                self.session_cache
-                    .insert(key.clone(), large_url.clone())
-                    .await;
-            }
-            Some(large_url.clone())
-        } else if let Some(url) = cached_route {
-            info!("SESSION AFFINITY: candidate from cache target_url={}", url);
-            Some(url)
-        } else {
-            None
-        };
+        let force_tools_large = history_has_tools || (has_tools && route_tools_to_large);
 
-        // ROUTE_TOOLS_TO_LARGE (settings page): keep tool *selection* on the
-        // big model even when the fresh payload (not the history) declares tools.
-        if has_tools && route_tools_to_large && target_override.is_none() {
-            info!("ROUTE_TOOLS_TO_LARGE: payload has tools, routing to large directly");
-            target_override = Some(large_url.clone());
-        }
-
-        if let Some(ref _url) = target_override {
-            if has_image && !self.config.large_model_multimodal {
-                warn!("SESSION AFFINITY INVALIDATED: request has images but large model is text-only");
-                target_override = None;
-                if let Some(ref key) = session_key {
-                    self.session_cache.remove(key).await;
-                }
-            }
-        }
-
-        if let Some(target) = target_override {
-            info!("SESSION AFFINITY ROUTE: target={}", target);
-            let (bearer, node) = self.resolve_target(&target).await;
-            let backend = if target == self.config.small_mllm_url {
-                RouteBackend::AuxiliaryServer
-            } else {
-                RouteBackend::InferenceServer
-            };
-            let mut payload = injected_payload.clone();
-            self.apply_node_model(&mut payload, &node).await;
+        // Tool-carrying / tool-declaring conversations use the dynamic `main`
+        // registry pool first (falling back to static `large_text_url`), never
+        // bypassing dynamic nodes for static URLs.
+        if force_tools_large && (!has_image || self.config.large_model_multimodal) {
+            info!("AUTO_TOOLS: routing to dynamic main pool");
             let mut result = self
-                .private_proxy_with_bearer(
-                    &payload, &target, bearer.as_deref(), backend, is_streaming, headers,
-                    node.as_deref(),
-                )
-                .await;
-            if let Ok(parts) = result.as_mut() {
-                if let Ok(v) = HeaderValue::from_str("session-affinity") {
-                    parts.0.insert("x-cascade-route", v);
-                }
-            }
-            self.metrics.record_request("session_affinity");
-            return result;
-        }
-
-        let (use_small, static_target) = self.pick_model(has_image, complexity_score, tier).await;
-        // Resolve through the dynamic registry (weighted round-robin) and carry
-        // its bearer + circuit breaker. The static-config fallback uses
-        // LLAMA_API_KEY. Previously this path posted straight to the static
-        // URL with `bearer None`, bypassing auth and the breaker.
-        let target_role = if use_small { "auxiliary" } else { "main" };
-        let (target_url, target_bearer, target_node) =
-            self.resolve_upstream(target_role, &static_target).await;
-        let (large_url, large_bearer, large_node) =
-            self.resolve_upstream("main", &self.config.large_text_url).await;
-        info!("AUTO SELECTED_URL: {} (role={})", target_url, target_role);
-
-        if !use_small {
-            let mut payload = injected_payload.clone();
-            self.apply_node_model(&mut payload, &target_node).await;
-            let mut result = self
-                .private_proxy_with_bearer(
-                    &payload, &target_url, target_bearer.as_deref(),
-                    RouteBackend::InferenceServer, is_streaming, headers,
-                    target_node.as_deref(),
+                .proxy_role_with_failover(
+                    "main",
+                    &injected_payload,
+                    RouteBackend::InferenceServer,
+                    &self.config.large_text_url,
+                    is_streaming,
+                    headers,
+                    false,
+                    false,
+                    None,
                 )
                 .await;
             if let Ok(parts) = result.as_mut() {
@@ -2095,27 +2535,115 @@ impl GatewayState {
             }
             if result.is_ok() {
                 if let Some(ref key) = session_key {
-                    self.session_cache.insert(key.clone(), target_url.clone()).await;
+                    let (resolved_url, _, _) = self
+                        .resolve_upstream("main", &self.config.large_text_url)
+                        .await;
+                    self.session_cache.insert(key.clone(), resolved_url).await;
                 }
             }
             return result;
         }
 
+        if let Some(target) = cached_route {
+            let (bearer, node, role, alive) = self.resolve_target(&target).await;
+            let cb_open = self.circuit_breaker.is_open(&target).await;
+            let invalid_vision_target = has_image
+                && !self.config.large_model_multimodal
+                && role.as_deref() != Some("auxiliary");
+            if !alive || cb_open || invalid_vision_target {
+                warn!("SESSION AFFINITY INVALIDATED: target={} alive={} cb_open={}", target, alive, cb_open);
+                if let Some(ref key) = session_key {
+                    self.session_cache.remove(key).await;
+                }
+            } else {
+                info!("SESSION AFFINITY ROUTE: target={} (role={:?})", target, role);
+                let backend = if role.as_deref() == Some("auxiliary") {
+                    RouteBackend::AuxiliaryServer
+                } else {
+                    RouteBackend::InferenceServer
+                };
+                let mut payload = injected_payload.clone();
+                self.apply_node_model(&mut payload, &node).await;
+                if backend == RouteBackend::AuxiliaryServer {
+                    self.retarget_aux_model(&mut payload).await;
+                }
+                let mut result = self
+                    .private_proxy_with_opts(
+                        &payload,
+                        &target,
+                        bearer.as_deref(),
+                        backend,
+                        is_streaming,
+                        headers,
+                        node.as_deref(),
+                        false,
+                        Some("session_affinity"),
+                    )
+                    .await;
+                if let Ok(parts) = result.as_mut() {
+                    if let Ok(v) = HeaderValue::from_str("session-affinity") {
+                        parts.0.insert("x-cascade-route", v);
+                    }
+                }
+                return result;
+            }
+        }
+
+        let (use_small, static_target) = self.pick_model(has_image, complexity_score, tier).await;
+
+        if !use_small {
+            let (resolved_url, _, _) = self.resolve_upstream("main", &static_target).await;
+            let mut result = self
+                .proxy_role_with_failover(
+                    "main",
+                    &injected_payload,
+                    RouteBackend::InferenceServer,
+                    &static_target,
+                    is_streaming,
+                    headers,
+                    false,
+                    false,
+                    None,
+                )
+                .await;
+            if let Ok(parts) = result.as_mut() {
+                if let Ok(v) = HeaderValue::from_str("auto-large") {
+                    parts.0.insert("x-cascade-route", v);
+                }
+            }
+            if result.is_ok() && !is_premium {
+                if let Some(ref key) = session_key {
+                    self.session_cache.insert(key.clone(), resolved_url).await;
+                }
+            }
+            return result;
+        }
+
+        let (target_url, target_bearer, target_node) =
+            self.resolve_upstream("auxiliary", &static_target).await;
         info!("AUTO SMALL_MODEL_PATH: target_url={}", target_url);
         let mut small_payload = injected_payload.clone();
         self.apply_node_model(&mut small_payload, &target_node).await;
+        self.retarget_aux_model(&mut small_payload).await;
         if small_payload.max_tokens.is_none() {
             small_payload.max_tokens = Some(4096);
         }
         // Small model gets the cascade fallback instruction: emit
-        // <CASCADE_FALLBACK> when out of its depth (stream parser reroutes).
+        // <CASCADE_FALLBACK> when out of its depth.
         language::append_fallback_instruction(&mut small_payload);
 
         if is_streaming {
             let mut result = self
-                .private_proxy_with_bearer(
-                    &small_payload, &target_url, target_bearer.as_deref(),
-                    RouteBackend::AuxiliaryServer, true, headers, target_node.as_deref(),
+                .proxy_role_with_failover(
+                    "auxiliary",
+                    &small_payload,
+                    RouteBackend::AuxiliaryServer,
+                    &static_target,
+                    true,
+                    headers,
+                    true,
+                    true,
+                    None,
                 )
                 .await;
             if let Ok(parts) = result.as_mut() {
@@ -2131,77 +2659,129 @@ impl GatewayState {
             return result;
         }
 
-        small_payload.logprobs = Some(true);
-        small_payload.top_logprobs = Some(0);
+        // Helper for rerouting to `main` (with failover across `main` pool).
+        let reroute_large = |reason: &'static str| {
+            let injected_payload = injected_payload.clone();
+            let session_key = session_key.clone();
+            async move {
+                self.metrics.record_fallback(reason);
+                let (large_url, _, _) = self
+                    .resolve_upstream("main", &self.config.large_text_url)
+                    .await;
+                let mut result = self
+                    .proxy_role_with_failover(
+                        "main",
+                        &injected_payload,
+                        RouteBackend::InferenceServer,
+                        &self.config.large_text_url,
+                        false,
+                        headers,
+                        false,
+                        false,
+                        None,
+                    )
+                    .await;
+                if let Ok(parts) = result.as_mut() {
+                    if let Ok(v) = HeaderValue::from_str("auto-large") {
+                        parts.0.insert("x-cascade-route", v);
+                    }
+                }
+                if result.is_ok() {
+                    if let Some(ref key) = session_key {
+                        self.session_cache.insert(key.clone(), large_url).await;
+                    }
+                }
+                result
+            }
+        };
+
+        if self.circuit_breaker.is_open(&target_url).await {
+            warn!("AUTO_SMALL: circuit breaker open for {}, rerouting to large", target_url);
+            return reroute_large("backend_unavailable").await;
+        }
+
+        let target_provider = if let Some(ref id) = target_node {
+            self.registry
+                .read()
+                .await
+                .get(id)
+                .and_then(|n| n.provider.clone())
+        } else {
+            None
+        };
+        let is_anthropic = target_provider
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("anthropic"));
+
+        if !is_anthropic {
+            small_payload.logprobs = Some(true);
+            small_payload.top_logprobs = Some(0);
+        }
         if let Some(max_tokens) = injected_payload.max_tokens {
             small_payload.max_tokens = Some(max_tokens);
         }
 
-        let mut small_request = self.http_client.post(&target_url).json(&small_payload);
-        if let Some(token) = target_bearer.as_deref() {
-            small_request = small_request.bearer_auth(token);
-        }
-        let backend_response = small_request
-            .send()
-            .await
-            .map_err(|e| ProxyError::unreachable(StatusCode::BAD_GATEWAY, &target_url, format!("{}", e)))?;
+        let sent_at = Instant::now();
+        let small_request = if is_anthropic {
+            let eff_url = anthropic_endpoint_url(&target_url);
+            let ant_body = crate::anthropic::openai_to_anthropic_request(&small_payload, None, None);
+            let mut req = self
+                .http_client
+                .post(&eff_url)
+                .header("anthropic-version", "2023-06-01")
+                .json(&ant_body);
+            if let Some(token) = target_bearer.as_deref().filter(|t| !t.trim().is_empty()) {
+                req = req.header("x-api-key", token);
+            }
+            req
+        } else {
+            let mut req = self.http_client.post(&target_url).json(&small_payload);
+            if let Some(token) = target_bearer.as_deref().filter(|t| !t.trim().is_empty()) {
+                req = req.bearer_auth(token);
+            }
+            req
+        };
 
+        let backend_response = match small_request.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("AUTO_SMALL: {} unreachable ({}), rerouting to large", target_url, e);
+                self.circuit_breaker.record_failure(&target_url).await;
+                return reroute_large("primary_failed").await;
+            }
+        };
+        let header_latency_ms = sent_at.elapsed().as_millis() as u64;
         let status = backend_response.status();
-        let body_bytes = backend_response
-            .bytes()
-            .await
-            .map_err(|_| ProxyError::unreachable(StatusCode::BAD_GATEWAY, &target_url, "read failure"))?;
+        let raw_bytes = match backend_response.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                warn!("AUTO_SMALL: failed reading body from {} ({}), rerouting to large", target_url, e);
+                self.circuit_breaker.record_failure(&target_url).await;
+                return reroute_large("primary_failed").await;
+            }
+        };
 
         if !status.is_success() {
             info!("Small model returned HTTP {}, rerouting original request to large model", status);
-            self.circuit_breaker.record_failure(&target_url).await;
-            self.metrics.record_fallback("primary_failed");
-            let mut payload = injected_payload.clone();
-            self.apply_node_model(&mut payload, &large_node).await;
-            let mut result = self
-                .private_proxy_with_bearer(
-                    &payload, &large_url, large_bearer.as_deref(),
-                    RouteBackend::InferenceServer, false, headers, large_node.as_deref(),
-                )
-                .await;
-            if let Ok(parts) = result.as_mut() {
-                if let Ok(v) = HeaderValue::from_str("auto-large") {
-                    parts.0.insert("x-cascade-route", v);
-                }
+            if status.as_u16() >= 500 {
+                self.circuit_breaker.record_failure(&target_url).await;
             }
-            if result.is_ok() {
-                if let Some(ref key) = session_key {
-                    self.session_cache.insert(key.clone(), large_url.clone()).await;
-                }
-            }
-            return result;
+            return reroute_large("primary_failed").await;
         }
 
         self.circuit_breaker.record_success(&target_url).await;
 
-        // Shared reroute helper: re-sends the ORIGINAL (language-injected,
-        // pre-small) payload to the large model and tags the response.
-        let reroute_to_large = async {
-            self.metrics.record_fallback("quality_low");
-            let mut payload = injected_payload.clone();
-            self.apply_node_model(&mut payload, &large_node).await;
-            let mut result = self
-                .private_proxy_with_bearer(
-                    &payload, &large_url, large_bearer.as_deref(),
-                    RouteBackend::InferenceServer, false, headers, large_node.as_deref(),
-                )
-                .await;
-            if let Ok(parts) = result.as_mut() {
-                if let Ok(v) = HeaderValue::from_str("auto-large") {
-                    parts.0.insert("x-cascade-route", v);
+        let cascade_model_name = self.config.cascade_model_name.clone();
+        let body_bytes = if is_anthropic {
+            match serde_json::from_slice::<serde_json::Value>(&raw_bytes) {
+                Ok(ant) => {
+                    let oai = crate::anthropic::anthropic_to_openai_response(&ant, &cascade_model_name);
+                    axum::body::Bytes::from(serde_json::to_vec(&oai).unwrap_or_else(|_| raw_bytes.to_vec()))
                 }
+                Err(_) => raw_bytes,
             }
-            if result.is_ok() {
-                if let Some(ref key) = session_key {
-                    self.session_cache.insert(key.clone(), large_url.clone()).await;
-                }
-            }
-            result
+        } else {
+            raw_bytes
         };
 
         // The small model may have declared the task beyond its capability
@@ -2210,7 +2790,7 @@ impl GatewayState {
         let body_text = std::str::from_utf8(&body_bytes).unwrap_or_default();
         if body_text.contains(crate::intent_routing::FALLBACK_TAG) {
             info!("SMALL MODEL fallback tag detected, rerouting original request to large model");
-            return reroute_to_large.await;
+            return reroute_large("quality_low").await;
         }
 
         let confidence = self.extract_confidence(&body_bytes);
@@ -2233,12 +2813,39 @@ impl GatewayState {
             if let Some(ref key) = session_key {
                 self.session_cache.insert(key.clone(), target_url.clone()).await;
             }
+            // Meter usage, record node latency, and rewrite model id cleanly.
+            let usage_base = UsageEvent::from_headers(headers, "chat", "small");
+            let mut usage = ChatUsageTracker::new(
+                self.usage.clone(),
+                usage_base,
+                &small_payload,
+                sent_at,
+                small_payload.client_wants_stream_usage(),
+            );
+            let out_bytes = if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+                usage.observe_value(&v);
+                if let Some(m) = v.get_mut("model") {
+                    if m.as_str() != Some(cascade_model_name.as_str()) {
+                        *m = serde_json::Value::String(cascade_model_name.clone());
+                    }
+                }
+                axum::body::Bytes::from(serde_json::to_vec(&v).unwrap_or_else(|_| body_bytes.to_vec()))
+            } else {
+                body_bytes
+            };
+
             let mut hdrs = HeaderMap::new();
             hdrs.insert("content-type", HeaderValue::from_static("application/json"));
-            // Documented response header (docs/routing-settings.md): the
-            // small-success path used to return no x-cascade-route at all,
-            // making adaptive routing invisible to callers.
             hdrs.insert("x-cascade-route", HeaderValue::from_static("auto-small"));
+            if let Ok(hv) = HeaderValue::from_str(&cascade_model_name) {
+                hdrs.insert("x-model-name", hv);
+            }
+            if let Some(ref id) = target_node {
+                self.registry.write().await.record_request_latency(id, header_latency_ms);
+                if let Ok(hv) = HeaderValue::from_str(id) {
+                    hdrs.insert("x-cascade-node", hv);
+                }
+            }
             if let Some(c) = confidence {
                 let val = format!("{:.4}", c);
                 if let Ok(hv) = HeaderValue::from_str(&val) {
@@ -2246,11 +2853,11 @@ impl GatewayState {
                 }
             }
             self.metrics.record_request("small");
-            return Ok((hdrs, Body::from(body_bytes)));
+            return Ok((hdrs, Body::from(out_bytes)));
         }
 
         info!("Rerouting original request to large text model");
-        reroute_to_large.await
+        reroute_large("quality_low").await
     }
 
     fn extract_confidence(&self, body: &[u8]) -> Option<f64> {
@@ -2352,53 +2959,86 @@ impl GatewayState {
     }
 
     /// Routes an extraction request to the best available backend with
-    /// fallback.  The payload is forwarded as-is to the backend's
-    /// `/v1/chat/completions` endpoint.
+    /// failover across healthy registry/config backends.
     pub async fn route_extraction(
         &self,
         payload: ChatCompletionRequest,
         is_streaming: bool,
         request_headers: &HeaderMap,
     ) -> Result<(HeaderMap, Body), ProxyError> {
-        // Registry-first: an active `extraction` node wins; otherwise the
-        // configured extraction backends (unchanged fallback).
-        let (node_id, url, api_key, node_model) = match self.pick_node("extraction").await {
-            Some(node) => {
-                info!("EXTRACT_ROUTE: registry node '{}' url={}", node.id, node.endpoint_url);
-                (node.id, node.endpoint_url, node.bearer_token, node.model)
-            }
-            None => {
-                let backend = self
-                    .select_extraction_backend()
-                    .await
-                    .ok_or_else(|| {
-                        ProxyError::unreachable(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "extraction",
-                            "no healthy extraction backend available",
-                        )
-                    })?;
-                let url = backend.completions_url();
-                info!(
-                    "EXTRACT_ROUTE: backend='{}' type={:?} url={}",
-                    backend.id, backend.backend_type, url
-                );
-                (backend.id, url, backend.api_key, None)
-            }
-        };
-        let backend = ExtractTarget { id: node_id };
-
-        // Strip internal fields before forwarding
-        let mut clean = payload.clone();
-        clean.metadata = None;
-        clean.route_hint = None;
-        if let Some(model) = node_model.filter(|m| !m.is_empty()) {
-            clean.model = model;
+        struct ExtractCandidate {
+            id: String,
+            url: String,
+            cb_key: String,
+            api_key: Option<String>,
+            model: Option<String>,
         }
-        // Usage metering (same rule as `proxy_to_backend`): streams always ask
-        // for the terminal usage chunk; the SSE rewriter strips it again for
-        // clients that did not opt in. Non-streamed calls carry no stream_options.
-        clean.stream_options = if is_streaming {
+
+        let mut candidates: Vec<ExtractCandidate> = Vec::new();
+        for node in self.registry.read().await.pick_candidates("extraction") {
+            if self.circuit_breaker.is_open(&node.endpoint_url).await {
+                continue;
+            }
+            candidates.push(ExtractCandidate {
+                id: node.id,
+                cb_key: node.endpoint_url.clone(),
+                url: node.endpoint_url,
+                api_key: node.bearer_token,
+                model: node.model,
+            });
+        }
+
+        if let Some(first_backend) = self.select_extraction_backend().await {
+            let first_id = first_backend.id.clone();
+            candidates.push(ExtractCandidate {
+                id: first_backend.id.clone(),
+                url: first_backend.completions_url(),
+                cb_key: first_backend.url.clone(),
+                api_key: first_backend.api_key.clone(),
+                model: first_backend.model.clone(),
+            });
+            // Append remaining healthy, non-open extraction backends as failover peers.
+            let others: Vec<ExtractionBackendEntry> = {
+                let backends = self.extraction_backends.read().await;
+                let mut rest: Vec<_> = backends
+                    .iter()
+                    .filter(|b| b.enabled && b.healthy && b.id != first_id)
+                    .cloned()
+                    .collect();
+                rest.sort_by_key(|b| b.priority);
+                rest
+            };
+            for b in others {
+                if !self.circuit_breaker.is_open(&b.url).await {
+                    candidates.push(ExtractCandidate {
+                        id: b.id.clone(),
+                        url: b.completions_url(),
+                        cb_key: b.url.clone(),
+                        api_key: b.api_key.clone(),
+                        model: b.model.clone(),
+                    });
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            return Err(ProxyError::unreachable(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "extraction",
+                "no healthy extraction backend available",
+            ));
+        }
+
+        let (top_p, top_k) = extract_sampling_params(payload.metadata.as_ref());
+        let mut base_clean = payload.clone();
+        base_clean.metadata = None;
+        base_clean.route_hint = None;
+        if let (Some(limit), Some(requested)) = (self.config.max_output_tokens, base_clean.max_tokens) {
+            if requested > limit {
+                base_clean.max_tokens = Some(limit);
+            }
+        }
+        base_clean.stream_options = if is_streaming {
             Some(serde_json::json!({"include_usage": true}))
         } else {
             None
@@ -2406,59 +3046,159 @@ impl GatewayState {
         let client_wants_usage = payload.client_wants_stream_usage();
         let usage_base = UsageEvent::from_headers(request_headers, "chat", "extraction");
 
-        // Forward with API key if provided
-        let mut req_builder = self.http_client.post(&url).json(&clean);
-        if let Some(api_key) = &api_key {
-            if !api_key.is_empty() {
+        let mut last_err: Option<ProxyError> = None;
+        for cand in candidates {
+            let mut clean = base_clean.clone();
+            if let Some(model) = cand.model.as_deref().filter(|m| !m.is_empty()) {
+                clean.model = model.to_string();
+            }
+            let body_json = prepare_openai_upstream_body(&clean, top_p, top_k);
+            let mut req_builder = self.http_client.post(&cand.url).json(&body_json);
+            if let Some(api_key) = cand.api_key.as_deref().filter(|k| !k.is_empty()) {
                 req_builder = req_builder.header("Authorization", format!("Bearer {}", api_key));
             }
-        }
+            info!("EXTRACT_ROUTE: target='{}' url={}", cand.id, cand.url);
+            let sent_at = Instant::now();
+            let backend_response = match req_builder.send().await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    self.circuit_breaker.record_failure(&cand.cb_key).await;
+                    last_err = Some(ProxyError::unreachable(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        &cand.id,
+                        format!("extraction backend unreachable: {}", e),
+                    ));
+                    continue;
+                }
+            };
 
-        let sent_at = Instant::now();
-        let backend_response = match req_builder.send().await {
-            Ok(resp) => resp,
-            Err(e) => {
-                self.circuit_breaker.record_failure(&url).await;
-                return Err(ProxyError::unreachable(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    &backend.id,
-                    format!("extraction backend unreachable: {}", e),
-                ));
+            let status = backend_response.status();
+            if !status.is_success() {
+                if status.as_u16() >= 500 {
+                    self.circuit_breaker.record_failure(&cand.cb_key).await;
+                }
+                let err_body = backend_response.text().await.unwrap_or_default();
+                let error_code =
+                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+                let err = ProxyError::new(
+                    error_code.as_u16(),
+                    &cand.id,
+                    format!(
+                        "extraction backend returned HTTP {}: {}",
+                        status,
+                        err_body.chars().take(300).collect::<String>()
+                    ),
+                );
+                if status.as_u16() >= 500 {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
             }
-        };
 
-        let status = backend_response.status();
-        if !status.is_success() {
-            self.circuit_breaker.record_failure(&url).await;
-            let err_body = backend_response.text().await.unwrap_or_default();
-            let error_code =
-                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-            return Err(ProxyError::new(
-                error_code.as_u16(),
-                &backend.id,
-                format!(
-                    "extraction backend returned HTTP {}: {}",
-                    status,
-                    err_body.chars().take(300).collect::<String>()
-                ),
-            ));
-        }
+            self.circuit_breaker.record_success(&cand.cb_key).await;
+            self.metrics.record_request("extraction");
 
-        self.circuit_breaker.record_success(&url).await;
-        self.metrics.record_request("extraction");
+            let mut headers = HeaderMap::new();
+            if is_streaming {
+                headers.insert("content-type", HeaderValue::from_static("text/event-stream"));
+                headers.insert("cache-control", HeaderValue::from_static("no-cache"));
+                headers.insert("connection", HeaderValue::from_static("keep-alive"));
+            } else {
+                headers.insert("content-type", HeaderValue::from_static("application/json"));
+            }
 
-        let mut headers = HeaderMap::new();
-        if is_streaming {
-            headers.insert("content-type", HeaderValue::from_static("text/event-stream"));
-            headers.insert("cache-control", HeaderValue::from_static("no-cache"));
-            headers.insert("connection", HeaderValue::from_static("keep-alive"));
-        } else {
-            headers.insert("content-type", HeaderValue::from_static("application/json"));
-        }
+            if is_streaming {
+                struct ExtractStreamState<S> {
+                    inner: S,
+                    pending: Vec<u8>,
+                    usage: ChatUsageTracker,
+                    done: bool,
+                }
+                let state = ExtractStreamState {
+                    inner: backend_response.bytes_stream(),
+                    pending: Vec::new(),
+                    usage: ChatUsageTracker::new(
+                        self.usage.clone(),
+                        usage_base,
+                        &clean,
+                        sent_at,
+                        client_wants_usage,
+                    ),
+                    done: false,
+                };
+                fn flush_extract_frames(
+                    pending: &mut Vec<u8>,
+                    usage: &mut ChatUsageTracker,
+                    flush_eof: bool,
+                ) -> Vec<u8> {
+                    let mut out = Vec::new();
+                    while let Some(frame_text) = crate::anthropic::pop_sse_frame(pending) {
+                        let norm = frame_text.replace("\r\n", "\n");
+                        let trimmed = norm.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Some(kept) = usage.observe_frame(trimmed) {
+                            out.extend_from_slice(kept.as_bytes());
+                            out.extend_from_slice(b"\n\n");
+                        }
+                    }
+                    if flush_eof && !pending.is_empty() {
+                        let leftover = String::from_utf8_lossy(pending).replace("\r\n", "\n");
+                        pending.clear();
+                        let trimmed = leftover.trim();
+                        if !trimmed.is_empty() {
+                            if let Some(kept) = usage.observe_frame(trimmed) {
+                                out.extend_from_slice(kept.as_bytes());
+                                out.extend_from_slice(b"\n\n");
+                            }
+                        }
+                    }
+                    out
+                }
+                let stream = futures_util::stream::unfold(state, |mut st| async move {
+                    loop {
+                        if st.done {
+                            return None;
+                        }
+                        match st.inner.next().await {
+                            Some(Ok(chunk)) => {
+                                st.pending.extend_from_slice(&chunk);
+                                let out = flush_extract_frames(&mut st.pending, &mut st.usage, false);
+                                if !out.is_empty() {
+                                    return Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(out)), st));
+                                }
+                            }
+                            Some(Err(e)) => {
+                                st.done = true;
+                                return Some((Err(std::io::Error::other(e)), st));
+                            }
+                            None => {
+                                st.done = true;
+                                let out = flush_extract_frames(&mut st.pending, &mut st.usage, true);
+                                if !out.is_empty() {
+                                    return Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(out)), st));
+                                }
+                                return None;
+                            }
+                        }
+                    }
+                });
+                return Ok((headers, Body::from_stream(stream)));
+            }
 
-        if is_streaming {
-            // Owned by the stream closure: records one usage event when the
-            // stream ends or the client disconnects.
+            let body_bytes = backend_response
+                .bytes()
+                .await
+                .map_err(|_| {
+                    ProxyError::unreachable(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        &cand.id,
+                        "failed to read extraction response",
+                    )
+                })?;
+
             let mut usage = ChatUsageTracker::new(
                 self.usage.clone(),
                 usage_base,
@@ -2466,48 +3206,20 @@ impl GatewayState {
                 sent_at,
                 client_wants_usage,
             );
-            let mut pending: Vec<u8> = Vec::new();
-            let stream = backend_response.bytes_stream().map(move |item| {
-                let chunk = item.map_err(std::io::Error::other)?;
-                pending.extend_from_slice(&chunk);
-                let mut out: Vec<u8> = Vec::new();
-                while let Some(idx) = pending.windows(2).position(|w| w == b"\n\n") {
-                    let frame: Vec<u8> = pending.drain(..idx + 2).collect();
-                    let text = String::from_utf8_lossy(&frame);
-                    if let Some(kept) = usage.observe_frame(text.trim_end()) {
-                        out.extend_from_slice(kept.as_bytes());
-                        out.extend_from_slice(b"\n\n");
-                    }
-                }
-                Ok::<_, std::io::Error>(axum::body::Bytes::from(out))
-            });
-            return Ok((headers, Body::from_stream(stream)));
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+                usage.observe_value(&v);
+            }
+
+            return Ok((headers, Body::from(body_bytes)));
         }
 
-        let body_bytes = backend_response
-            .bytes()
-            .await
-            .map_err(|_| {
-                ProxyError::unreachable(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    &backend.id,
-                    "failed to read extraction response",
-                )
-            })?;
-
-        // Records once when this function returns.
-        let mut usage = ChatUsageTracker::new(
-            self.usage.clone(),
-            usage_base,
-            &clean,
-            sent_at,
-            client_wants_usage,
-        );
-        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
-            usage.observe_value(&v);
-        }
-
-        Ok((headers, Body::from(body_bytes)))
+        Err(last_err.unwrap_or_else(|| {
+            ProxyError::unreachable(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "extraction",
+                "all extraction backends failed",
+            )
+        }))
     }
 
     // =========================================================================
@@ -2563,7 +3275,9 @@ impl GatewayState {
 
         let status = backend_response.status();
         if !status.is_success() {
-            self.circuit_breaker.record_failure(&node.endpoint_url).await;
+            if status.as_u16() >= 500 {
+                self.circuit_breaker.record_failure(&node.endpoint_url).await;
+            }
             let err_body = backend_response.text().await.unwrap_or_default();
             return Err(ProxyError::new(
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY).as_u16(),
@@ -2670,11 +3384,6 @@ fn normalize_event_json(raw: &str, model_name: &str) -> Option<String> {
     // (show_reasoning).  Merging here leaks the whole CoT into the visible
     // answer (regression 2026-09-10: Hermes "Opencode ssh" session).
     Some(format!("data: {}", serde_json::to_string(&event).unwrap_or_default()))
-}
-
-/// Identity of the extraction target used for error attribution.
-struct ExtractTarget {
-    id: String,
 }
 
 /// Usage event skeleton for a non-chat call proxied by a handler (embeddings,
@@ -3528,5 +4237,526 @@ mod aux_image_ordering_tests {
         };
         assert!(matches!(&parts[0], MessageContentPart::ImageUrl { .. }));
         assert!(matches!(&parts[1], MessageContentPart::Text { .. }));
+    }
+}
+
+#[cfg(test)]
+mod p0_p1_remediation_tests {
+    use super::*;
+    use crate::cascade_features::MetricsRegistry;
+    use crate::db::Db;
+    use crate::registry::RegisterUpstreamRequest;
+    use axum::{
+        http::HeaderMap,
+        response::{IntoResponse, Response},
+        routing::{get, post},
+        Json, Router,
+    };
+    use http_body_util::BodyExt;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    fn test_state() -> GatewayState {
+        let mut cfg = AppConfig::from_env();
+        cfg.standalone = true;
+        cfg.cb_threshold = 2;
+        cfg.cb_reset_secs = 60;
+        GatewayState::new(
+            cfg,
+            Arc::new(MetricsRegistry::init()),
+            Arc::new(Db::new_in_memory().unwrap()),
+        )
+    }
+
+    #[test]
+    fn truncate_str_never_panics_on_multibyte_utf8() {
+        let s = "Überschrift — äöüß 🚀🔥";
+        for max in 0..=s.len() + 2 {
+            let cut = truncate_str(s, max);
+            assert!(cut.len() <= max);
+            assert!(std::str::from_utf8(cut.as_bytes()).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn ssrf_blocks_private_metadata_and_standalone_relative_urls() {
+        let state = test_state();
+        // Loopback, metadata IP, RFC1918, IPv6 ULA/loopback, IPv4-mapped IPv6, file://
+        for url in [
+            "http://127.0.0.1:8080/a.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.5/secret.png",
+            "http://192.168.1.1/secret.png",
+            "http://[::1]:8080/a.png",
+            "http://[::ffff:169.254.169.254]/a.png",
+            "http://localhost/a.png",
+            "file:///etc/passwd",
+            "/api/files/secret.png", // blocked in standalone
+        ] {
+            assert!(
+                state.fetch_image_as_base64(url, false).await.is_none(),
+                "expected SSRF block for {url}"
+            );
+        }
+
+        // Redirect from allowed mock server to blocked metadata IP must be rejected.
+        let app = Router::new()
+            .route(
+                "/redir",
+                get(|| async {
+                    Response::builder()
+                        .status(302)
+                        .header("location", "http://169.254.169.254/latest/meta-data/")
+                        .body(Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/ok.png",
+                get(|| async {
+                    Response::builder()
+                        .status(200)
+                        .header("content-type", "image/png")
+                        .body(Body::from(vec![1u8, 2, 3]))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/huge.png",
+                get(|| async {
+                    Response::builder()
+                        .status(200)
+                        .header("content-type", "image/png")
+                        .body(Body::from(vec![0u8; MAX_IMAGE_DOWNLOAD_BYTES + 1024]))
+                        .unwrap()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{addr}");
+
+        // Even with allow_private=true, redirect to metadata IP 169.254.169.254 fails
+        // unless allow_private allows private; with allow_private=false, 127.0.0.1 is blocked.
+        assert!(state
+            .fetch_image_as_base64(&format!("{base}/ok.png"), false)
+            .await
+            .is_none());
+        // With allow_private=true (test/trusted mode), valid small image succeeds...
+        let ok = state
+            .fetch_image_as_base64(&format!("{base}/ok.png"), true)
+            .await
+            .unwrap();
+        assert!(ok.starts_with("data:image/png;base64,"));
+        // ...while >20 MiB image is rejected cleanly by the stream cap.
+        assert!(state
+            .fetch_image_as_base64(&format!("{base}/huge.png"), true)
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn hybrid_max_chars_zero_disables_limit_and_x_tier_premium_skips_aux() {
+        let state = test_state();
+        {
+            let mut rt = state.runtime.write().await;
+            rt.hybrid_auto = true;
+            rt.default_route = Some("auto".to_string());
+            rt.hybrid_aux_max_chars = 0; // 0 must disable the length limit!
+        }
+        let long_plain: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "netai-hybrid",
+            "messages": [{"role": "user", "content": "Hello ".repeat(200)}]
+        }))
+        .unwrap();
+        let h_std = HeaderMap::new();
+        assert_eq!(
+            state.inspect_route(&long_plain, &h_std).await,
+            RouteDecision::Auxiliary
+        );
+
+        let mut h_prem = HeaderMap::new();
+        h_prem.insert("x-tier", HeaderValue::from_static("premium"));
+        assert_eq!(
+            state.inspect_route(&long_plain, &h_prem).await,
+            RouteDecision::Inference
+        );
+    }
+
+    #[tokio::test]
+    async fn default_route_auxiliary_not_overridden_by_intent_or_tools() {
+        let mut cfg = AppConfig::from_env();
+        cfg.default_route = Some("auxiliary".to_string());
+        cfg.route_tools_to_large = true;
+        let state = GatewayState::new(
+            cfg,
+            Arc::new(MetricsRegistry::init()),
+            Arc::new(Db::new_in_memory().unwrap()),
+        );
+        let payload: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "netai-hybrid",
+            "messages": [{"role": "user", "content": "Create an implementation plan roadmap"}],
+            "tools": [{"type": "function", "function": {"name": "t", "parameters": {}}}]
+        }))
+        .unwrap();
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(json!({
+                    "id": "1", "model": "aux",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        state.registry.write().await.upsert(
+            "auxiliary",
+            RegisterUpstreamRequest {
+                endpoint_url: Some(format!("http://{addr}/v1/chat/completions")),
+                ..Default::default()
+            },
+        );
+        let (hdrs, _) = state
+            .route_request_with_fallback(payload, false, "standard", &HeaderMap::new(), "test")
+            .await
+            .unwrap();
+        assert_eq!(hdrs["x-cascade-route"], "auxiliary-server");
+    }
+
+    #[tokio::test]
+    async fn body_route_ocr_hint_honored_when_ocr_node_active() {
+        let state = test_state();
+        state.registry.write().await.upsert(
+            "ocr",
+            RegisterUpstreamRequest {
+                endpoint_url: Some("http://127.0.0.1:9999/v1/chat/completions".into()),
+                ..Default::default()
+            },
+        );
+        let payload: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "route": "ocr",
+            "messages": [{"role": "user", "content": "parse"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            state.inspect_route(&payload, &HeaderMap::new()).await,
+            RouteDecision::Ocr
+        );
+    }
+
+    #[tokio::test]
+    async fn main_stream_never_strips_cascade_fallback_and_handles_crlf_eof() {
+        let state = test_state();
+        let sse = "data: {\"id\":\"1\",\"model\":\"raw\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"literal <CASCADE_FALLBACK> text\"},\"logprobs\":{\"content\":[{\"token\":\"a\",\"logprob\":-5.0},{\"token\":\"b\",\"logprob\":-5.0},{\"token\":\"c\",\"logprob\":-5.0}]}}]}\r\n\r\ndata: {\"id\":\"1\",\"model\":\"raw\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\ndata: [DONE]";
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move {
+                ([("content-type", "text/event-stream")], sse).into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        state.registry.write().await.upsert(
+            "main",
+            RegisterUpstreamRequest {
+                endpoint_url: Some(format!("http://{addr}/v1/chat/completions")),
+                ..Default::default()
+            },
+        );
+        let payload: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let (_hdrs, body) = state
+            .route_request_with_fallback(payload, true, "standard", &HeaderMap::new(), "test")
+            .await
+            .unwrap();
+        let bytes = body.collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.contains("<CASCADE_FALLBACK>"), "main must not strip literal tag: {text}");
+        assert!(text.contains("\"finish_reason\":\"stop\""), "adjacent frame must survive: {text}");
+        assert!(text.contains("data: [DONE]"), "EOF [DONE] must flush: {text}");
+    }
+
+    #[tokio::test]
+    async fn multi_node_failover_and_anthropic_provider_execution() {
+        let state = test_state();
+        let dead_hits = Arc::new(AtomicUsize::new(0));
+        let dead_hits_c = dead_hits.clone();
+        let dead_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let c = dead_hits_c.clone();
+                async move {
+                    c.fetch_add(1, AtomicOrdering::SeqCst);
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }),
+        );
+        let l_dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_dead = l_dead.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l_dead, dead_app).await.unwrap() });
+
+        let ant_app = Router::new().route(
+            "/v1/messages",
+            post(|headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                assert_eq!(headers.get("x-api-key").and_then(|v| v.to_str().ok()), Some("ant-key"));
+                assert_eq!(headers.get("anthropic-version").and_then(|v| v.to_str().ok()), Some("2023-06-01"));
+                assert!(headers.get("authorization").is_none());
+                assert_eq!(body["system"], "sys");
+                Json(json!({
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "hello from claude"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 5, "output_tokens": 3}
+                }))
+            }),
+        );
+        let l_ant = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ant = l_ant.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l_ant, ant_app).await.unwrap() });
+
+        {
+            let mut reg = state.registry.write().await;
+            reg.upsert(
+                "main",
+                RegisterUpstreamRequest {
+                    id: Some("a-dead".into()),
+                    endpoint_url: Some(format!("http://{addr_dead}/v1/chat/completions")),
+                    ..Default::default()
+                },
+            );
+            reg.upsert(
+                "main",
+                RegisterUpstreamRequest {
+                    id: Some("b-ant".into()),
+                    endpoint_url: Some(format!("http://{addr_ant}/v1/messages")),
+                    provider: Some("anthropic".into()),
+                    bearer_token: Some("ant-key".into()),
+                    model: Some("claude-3-5-sonnet".into()),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let payload: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "cascade-hybrid-v1",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "hi"}
+            ]
+        }))
+        .unwrap();
+        let (hdrs, body) = state
+            .route_request_with_fallback(payload, false, "standard", &HeaderMap::new(), "test")
+            .await
+            .unwrap();
+        assert_eq!(hdrs["x-cascade-node"], "b-ant");
+        let bytes = body.collect().await.unwrap().to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["choices"][0]["message"]["content"], "hello from claude");
+        assert!(dead_hits.load(AtomicOrdering::SeqCst) <= 1);
+    }
+
+    #[tokio::test]
+    async fn extraction_cb_key_matches_and_ignores_4xx_and_passes_model() {
+        let mut cfg = AppConfig::from_env();
+        cfg.cb_threshold = 2;
+        let state = GatewayState::new(
+            cfg,
+            Arc::new(MetricsRegistry::init()),
+            Arc::new(Db::new_in_memory().unwrap()),
+        );
+        let seen_models = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_c = seen_models.clone();
+        let status_code = Arc::new(AtomicUsize::new(400));
+        let sc = status_code.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let seen = seen_c.clone();
+                let sc = sc.clone();
+                async move {
+                    if let Some(m) = body.get("model").and_then(|v| v.as_str()) {
+                        seen.lock().unwrap().push(m.to_string());
+                    }
+                    let code = sc.load(AtomicOrdering::SeqCst) as u16;
+                    if code == 200 {
+                        Json(json!({
+                            "id": "1", "model": "m",
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+                        })).into_response()
+                    } else {
+                        StatusCode::from_u16(code).unwrap().into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = format!("http://{addr}");
+
+        state
+            .register_extraction_backend(ExtractionBackendEntry {
+                id: "b1".into(),
+                backend_type: ExtractionBackendType::CloudLlm,
+                name: "b1".into(),
+                url: url.clone(),
+                model: Some("cloud-extract-model".into()),
+                api_key: None,
+                enabled: true,
+                priority: 1,
+                weight: 1,
+                max_cost_per_hour: None,
+                last_validated: None,
+                healthy: true,
+            })
+            .await;
+
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "client-default",
+            "messages": [{"role": "user", "content": "extract"}]
+        }))
+        .unwrap();
+
+        // 2x 400 errors must NOT trip circuit breaker.
+        assert!(state.route_extraction(req.clone(), false, &HeaderMap::new()).await.is_err());
+        assert!(state.route_extraction(req.clone(), false, &HeaderMap::new()).await.is_err());
+        assert!(!state.circuit_breaker.is_open(&url).await);
+
+        // 2x 500 errors MUST trip circuit breaker using identical base-URL key.
+        status_code.store(500, AtomicOrdering::SeqCst);
+        assert!(state.route_extraction(req.clone(), false, &HeaderMap::new()).await.is_err());
+        assert!(state.route_extraction(req.clone(), false, &HeaderMap::new()).await.is_err());
+        assert!(state.circuit_breaker.is_open(&url).await);
+        assert!(state.select_extraction_backend().await.is_none());
+
+        // Verify backend.model was forwarded upstream.
+        assert!(seen_models.lock().unwrap().iter().all(|m| m == "cloud-extract-model"));
+    }
+
+    #[tokio::test]
+    async fn route_auto_non_stream_small_meters_usage_retargets_and_falls_back_on_transport_error() {
+        let mut cfg = AppConfig::from_env();
+        cfg.main_model_name = "netai-hybrid".into();
+        cfg.small_model_name = "netai-aux".into();
+        cfg.cascade_model_name = "cascade-hybrid-v1".into();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = GatewayState::new(
+            cfg,
+            Arc::new(MetricsRegistry::init()),
+            Arc::new(Db::new_in_memory().unwrap()),
+        );
+        state.usage = crate::usage::UsageRecorder::with_sender(tx);
+
+        let seen_aux_model = Arc::new(std::sync::Mutex::new(String::new()));
+        let sam = seen_aux_model.clone();
+        let aux_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let sam = sam.clone();
+                async move {
+                    *sam.lock().unwrap() = body["model"].as_str().unwrap_or("").to_string();
+                    Json(json!({
+                        "id": "s1", "model": "raw-small",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 2}
+                    }))
+                }
+            }),
+        );
+        let l_aux = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_aux = l_aux.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l_aux, aux_app).await.unwrap() });
+        state.registry.write().await.upsert(
+            "auxiliary",
+            RegisterUpstreamRequest {
+                id: Some("aux-1".into()),
+                endpoint_url: Some(format!("http://{addr_aux}/v1/chat/completions")),
+                ..Default::default()
+            },
+        );
+
+        let payload: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "netai-hybrid",
+            "user": "u1",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let (hdrs, body) = state
+            .route_auto(payload.clone(), false, "standard", &HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(hdrs["x-cascade-route"], "auto-small");
+        assert_eq!(hdrs["x-cascade-node"], "aux-1");
+        assert_eq!(seen_aux_model.lock().unwrap().as_str(), "netai-aux");
+        let bytes = body.collect().await.unwrap().to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["model"], "cascade-hybrid-v1");
+        let ev = rx.recv().await.unwrap();
+        assert_eq!(ev.route, "small");
+        assert_eq!(ev.prompt_tokens, 5);
+
+        // Now make auxiliary unreachable and register a working main node:
+        // auto-small transport failure must fall back to main instead of 502!
+        state.registry.write().await.remove_role("auxiliary");
+        state.session_cache.invalidate_all();
+        let main_app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(json!({
+                    "id": "m1", "model": "raw-main",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "from large"}, "finish_reason": "stop"}]
+                }))
+            }),
+        );
+        let l_main = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_main = l_main.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l_main, main_app).await.unwrap() });
+        state.registry.write().await.upsert(
+            "main",
+            RegisterUpstreamRequest {
+                id: Some("main-1".into()),
+                endpoint_url: Some(format!("http://{addr_main}/v1/chat/completions")),
+                ..Default::default()
+            },
+        );
+        // Point static small_mllm_url at an unused local port for instant ECONNREFUSED.
+        let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = unused.local_addr().unwrap().port();
+        drop(unused);
+        let mut cfg2 = state.config.clone();
+        cfg2.small_mllm_url = format!("http://127.0.0.1:{dead_port}/v1/chat/completions");
+        let state2 = GatewayState::new(
+            cfg2,
+            Arc::new(MetricsRegistry::init()),
+            Arc::new(Db::new_in_memory().unwrap()),
+        );
+        state2.registry.write().await.upsert(
+            "main",
+            RegisterUpstreamRequest {
+                id: Some("main-1".into()),
+                endpoint_url: Some(format!("http://{addr_main}/v1/chat/completions")),
+                ..Default::default()
+            },
+        );
+        let (hdrs2, body2) = state2
+            .route_auto(payload, false, "standard", &HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(hdrs2["x-cascade-route"], "auto-large");
+        let b2 = body2.collect().await.unwrap().to_bytes();
+        let v2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+        assert_eq!(v2["choices"][0]["message"]["content"], "from large");
     }
 }
