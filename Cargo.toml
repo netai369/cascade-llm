@@ -4,7 +4,7 @@ version = "0.6.0"
 edition = "2021"
 description = "Unified AI gateway with multi-provider routing, web UI, TTS/STT, and media generation"
 license = "MIT"
-repository = "https://github.com/cascade-llm/cascade-llm"
+repository = "https://github.com/netai369/cascade-llm"
 
 [[bin]]
 name = "cascade-llm"

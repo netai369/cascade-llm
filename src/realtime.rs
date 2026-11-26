@@ -245,10 +245,11 @@ pub async fn realtime_ws(
 }
 
 fn upstream_config() -> WebSocketConfig {
-    let mut cfg = WebSocketConfig::default();
-    cfg.max_message_size = Some(MAX_MESSAGE_BYTES);
-    cfg.max_frame_size = Some(MAX_MESSAGE_BYTES);
-    cfg
+    WebSocketConfig {
+        max_message_size: Some(MAX_MESSAGE_BYTES),
+        max_frame_size: Some(MAX_MESSAGE_BYTES),
+        ..Default::default()
+    }
 }
 
 type Upstream = tokio_tungstenite::WebSocketStream<

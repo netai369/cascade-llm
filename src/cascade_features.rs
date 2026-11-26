@@ -286,6 +286,13 @@ pub struct QualityFilter {
 }
 
 #[allow(dead_code)]
+impl Default for QualityFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(dead_code)]
 impl QualityFilter {
     pub fn new() -> Self {
         Self { sample_size: 3 }

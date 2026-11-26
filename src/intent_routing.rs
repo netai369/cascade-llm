@@ -288,6 +288,12 @@ pub struct LogprobMonitor {
     count: usize,
 }
 
+impl Default for LogprobMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl LogprobMonitor {
     pub fn new() -> Self {
         Self {

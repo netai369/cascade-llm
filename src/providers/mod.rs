@@ -8,6 +8,13 @@ pub struct ProviderRegistry {
 }
 
 #[allow(dead_code)]
+impl Default for ProviderRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(dead_code)]
 impl ProviderRegistry {
     pub fn new() -> Self {
         Self {

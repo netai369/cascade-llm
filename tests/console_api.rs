@@ -933,6 +933,7 @@ async fn console_is_served_from_both_mounts_and_has_no_cdn() {
     let base = spawn_gateway().await;
     let client = reqwest::Client::new();
 
+    let asset_re = Regex::new(r#"<(?:script[^>]*\ssrc|link[^>]*\shref|img[^>]*\ssrc)\s*=\s*["']([^"']+)"#).unwrap();
     for path in ["/web/", "/", "/web/settings"] {
         let res = client.get(format!("{}{}", base, path)).send().await.unwrap();
         assert_eq!(res.status(), reqwest::StatusCode::OK, "{path} must serve the console");
@@ -945,8 +946,7 @@ async fn console_is_served_from_both_mounts_and_has_no_cdn() {
         // cards with no error anywhere. Check the actual tags rather than the
         // string "cdn" — the analysis file and code comments name the old
         // library on purpose.
-        for m in Regex::new(r#"<(?:script[^>]*\ssrc|link[^>]*\shref|img[^>]*\ssrc)\s*=\s*["']([^"']+)"#)
-            .unwrap()
+        for m in asset_re
             .captures_iter(&html)
             .map(|c| c[1].to_string())
         {

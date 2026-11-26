@@ -191,11 +191,9 @@ impl Db {
         let mut stmt = conn.prepare("SELECT config FROM providers")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut providers = Vec::new();
-        for row in rows {
-            if let Ok(json) = row {
-                if let Ok(provider) = serde_json::from_str::<ProviderConfig>(&json) {
-                    providers.push(provider);
-                }
+        for json in rows.flatten() {
+            if let Ok(provider) = serde_json::from_str::<ProviderConfig>(&json) {
+                providers.push(provider);
             }
         }
         Ok(providers)

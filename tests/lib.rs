@@ -5,24 +5,26 @@ mod metrics_tests {
     #[test]
     fn test_metrics_registry_creation() {
         let _registry = Registry::new();
-        assert!(true);
     }
 
     #[test]
     fn test_metrics_encoding() {
-        let _registry = Registry::new();
-        let _encoder = prometheus::TextEncoder::new();
-        assert!(true);
+        let registry = Registry::new();
+        let encoder = prometheus::TextEncoder::new();
+        let encoded = encoder.encode_to_string(&registry.gather()).unwrap();
+        assert!(encoded.is_empty());
     }
 
     #[tokio::test]
     async fn test_request_recording() {
-        assert!(true);
+        let metrics = cascade_llm::cascade_features::MetricsRegistry::init();
+        metrics.record_request("inference");
     }
 
     #[tokio::test]
     async fn test_fallback_recording() {
-        assert!(true);
+        let metrics = cascade_llm::cascade_features::MetricsRegistry::init();
+        metrics.record_fallback("backend_unavailable");
     }
 }
 
