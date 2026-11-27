@@ -2459,6 +2459,10 @@ function initHudCanvas() {
   armHudPolling();
 }
 
+const HUD_TGT_W = 218;
+const HUD_TGT_H = 44;
+const HUD_GPU_H = 62;
+
 function updateHudNodePositions(w, h) {
   hudNodePositions = { endpoints: {}, center: {}, targets: {} };
 
@@ -2492,15 +2496,21 @@ function updateHudNodePositions(w, h) {
     h: 96
   };
 
-  // Right Semicircle Targets (guaranteed to fit inside right viewport edge without overlap)
-  const tgtW = 194;
-  const tgtH = 40;
-  const maxRightCenter = w - (tgtW / 2) - 20;
+  // Right Semicircle Targets (guaranteed to fit inside viewport edges with clear margins)
+  const tgtW = HUD_TGT_W;
+  const tgtH = HUD_TGT_H;
+  const edgePadX = 24;
+  const edgePadY = 26;
+  const maxRightCenter = w - (tgtW / 2) - edgePadX;
   const defaultCenterX = Math.round(w * 0.41);
   const defaultCenterY = Math.round(h * 0.5);
-  const arcRadius = Math.max(180, Math.min(maxRightCenter - defaultCenterX, (h - 60) * 0.56));
   const minAngle = -1.16;
   const maxAngle = 1.16;
+  const maxVerticalRadius = Math.max(
+    140,
+    ((h / 2) - (tgtH / 2) - edgePadY) / Math.sin(maxAngle)
+  );
+  const arcRadius = Math.max(160, Math.min(maxRightCenter - defaultCenterX, maxVerticalRadius));
   const numTgts = HUD_TARGETS.length;
 
   HUD_TARGETS.forEach((tgt, i) => {
@@ -2512,7 +2522,7 @@ function updateHudNodePositions(w, h) {
       x: tx,
       y: ty,
       w: tgtW,
-      h: tgt.isGpuNode ? 48 : tgtH,
+      h: tgt.isGpuNode ? HUD_GPU_H : tgtH,
       angle: angle,
       data: tgt
     };
@@ -3401,6 +3411,18 @@ function renderHudCenterCore(ctx, isLight, theme) {
   ctx.restore();
 }
 
+function fitCanvasText(ctx, text, maxW) {
+  const s = String(text ?? "");
+  if (ctx.measureText(s).width <= maxW) return s;
+  let lo = 0, hi = s.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (ctx.measureText(s.slice(0, mid) + "…").width <= maxW) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo > 0 ? s.slice(0, lo) + "…" : "…";
+}
+
 function renderHudTargets(ctx, isLight, theme) {
   const now = Date.now();
   HUD_TARGETS.forEach((tgt) => {
@@ -3502,29 +3524,35 @@ function renderHudTargets(ctx, isLight, theme) {
     ctx.fillStyle = dotColor;
     ctx.fill();
 
-    // Title
+    // Title (dedicated row so telemetry bars never overlap long GPU/model names)
     ctx.font = `bold 10.5px ${theme.fontSans}`;
     ctx.fillStyle = isFlashing ? "#ffffff" : isLight ? "#0f172a" : "#f8fafc";
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
-    ctx.fillText(tgt.title, x + 7, tgt.isGpuNode ? y + 32 : y + 29);
+    ctx.fillText(
+      fitCanvasText(ctx, tgt.title, pos.w - 14),
+      x + 7,
+      tgt.isGpuNode ? y + 29 : y + 26
+    );
 
-    // Subtitle / Load VU-Meter + VRAM meter
+    // Subtitle / Load VU-Meter + VRAM meter cleanly below title
     if (tgt.isGpuNode) {
       const gpu = hudGpuData?.gpu || {};
       const loadPct = Math.max(0, Math.min(100, gpu.percent || 0));
       const memPct = Math.max(0, Math.min(100, gpu.mem_percent || 0));
-      const wBar = 78;
-      const barX = x + 106;
+      const vuX = x + 7;
+      const vuW = 94;
+      const memW = Math.max(70, pos.w - 120);
+      const memX = x + pos.w - 7 - memW;
+      const meterY = y + 40;
 
-      // 1) Load VU-Meter (Console dB-VU style: green -> yellow -> red, 15 segments)
-      const vuY = y + 21;
+      // 1) Load VU-Meter (left column)
       const segCount = 15;
       const gap = 1.5;
-      const segW = (wBar - (segCount - 1) * gap) / segCount;
+      const segW = (vuW - (segCount - 1) * gap) / segCount;
       const litCount = Math.round((loadPct / 100) * segCount);
       for (let s = 0; s < segCount; s++) {
-        const sx = barX + s * (segW + gap);
+        const sx = vuX + s * (segW + gap);
         const isLit = s < litCount;
         const ratio = s / (segCount - 1);
         let segCol;
@@ -3537,28 +3565,28 @@ function renderHudTargets(ctx, isLight, theme) {
           ctx.shadowColor = segCol;
           ctx.shadowBlur = 4;
         }
-        ctx.fillRect(sx, vuY, segW, 5.5);
+        ctx.fillRect(sx, meterY, segW, 5);
         ctx.restore();
       }
 
-      // 2) Memory (VRAM) bar below Load VU-Meter
-      const memY = y + 30;
+      // 2) Memory (VRAM) bar (right column, clear of title & VU-meter)
       ctx.fillStyle = isLight ? "rgba(203, 213, 225, 0.7)" : "rgba(148, 163, 184, 0.2)";
-      roundRect(ctx, barX, memY, wBar, 5, 2.5);
+      roundRect(ctx, memX, meterY, memW, 5, 2.5);
       ctx.fill();
 
       ctx.fillStyle = memPct > 80 ? "#f59e0b" : (isLight ? "#0284c7" : "#00e5ff");
-      roundRect(ctx, barX, memY, Math.round(wBar * (memPct / 100)), 5, 2.5);
+      roundRect(ctx, memX, meterY, Math.round(memW * (memPct / 100)), 5, 2.5);
       ctx.fill();
 
       ctx.font = `8px ${theme.fontMono}`;
       ctx.fillStyle = isLight ? "#475569" : "#94a3b8";
       ctx.textAlign = "left";
-      ctx.fillText("VRAM " + memPct.toFixed(0) + "%", barX, y + 41);
+      ctx.fillText("LOAD " + loadPct.toFixed(0) + "%", vuX, y + 53);
+      ctx.fillText("VRAM " + memPct.toFixed(0) + "%", memX, y + 53);
     } else {
       ctx.font = `9px ${theme.fontMono}`;
       ctx.fillStyle = isFlashing ? "#e2e8f0" : isLight ? "#475569" : "#94a3b8";
-      ctx.fillText(tgt.sub, x + 7, y + 38);
+      ctx.fillText(fitCanvasText(ctx, tgt.sub, pos.w - 14), x + 7, y + 37);
     }
 
     ctx.restore();
@@ -3714,7 +3742,7 @@ async function refreshHud() {
     HUD_TARGETS[2].badge = "RUNTIME";
     HUD_TARGETS[2].title = "Gateway Core";
     HUD_TARGETS[2].sub = ov.standalone ? "Standalone Rust Runtime" : "Cascade Rust Runtime";
-    if (hudNodePositions.targets["gpu"]) hudNodePositions.targets["gpu"].h = 40;
+    if (hudNodePositions.targets["gpu"]) hudNodePositions.targets["gpu"].h = HUD_TGT_H;
     if (gpuTitle) gpuTitle.textContent = "Gateway Uptime";
     $("#hud-stat-gpu").textContent = fmtUptime(ov.uptime_seconds);
     $("#hud-stat-gpu-sub").textContent = `Port :${ov.port || 3000} · ${ov.standalone ? "Standalone Mode" : "Host telemetry off"}`;
@@ -3724,7 +3752,7 @@ async function refreshHud() {
     HUD_TARGETS[2].badge = "HARDWARE GPU";
     HUD_TARGETS[2].title = gpuObj.device || "Local Hardware GPU";
     HUD_TARGETS[2].sub = `${(gpuObj.total_mb / 1024).toFixed(0)} GB VRAM`;
-    if (hudNodePositions.targets["gpu"]) hudNodePositions.targets["gpu"].h = 48;
+    if (hudNodePositions.targets["gpu"]) hudNodePositions.targets["gpu"].h = HUD_GPU_H;
     if (gpuTitle) gpuTitle.textContent = "Local Hardware GPU";
     const utilStr = gpuObj.percent != null ? `${gpuObj.percent.toFixed(0)}% Load · ` : "";
     $("#hud-stat-gpu").textContent = `${utilStr}${gpuObj.mem_percent.toFixed(1)}% VRAM`;
@@ -3735,7 +3763,7 @@ async function refreshHud() {
     HUD_TARGETS[2].badge = "HARDWARE GPU";
     HUD_TARGETS[2].title = "Local Hardware GPU";
     HUD_TARGETS[2].sub = "Telemetry pending";
-    if (hudNodePositions.targets["gpu"]) hudNodePositions.targets["gpu"].h = 48;
+    if (hudNodePositions.targets["gpu"]) hudNodePositions.targets["gpu"].h = HUD_GPU_H;
     if (gpuTitle) gpuTitle.textContent = "Local Hardware GPU";
     $("#hud-stat-gpu").textContent = "—";
     $("#hud-stat-gpu-sub").textContent = "Host Engine telemetry pending";
