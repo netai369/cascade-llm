@@ -765,7 +765,7 @@
 
       <section class="view" id="view-image">
         <h1>Image studio</h1>
-        <p class="sub">Prompt-to-image through the gateway's image role. On CPU, a 512 px image can take roughly a minute.</p>
+        <p class="sub">Prompt-to-image through the gateway's image role. On CPU, image generation can take several minutes — the timer keeps running while it works.</p>
         <div class="studio-split">
           <div class="panel studio-controls">
             <h2>Prompt</h2>
@@ -7733,6 +7733,16 @@ let imageAbort = null;
 function imageDataUrl(item) {
   return "data:" + (item.mime || "image/png") + ";base64," + item.b64;
 }
+/** Detect the real container from the base64 magic bytes. sd.cpp can return
+ *  JPEG even when no output_format is declared, and a wrong data-URL type makes
+ *  downloads carry the wrong extension. */
+function imageSniffFormat(b64) {
+  const head = String(b64 || "").slice(0, 24);
+  if (head.startsWith("iVBORw0KGgo")) return { format: "png", mime: "image/png" };
+  if (head.startsWith("/9j/")) return { format: "jpg", mime: "image/jpeg" };
+  if (head.startsWith("UklGR")) return { format: "webp", mime: "image/webp" };
+  return { format: "png", mime: "image/png" };
+}
 function imageFilename(item) {
   const ext = IMAGE_EXT[item.format] || "png";
   const seed = /^\d+$/.test(String(item.seed)) ? item.seed : "random";
@@ -7878,13 +7888,16 @@ async function imageGenerate() {
     const data = json && Array.isArray(json.data) ? json.data : [];
     if (!data.length) throw new Error("Upstream returned no image data.");
     const ms = Math.round(performance.now() - started);
-    const format = String(json.output_format || "png").toLowerCase();
-    const mime = format === "jpeg" || format === "jpg" ? "image/jpeg" : format === "webp" ? "image/webp" : "image/png";
+    const declared = String(json.output_format || "").toLowerCase();
+    const baseFormat = declared === "jpeg" || declared === "jpg" ? "jpg" : declared === "webp" ? "webp" : declared === "png" ? "png" : "";
     const seedRaw = studioText("#is-seed").trim();
     const seedBase = seedRaw && Number(seedRaw) >= 0 ? Number(seedRaw) : "random";
     let added = 0;
     data.forEach((entry, index) => {
       if (!entry || typeof entry.b64_json !== "string" || !entry.b64_json) return;
+      const detected = imageSniffFormat(entry.b64_json);
+      const format = baseFormat || detected.format;
+      const mime = detected.mime;
       const seed = seedBase === "random" ? "random" : seedBase + index;
       imageGallery.unshift({
         id: studioUid("img"),
