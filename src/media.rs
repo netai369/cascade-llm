@@ -625,7 +625,22 @@ async fn proxy_request(
     bearer: Option<String>,
 ) -> Response {
     let method = req.method().clone();
-    let headers = req.headers().clone();
+    let mut headers = req.headers().clone();
+    // The console fetches same-origin, so the browser attaches `Origin` and
+    // `Sec-Fetch-*` to the gateway request. stable-diffusion.cpp's server
+    // rejects a forwarded Origin that does not match its own listen address
+    // ("Request origin is not allowed"), so the gateway's own CSRF check is the
+    // authority here — do not leak browser provenance to the image backend.
+    for name in [
+        "origin",
+        "referer",
+        "sec-fetch-site",
+        "sec-fetch-mode",
+        "sec-fetch-dest",
+        "sec-fetch-user",
+    ] {
+        headers.remove(name);
+    }
 
     let body_bytes = match req.into_body().collect().await {
         Ok(b) => b.to_bytes(),
@@ -879,10 +894,13 @@ mod tests {
         let _metric_guard = IMAGE_METRIC_LOCK.lock().await;
         let saw_cookie = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let saw_cookie_clone = saw_cookie.clone();
+        let saw_origin = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_origin_clone = saw_origin.clone();
         let fake_local = Router::new().route(
             "/v1/images/generations",
             post(move |headers: axum::http::HeaderMap| {
                 let saw_cookie = saw_cookie_clone.clone();
+                let saw_origin = saw_origin_clone.clone();
                 async move {
                     if headers.get("cookie").is_some()
                         || headers.get("x-api-key").is_some()
@@ -890,6 +908,12 @@ mod tests {
                         || headers.get("authorization").is_some()
                     {
                         saw_cookie.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if headers.get("origin").is_some()
+                        || headers.get("sec-fetch-site").is_some()
+                        || headers.get("sec-fetch-mode").is_some()
+                    {
+                        saw_origin.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                     (
                         StatusCode::OK,
@@ -922,11 +946,15 @@ mod tests {
             .header("x-api-key", "sk-gateway")
             .header("x-cascade-admin-key", "adm-key")
             .header("authorization", "Bearer gw-tok")
+            .header("origin", "http://192.168.0.192:3000")
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-mode", "cors")
             .body(Body::from(r#"{"prompt":"a dog"}"#))
             .unwrap();
         let resp = image_generation_handler(State(state), req).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(!saw_cookie.load(std::sync::atomic::Ordering::SeqCst), "gateway credentials leaked upstream");
+        assert!(!saw_origin.load(std::sync::atomic::Ordering::SeqCst), "browser origin leaked to image backend");
         assert!(metrics.requests_total.with_label_values(&["image"]).get() >= before + 1.0);
     }
 
