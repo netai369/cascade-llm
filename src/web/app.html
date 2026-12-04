@@ -765,7 +765,7 @@
 
       <section class="view" id="view-image">
         <h1>Image studio</h1>
-        <p class="sub">Prompt-to-image through the gateway's image role. On CPU, image generation can take several minutes — the timer keeps running while it works.</p>
+        <p class="sub">Prompt-to-image through the gateway's image role. The local CPU model is slow: roughly 2 min per sampling step at 256 px, so the defaults use 256 px / 3 steps. The timer keeps running while it works.</p>
         <div class="studio-split">
           <div class="panel studio-controls">
             <h2>Prompt</h2>
@@ -777,19 +777,19 @@
               <textarea id="is-negative" rows="2" placeholder="blurry, low quality, watermark, text"></textarea>
             </label>
             <div class="f-row">
-              <label class="f"><span>Width</span><input type="number" id="is-w" value="512" min="64" max="2048" step="64"></label>
-              <label class="f"><span>Height</span><input type="number" id="is-h" value="512" min="64" max="2048" step="64"></label>
+              <label class="f"><span>Width</span><input type="number" id="is-w" value="256" min="64" max="2048" step="64"></label>
+              <label class="f"><span>Height</span><input type="number" id="is-h" value="256" min="64" max="2048" step="64"></label>
             </div>
             <div class="pill-row" id="is-presets" style="margin-bottom:.8rem">
+              <button class="btn sm" data-size="256x256">256²</button>
               <button class="btn sm" data-size="512x512">512²</button>
               <button class="btn sm" data-size="512x768">512×768</button>
-              <button class="btn sm" data-size="768x512">768×512</button>
               <button class="btn sm" data-size="768x768">768²</button>
               <button class="btn sm" data-size="1024x1024">1024²</button>
             </div>
             <div class="f-row">
-              <label class="f"><span>Steps</span><input type="number" id="is-steps" value="20" min="1" max="200"></label>
-              <label class="f"><span>CFG</span><input type="number" id="is-cfg" value="7" min="0" max="30" step="0.5"></label>
+              <label class="f"><span>Steps</span><input type="number" id="is-steps" value="3" min="1" max="200"></label>
+              <label class="f"><span>CFG</span><input type="number" id="is-cfg" value="1" min="0" max="30" step="0.5"></label>
               <label class="f"><span>Seed</span><input type="number" id="is-seed" placeholder="-1 random"></label>
               <label class="f"><span>Batch</span><input type="number" id="is-batch" value="1" min="1" max="4"></label>
             </div>
@@ -7841,8 +7841,8 @@ function imageBuildPrompt() {
   };
   const seed = parseSeed();
   if (seed != null) extra.seed = seed;
-  const steps = Math.round(studioNum("#is-steps", 20) || 20);
-  const cfg = studioNum("#is-cfg", 7);
+  const steps = Math.round(studioNum("#is-steps", 3) || 3);
+  const cfg = studioNum("#is-cfg", 1);
   const sample = { sample_steps: steps };
   if (cfg != null) sample.guidance = { txt_cfg: cfg };
   extra.sample_params = sample;
@@ -7853,10 +7853,10 @@ async function imageGenerate() {
   if (imageBusy) return;
   const prompt = studioText("#is-prompt").trim();
   if (!prompt) { toast("Enter a prompt first.", "warn"); return; }
-  const width = Math.max(64, Math.min(2048, Math.round(studioNum("#is-w", 512) / 64) * 64));
-  const height = Math.max(64, Math.min(2048, Math.round(studioNum("#is-h", 512) / 64) * 64));
-  const steps = Math.max(1, Math.min(200, Math.round(studioNum("#is-steps", 20))));
-  const cfg = studioNum("#is-cfg", 7);
+  const width = Math.max(64, Math.min(2048, Math.round(studioNum("#is-w", 256) / 64) * 64));
+  const height = Math.max(64, Math.min(2048, Math.round(studioNum("#is-h", 256) / 64) * 64));
+  const steps = Math.max(1, Math.min(200, Math.round(studioNum("#is-steps", 3))));
+  const cfg = studioNum("#is-cfg", 1);
   const batch = Math.max(1, Math.min(4, Math.round(studioNum("#is-batch", 1))));
   const model = studioText("#is-model").trim();
   const body = { prompt: imageBuildPrompt(), n: batch, size: `${width}x${height}`, response_format: "b64_json" };

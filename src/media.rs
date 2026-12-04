@@ -654,7 +654,7 @@ async fn proxy_request(
 
     let mut proxy_req = crate::config::copy_sanitized_proxy_headers(
         &headers,
-        state.http_client.request(method, target_url),
+        state.media_http_client.request(method, target_url),
     );
     if let Some(token) = bearer.as_deref().filter(|t| !t.is_empty()) {
         proxy_req = proxy_req.bearer_auth(token);
