@@ -100,7 +100,7 @@ const DEFS: [ServiceDef; 3] = [
         title: "Image generation",
         role: "image",
         gateway_path: "/v1/images/generations",
-        description: "POCKET Z-Image Turbo (Q4_0) on stable-diffusion.cpp, CPU only, ~6.5 GB RAM, ~1 min per 512px image.",
+        description: "POCKET Z-Image Turbo (Q4_0) on stable-diffusion.cpp, CPU only. Slow on older CPUs: roughly 2 min per step at 256 px.",
         models: "FINAL-Bench/POCKET-Zimage-CPU + Qwen3-4B text encoder + Z-Image VAE",
         download_mb: 6400,
         health_path: "/v1/models",
@@ -147,6 +147,7 @@ struct Svc {
 #[derive(Debug)]
 pub struct ServicesManager {
     svcs: HashMap<&'static str, Arc<Svc>>,
+    uv_lock: Mutex<()>,
 }
 
 impl Default for ServicesManager {
@@ -179,7 +180,7 @@ impl ServicesManager {
                 )
             })
             .collect();
-        Self { svcs }
+        Self { svcs, uv_lock: Mutex::new(()) }
     }
 
     pub async fn shutdown_all(&self, state: &GatewayState) {
@@ -409,6 +410,7 @@ async fn download_file(
 }
 
 async fn ensure_uv(state: &GatewayState, svc: &Svc) -> Result<PathBuf, String> {
+    let _guard = state.services.uv_lock.lock().await;
     if let Some(p) = crate::hardware::find_in_path("uv") {
         return Ok(p);
     }

@@ -309,6 +309,10 @@ async fn validate_external_image_url(
 pub struct GatewayState {
     pub config: AppConfig,
     pub http_client: Arc<reqwest::Client>,
+    /// Long-running generation calls (image/video). Unlike `http_client`, this
+    /// has no short idle-read cap: a CPU diffusion backend may produce no bytes
+    /// for many minutes before returning the first byte.
+    pub media_http_client: Arc<reqwest::Client>,
     image_http_client: Arc<reqwest::Client>,
     circuit_breaker: CircuitBreaker,
     load_tracker: LoadTracker,
@@ -495,6 +499,19 @@ impl GatewayState {
                 .expect("Failed to build image reqwest client"),
         );
 
+        let media_http_client = Arc::new(
+            reqwest::Client::builder()
+                .pool_max_idle_per_host(8)
+                .pool_idle_timeout(Duration::from_secs(90))
+                .connect_timeout(Duration::from_secs(5))
+                // CPU image/video generation can run for many minutes before
+                // the upstream writes a response; do not abort on idle reads.
+                .timeout(Duration::from_secs(3600))
+                .read_timeout(Duration::from_secs(3600))
+                .build()
+                .expect("Failed to build media reqwest client"),
+        );
+
         Self {
             circuit_breaker: CircuitBreaker::new(config.cb_threshold, config.cb_reset_secs),
             load_tracker: LoadTracker::default(),
@@ -539,6 +556,7 @@ impl GatewayState {
             })),
             config,
             http_client,
+            media_http_client,
             image_http_client,
             metrics,
             db,
