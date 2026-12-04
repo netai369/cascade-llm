@@ -1063,9 +1063,31 @@ async fn perform_install(state: Arc<GatewayState>, requested_backend: Option<Str
         }
     };
 
-    let Some((main_asset, companion)) =
-        select_release_asset(&release.assets, &hw.os, &hw.arch, &backend)
-    else {
+    let mut release = release;
+    let mut selected = select_release_asset(&release.assets, &hw.os, &hw.arch, &backend);
+    if selected.is_none() {
+        // `/releases/latest` can point at a tag without binaries (e.g. a nightly marker); scan recent releases.
+        let list_url = state.config.llama_releases_url.replace("/releases/latest", "/releases?per_page=15");
+        if let Ok(resp) = state
+            .http_client
+            .get(&list_url)
+            .header("user-agent", "cascade-llm")
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+        {
+            if let Ok(list) = resp.json::<Vec<GithubRelease>>().await {
+                for rel in list {
+                    if let Some(found) = select_release_asset(&rel.assets, &hw.os, &hw.arch, &backend) {
+                        selected = Some(found);
+                        release = rel;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let Some((main_asset, companion)) = selected else {
         *state.local_runtime.install_state.write().await = InstallState::Failed {
             error: format!(
                 "No prebuilt llama.cpp release asset matched {}/{}/{}",

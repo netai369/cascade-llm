@@ -147,6 +147,7 @@ struct Svc {
 #[derive(Debug)]
 pub struct ServicesManager {
     svcs: HashMap<&'static str, Arc<Svc>>,
+    uv_lock: Mutex<()>,
 }
 
 impl Default for ServicesManager {
@@ -179,7 +180,7 @@ impl ServicesManager {
                 )
             })
             .collect();
-        Self { svcs }
+        Self { svcs, uv_lock: Mutex::new(()) }
     }
 
     pub async fn shutdown_all(&self, state: &GatewayState) {
@@ -409,6 +410,7 @@ async fn download_file(
 }
 
 async fn ensure_uv(state: &GatewayState, svc: &Svc) -> Result<PathBuf, String> {
+    let _guard = state.services.uv_lock.lock().await;
     if let Some(p) = crate::hardware::find_in_path("uv") {
         return Ok(p);
     }
