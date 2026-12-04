@@ -787,6 +787,16 @@
         <p class="sub" data-i18n="cascade.engine.sub">Launch local GGUF or Hugging Face models via llama.cpp across NVIDIA, AMD, Intel, and Apple Silicon — or inspect the host inference engine.</p>
 
         <div id="eng-local-wrap">
+          <div class="panel" id="svc-panel">
+            <h2>
+              <span>Endpoint services</span>
+              <span class="spacer"></span>
+              <a class="btn sm" href="https://github.com/netai369/cascade-llm" target="_blank" rel="noopener noreferrer" title="Cascade LLM is free and open source">★ Star on GitHub</a>
+            </h2>
+            <p class="sub" style="margin:.2rem 0 .8rem">One-click speech-to-text, text-to-speech and image generation. Switch a service on and Cascade downloads, runs and routes it — no Docker, no extra setup.</p>
+            <div id="svc-list"><div class="state loading">Loading services…</div></div>
+          </div>
+
           <div class="panel" id="le-hw-panel">
             <h2>
               <span>Hardware &amp; llama.cpp runtime</span>
@@ -4914,13 +4924,81 @@ async function loadHfRepoQuants(repoId, host) {
   }
 }
 
+
+const SVC_BUSY = new Set(["installing", "starting"]);
+function svcSize(bytes) {
+  if (!bytes) return "";
+  return bytes >= 1073741824 ? (bytes / 1073741824).toFixed(2) + " GB" : (bytes / 1048576).toFixed(0) + " MB";
+}
+async function toggleService(id, on) {
+  try {
+    await api(`/web/api/services/${encodeURIComponent(id)}/${on ? "enable" : "disable"}`, { method: "POST" });
+    toast(on ? "Service starting — first run downloads models" : "Service stopped", "ok");
+    await loadServices();
+    localEngineActiveWork = true;
+    armLocalEnginePolling();
+  } catch (e) { toast(`Service toggle failed: ${e.message || e}`, "err"); }
+}
+async function showServiceLogs(id) {
+  try {
+    const r = await api(`/web/api/services/${encodeURIComponent(id)}/logs`, { timeout: 10000 });
+    const pre = el("pre", { class: "log", text: (r.lines || []).join("\n") || "No output yet." });
+    pre.style.cssText = "max-height:50vh;overflow:auto;white-space:pre-wrap;font-size:.75rem";
+    const dlg = el("dialog", {}, [
+      el("h3", { text: `${id} logs` }), pre,
+      el("div", { class: "btn-row" }, [el("button", { class: "btn sm", text: "Close", on: { click: () => dlg.close() } })]),
+    ]);
+    dlg.addEventListener("close", () => dlg.remove());
+    document.body.append(dlg);
+    dlg.showModal();
+    pre.scrollTop = pre.scrollHeight;
+  } catch (e) { toast(`Logs unavailable: ${e.message || e}`, "err"); }
+}
+async function loadServices() {
+  const host = $("#svc-list");
+  if (!host) return false;
+  const data = await api("/web/api/services", { timeout: 10000 });
+  const list = Array.isArray(data.services) ? data.services : [];
+  let busy = false;
+  const rows = list.map((s) => {
+    const working = SVC_BUSY.has(s.status);
+    busy = busy || working;
+    const kind = s.status === "running" ? "ok" : s.status === "failed" ? "err" : working ? "warn" : "idle";
+    const pct = s.total_bytes ? Math.min(100, Math.round((s.done_bytes / s.total_bytes) * 100)) : null;
+    const detail = working
+      ? `${s.step}${pct != null ? ` — ${svcSize(s.done_bytes)} / ${svcSize(s.total_bytes)} (${pct}%)` : ""}`
+      : s.status === "failed" ? (s.error || "Failed")
+      : s.status === "running" ? `Serving ${s.gateway_path} (role: ${s.role})`
+      : s.installed ? "Installed — switched off" : `First enable downloads ~${(s.download_mb / 1024).toFixed(1)} GB`;
+    const toggle = el("input", { attrs: { type: "checkbox", role: "switch", "aria-label": `Enable ${s.title}`, checked: Boolean(s.enabled) } });
+    toggle.addEventListener("change", () => toggleService(s.id, toggle.checked));
+    const bar = pct != null && working
+      ? el("div", { style: { height: "4px", background: "var(--border, #444)", borderRadius: "2px", marginTop: ".4rem" } },
+          [el("div", { style: { height: "4px", width: pct + "%", background: "var(--accent, #6cf)", borderRadius: "2px" } })])
+      : null;
+    return el("div", { class: "f-row", style: { alignItems: "center", gap: ".8rem", padding: ".55rem 0", borderTop: "1px solid var(--border, #333)" } }, [
+      el("label", { class: "switch", style: { display: "flex", alignItems: "center", gap: ".5rem" } }, [toggle]),
+      el("div", { style: { flex: "1", minWidth: "0" } }, [
+        el("div", {}, [el("strong", { text: s.title }), " ", badge(s.status.replace("_", " "), kind)]),
+        el("div", { class: "sub", text: s.description }),
+        el("div", { class: "sub", text: detail }),
+        bar,
+      ]),
+      el("button", { class: "btn sm", text: "Logs", on: { click: () => showServiceLogs(s.id) } }),
+    ]);
+  });
+  clear(host).append(...rows);
+  return busy;
+}
+
 async function refreshLocalEngine({ reloadCatalog = false } = {}) {
-  const [installing, activeWork] = await Promise.all([
+  const [installing, activeWork, svcBusy] = await Promise.all([
     loadLocalEngineStatus().catch(() => false),
     loadLocalSlots().catch(() => false),
+    loadServices().catch(() => false),
   ]);
   await loadLocalCatalog({ force: reloadCatalog }).catch(() => {});
-  localEngineActiveWork = Boolean(installing || activeWork);
+  localEngineActiveWork = Boolean(installing || activeWork || svcBusy);
 }
 
 function armLocalEnginePolling() {
@@ -4930,11 +5008,12 @@ function armLocalEnginePolling() {
   localEngineTimer = setInterval(async () => {
     if (activeView !== "engine" || document.hidden || !hasLocalEngine()) return;
     const prev = localEngineActiveWork;
-    const [installing, activeWork] = await Promise.all([
+    const [installing, activeWork, svcBusy] = await Promise.all([
       loadLocalEngineStatus().catch(() => false),
       loadLocalSlots().catch(() => false),
+      loadServices().catch(() => false),
     ]);
-    localEngineActiveWork = Boolean(installing || activeWork);
+    localEngineActiveWork = Boolean(installing || activeWork || svcBusy);
     if (prev !== localEngineActiveWork) armLocalEnginePolling();
   }, interval);
 }

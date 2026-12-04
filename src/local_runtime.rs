@@ -428,7 +428,7 @@ fn extra_dirs_from_db(db: &Db) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn effective_hf_token(config: &AppConfig, db: &Db) -> Option<String> {
+pub(crate) fn effective_hf_token(config: &AppConfig, db: &Db) -> Option<String> {
     config.hf_token.clone().or_else(|| {
         db.load_config("local_hf_token")
             .ok()
@@ -437,7 +437,7 @@ fn effective_hf_token(config: &AppConfig, db: &Db) -> Option<String> {
     })
 }
 
-fn all_model_dirs(config: &AppConfig, db: &Db) -> Vec<PathBuf> {
+pub(crate) fn all_model_dirs(config: &AppConfig, db: &Db) -> Vec<PathBuf> {
     let mut extra = config.models_dirs.clone();
     extra.extend(extra_dirs_from_db(db));
     default_model_dirs(&extra)
@@ -493,7 +493,7 @@ fn sanitize_alias(raw: Option<&str>, fallback: &str) -> String {
     }
 }
 
-fn generate_ephemeral_token() -> String {
+pub(crate) fn generate_ephemeral_token() -> String {
     #[cfg(unix)]
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
         use std::io::Read;
@@ -510,7 +510,7 @@ fn generate_ephemeral_token() -> String {
     crate::auth::md5_hex(format!("{now}:{pid}:cascade-local").as_bytes())
 }
 
-async fn allocate_loopback_port() -> Result<u16, String> {
+pub(crate) async fn allocate_loopback_port() -> Result<u16, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("Could not bind ephemeral port: {e}"))?;
@@ -1215,11 +1215,20 @@ async fn download_and_verify(
     Ok(())
 }
 
-async fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<(), String> {
+pub(crate) async fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<(), String> {
     let lower = archive.to_string_lossy().to_ascii_lowercase();
-    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+    let tar_flag = if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        Some("-xzf")
+    } else if lower.ends_with(".tar.bz2") {
+        Some("-xjf")
+    } else if lower.ends_with(".tar.xz") {
+        Some("-xJf")
+    } else {
+        None
+    };
+    if let Some(flag) = tar_flag {
         let out = Command::new("tar")
-            .arg("-xzf")
+            .arg(flag)
             .arg(archive)
             .arg("-C")
             .arg(dest_dir)

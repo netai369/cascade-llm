@@ -24,6 +24,7 @@ pub mod provisioner;
 pub mod realtime;
 pub mod registry;
 pub mod router;
+pub mod services;
 pub mod state;
 pub mod tenant_limit;
 pub mod types;

@@ -102,6 +102,11 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/host-engine/*tail",
             get(crate::engine::proxy).post(crate::engine::proxy),
         )
+        // Optional one-stop endpoint services (STT / TTS / image), admin-only toggles.
+        .route("/web/api/services/:id/enable", post(crate::services::enable))
+        .route("/api/services/:id/enable", post(crate::services::enable))
+        .route("/web/api/services/:id/disable", post(crate::services::disable))
+        .route("/api/services/:id/disable", post(crate::services::disable))
         // Standalone local `llama.cpp` launcher mutations (admin-only).
         .route(
             "/web/api/local-engine/hardware/refresh",
@@ -247,6 +252,10 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/extraction-backends",
             get(handlers::list_extraction_backends),
         )
+        .route("/web/api/services", get(crate::services::list))
+        .route("/api/services", get(crate::services::list))
+        .route("/web/api/services/:id/logs", get(crate::services::logs))
+        .route("/api/services/:id/logs", get(crate::services::logs))
         // Standalone local engine read + Hugging Face GGUF catalog routes.
         .route("/web/api/local-engine/status", get(crate::local_runtime::status))
         .route("/api/local-engine/status", get(crate::local_runtime::status))

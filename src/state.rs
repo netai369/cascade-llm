@@ -339,6 +339,7 @@ pub struct GatewayState {
     pub admin_sessions: Arc<crate::auth::AdminSessionStore>,
     /// Standalone cross-platform `llama.cpp` launcher and hardware detector.
     pub local_runtime: Arc<crate::local_runtime::LocalRuntimeManager>,
+    pub services: Arc<crate::services::ServicesManager>,
     /// Short-lived cache for Hugging Face GGUF search and file metadata.
     pub hf_cache: Cache<String, serde_json::Value>,
 }
@@ -519,6 +520,7 @@ impl GatewayState {
             )),
             admin_sessions: Arc::new(crate::auth::AdminSessionStore::new()),
             local_runtime: Arc::new(crate::local_runtime::LocalRuntimeManager::new()),
+            services: Arc::new(crate::services::ServicesManager::new()),
             hf_cache: Cache::builder()
                 .max_capacity(256)
                 .time_to_live(Duration::from_secs(300))

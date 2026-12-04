@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use cascade_llm::{cascade_features, config, db, handlers, registry, router, state::GatewayState, usage};
+use cascade_llm::{cascade_features, config, db, handlers, registry, router, services, state::GatewayState, usage};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -196,6 +196,7 @@ async fn async_main(dotenv_loaded: Option<(String, usize)>) {
     }
 
     restore_routing_strategy(&state).await;
+    services::restore(&state).await;
 
     // Saved TTS/STT URLs become `manual-speech` / `manual-transcription` nodes.
     // Idempotent (fixed node ids); the static TTS_URL / STT_URL stay the fallback.
@@ -290,6 +291,7 @@ async fn shutdown_signal(state: Arc<GatewayState>) {
     }
     info!("Shutting down managed local inference processes...");
     state.local_runtime.shutdown_all(&state).await;
+    state.services.shutdown_all(&state).await;
 }
 
 fn migrate_tts_url(url: &str) -> String {

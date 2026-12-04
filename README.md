@@ -48,6 +48,27 @@ Cascade includes a zero-CDN, single-page Admin Web Console served directly from 
 
 ---
 
+## One-Stop Local Endpoints (no Docker, no stack)
+
+Run the binary, open the console (**Local engine** tab) and flip a switch. Cascade downloads, runs, health-checks and routes each service — all behind the same OpenAI-compatible API:
+
+| Switch | Endpoint | What runs | Footprint |
+|---|---|---|---|
+| **Chat models** | `/v1/chat/completions` | `llama.cpp` launched from the model picker or Hugging Face search (NVIDIA/AMD/Intel/Apple) | your GGUFs |
+| **Speech-to-text** | `/v1/audio/transcriptions` | Whisper large-v3-turbo German on Sherpa-ONNX (CPU, int8) | ~1.1 GB |
+| **Text-to-speech** | `/v1/audio/speech` | Supertonic 3 on Sherpa-ONNX (de/en/fr/it, streaming) | ~350 MB |
+| **Image generation** | `/v1/images/generations` | [POCKET Z-Image Turbo](https://huggingface.co/FINAL-Bench/POCKET-Zimage-CPU) via stable-diffusion.cpp (CPU only) | ~6.4 GB, ~6.5 GB RAM |
+
+Services are off until you enable them (state survives restarts). Headless: `CASCADE_ENABLE_SERVICES=stt,tts,image` (or `all`) seeds the first boot; or `POST /web/api/services/{stt|tts|image}/enable|disable` with `x-cascade-admin-key`. Python services use a private `uv`-managed Python 3.12 inside `CASCADE_LOCAL_DATA_DIR`; nothing touches system Python.
+
+Verify a running install end-to-end (TTS → STT round trip, chat on every route, image):
+
+```bash
+scripts/smoke.sh http://127.0.0.1:3000 --key "$CASCADE_ADMIN_KEY" --all
+```
+
+> If Cascade saves you a docker-compose afternoon, a ⭐ on GitHub helps other people find it.
+
 ## Quick Start (Standalone)
 
 ### Option A: Docker Compose (recommended)
@@ -378,6 +399,8 @@ cargo build                        # debug build
 cargo test                         # unit + integration tests (no live LLM required)
 cargo clippy --all-targets         # lints
 cargo fmt --check                  # formatting
+scripts/smoke.sh <url> --key <k> --all   # live endpoint smoke test against a running instance
+scripts/build-linux-compat.sh      # release binary for Ubuntu 22.04+ (via Docker)
 ```
 
 ---
