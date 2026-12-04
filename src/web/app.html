@@ -472,6 +472,161 @@
       content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--success);
     }
 
+    /* --- Studio: chat / image / transcribe / speech -------------------- */
+    .studio-chat {
+      display: grid; grid-template-columns: 224px minmax(0, 1fr); gap: 1rem;
+      align-items: stretch; height: calc(100vh - 200px); min-height: 540px;
+    }
+    .chat-rail {
+      display: flex; flex-direction: column; gap: .5rem; min-height: 0;
+      background: var(--card); border: 1px solid var(--card-border);
+      border-radius: var(--radius-lg); padding: .7rem;
+    }
+    .chat-rail-head { display: flex; align-items: center; justify-content: space-between; gap: .4rem; }
+    .chat-rail-head strong { font-size: .72rem; text-transform: uppercase; letter-spacing: .06em; color: var(--text-muted); }
+    .chat-sessions { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: .15rem; }
+    .chat-session {
+      display: flex; align-items: center; gap: .35rem; padding: .42rem .5rem;
+      border-radius: var(--radius-sm); cursor: pointer; color: var(--text-muted);
+      font-size: .82rem; border: 1px solid transparent; font-family: inherit;
+      background: transparent; text-align: left; width: 100%;
+    }
+    .chat-session:hover { background: var(--hover-bg); color: var(--text); }
+    .chat-session.active { background: var(--accent-soft-bg); color: var(--accent); font-weight: 600; }
+    .chat-session .title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .chat-session .del { background: none; border: 0; color: var(--text-faint); cursor: pointer; font-size: 1rem; line-height: 1; padding: 0 .15rem; }
+    .chat-session .del:hover { color: var(--error); }
+    .chat-main {
+      display: flex; flex-direction: column; min-height: 0; min-width: 0;
+      background: var(--card); border: 1px solid var(--card-border);
+      border-radius: var(--radius-lg); overflow: hidden;
+    }
+    .chat-toolbar {
+      display: flex; gap: .6rem; align-items: flex-end; flex-wrap: wrap;
+      padding: .55rem .8rem; border-bottom: 1px solid var(--card-border); background: var(--bg-soft);
+    }
+    .chat-toolbar .f { margin-bottom: 0; }
+    .chat-toolbar .f > span { margin-bottom: .1rem; }
+    .chat-toolbar .chat-model-f { flex: 1 1 220px; min-width: 180px; max-width: 460px; }
+    .chat-toolbar input[type=number] { width: 5.4rem; }
+    .chat-toolbar .spacer { margin-left: auto; }
+    .chat-toolbar details.chat-settings { position: relative; }
+    .chat-toolbar details.chat-settings > summary {
+      cursor: pointer; color: var(--accent); font-size: .8rem; font-weight: 600;
+      list-style: none; padding: .42rem .1rem;
+    }
+    .chat-toolbar details.chat-settings > summary::-webkit-details-marker { display: none; }
+    .chat-toolbar details.chat-settings[open] { flex: 1 1 100%; }
+    .chat-toolbar details.chat-settings .inner {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: .6rem;
+      padding-top: .35rem;
+    }
+    .chat-log {
+      flex: 1; min-height: 0; overflow-y: auto; padding: 1rem 1.1rem;
+      display: flex; flex-direction: column; gap: .9rem;
+    }
+    .chat-empty { margin: auto; text-align: center; color: var(--text-faint); max-width: 440px; }
+    .chat-empty strong { display: block; color: var(--text-muted); font-size: 1rem; margin-bottom: .3rem; }
+    .chat-suggest { display: flex; gap: .4rem; flex-wrap: wrap; justify-content: center; margin-top: .8rem; }
+    .msg { display: flex; gap: .65rem; max-width: 100%; }
+    .msg .avatar {
+      width: 28px; height: 28px; border-radius: 50%; flex-shrink: 0;
+      display: flex; align-items: center; justify-content: center;
+      font-size: .68rem; font-weight: 700; background: var(--idle-bg); color: var(--text-muted);
+    }
+    .msg.user .avatar { background: var(--accent-soft-bg); color: var(--accent); }
+    .msg.assistant .avatar { background: var(--success-bg); color: var(--success); }
+    .msg .body { min-width: 0; flex: 1; }
+    .msg .who { display: flex; align-items: center; gap: .5rem; font-size: .68rem; text-transform: uppercase; letter-spacing: .05em; color: var(--text-faint); margin-bottom: .2rem; }
+    .msg .bubble {
+      background: var(--input-bg); border: 1px solid var(--card-border);
+      border-radius: 10px; padding: .6rem .8rem; font-size: .9rem; line-height: 1.55;
+      overflow-wrap: anywhere;
+    }
+    .msg.user .bubble { background: var(--accent-soft-bg); border-color: transparent; }
+    .msg .bubble > :first-child { margin-top: 0; }
+    .msg .bubble > :last-child { margin-bottom: 0; }
+    .msg .bubble p { margin: 0 0 .5rem; }
+    .msg .bubble pre {
+      background: var(--code-bg); border: 1px solid var(--code-border); border-radius: var(--radius-sm);
+      padding: .55rem .7rem; overflow-x: auto; margin: .45rem 0;
+    }
+    .msg .bubble code { font-family: var(--font-mono); font-size: .82em; background: var(--code-bg); padding: .08em .3em; border-radius: 4px; }
+    .msg .bubble pre code { background: none; padding: 0; }
+    .msg .bubble ul, .msg .bubble ol { margin: .3rem 0 .5rem; padding-left: 1.25rem; }
+    .msg .bubble blockquote { margin: .45rem 0; padding-left: .7rem; border-left: 3px solid var(--card-border); color: var(--text-muted); }
+    .msg .bubble h1, .msg .bubble h2, .msg .bubble h3, .msg .bubble h4 { font-size: .98rem; margin: .6rem 0 .3rem; }
+    .msg .bubble a { color: var(--accent); }
+    .msg .bubble table { margin: .4rem 0; }
+    .msg .bubble hr { border: 0; border-top: 1px solid var(--card-border); margin: .6rem 0; }
+    .msg .msg-actions { display: flex; gap: .35rem; margin-top: .3rem; opacity: 0; transition: opacity .12s; }
+    .msg:hover .msg-actions, .msg .msg-actions:focus-within { opacity: 1; }
+    .msg .msg-actions button {
+      font-family: inherit; font-size: .7rem; cursor: pointer; color: var(--text-faint);
+      background: none; border: 1px solid var(--card-border); border-radius: 999px; padding: .05rem .45rem;
+    }
+    .msg .msg-actions button:hover { color: var(--accent); border-color: var(--accent); }
+    .msg.streaming .bubble::after {
+      content: "▋"; color: var(--accent); margin-left: 1px; animation: cursor-blink 1s steps(2) infinite;
+    }
+    @keyframes cursor-blink { 50% { opacity: 0; } }
+    .chat-composer { border-top: 1px solid var(--card-border); padding: .65rem .8rem; background: var(--bg-soft); }
+    .chat-composer textarea { resize: vertical; min-height: 50px; max-height: 190px; }
+    .chat-composer-bar { display: flex; align-items: center; gap: .5rem; margin-top: .45rem; }
+    .chat-composer-bar .spacer { margin-left: auto; }
+
+    .studio-split { display: grid; grid-template-columns: minmax(300px, 380px) minmax(0, 1fr); gap: 1rem; align-items: start; }
+    .studio-controls { position: sticky; top: 70px; }
+    .studio-controls .f textarea { resize: vertical; }
+    .is-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: .8rem; }
+    .is-card { background: var(--input-bg); border: 1px solid var(--card-border); border-radius: var(--radius); overflow: hidden; display: flex; flex-direction: column; }
+    .is-card .thumb { aspect-ratio: 1 / 1; background: var(--bg-soft); overflow: hidden; cursor: zoom-in; display: flex; align-items: center; justify-content: center; }
+    .is-card .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .is-card .meta { padding: .45rem .55rem .55rem; display: flex; flex-direction: column; gap: .3rem; }
+    .is-card .prompt { font-size: .76rem; color: var(--text); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .is-card .sub { font-size: .7rem; color: var(--text-faint); word-break: break-all; }
+    .is-card .actions { display: flex; gap: .3rem; flex-wrap: wrap; }
+    .img-viewer { width: min(94vw, 1100px); padding: 0; border: 1px solid var(--card-border); border-radius: var(--radius-lg); background: var(--card); color: var(--text); }
+    .img-viewer::backdrop { background: rgba(0, 0, 0, .72); }
+    .img-viewer img { display: block; max-width: 100%; max-height: 82vh; margin: 0 auto; }
+    .img-viewer .bar { display: flex; align-items: center; gap: .6rem; padding: .6rem .8rem; border-bottom: 1px solid var(--card-border); }
+    .img-viewer .bar .spacer { margin-left: auto; }
+
+    .dropzone {
+      border: 1.5px dashed var(--card-border); border-radius: var(--radius); padding: 1.3rem 1rem;
+      text-align: center; color: var(--text-muted); cursor: pointer;
+      transition: border-color .15s, background .15s;
+    }
+    .dropzone:hover, .dropzone.drag { border-color: var(--accent); background: var(--accent-soft-bg); }
+    .dropzone strong { display: block; color: var(--text); margin-bottom: .15rem; }
+    .rec-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--error); margin-right: .35rem; animation: rec-pulse 1s infinite; }
+    @keyframes rec-pulse { 50% { opacity: .25; } }
+    .result-box {
+      background: var(--input-bg); border: 1px solid var(--card-border); border-radius: var(--radius);
+      padding: .8rem; white-space: pre-wrap; font-size: .9rem; line-height: 1.55;
+      min-height: 120px; overflow-wrap: anywhere; max-height: 46vh; overflow-y: auto;
+    }
+    .seg-list { display: flex; flex-direction: column; gap: .2rem; margin-top: .6rem; font-size: .78rem; max-height: 180px; overflow-y: auto; }
+    .seg-list .seg { display: flex; gap: .6rem; color: var(--text-muted); }
+    .seg-list .seg time { font-family: var(--font-mono); color: var(--text-faint); flex-shrink: 0; }
+    .speech-history { display: flex; flex-direction: column; gap: .6rem; }
+    .speech-item { background: var(--input-bg); border: 1px solid var(--card-border); border-radius: var(--radius); padding: .6rem .7rem; display: flex; flex-direction: column; gap: .4rem; }
+    .speech-item .txt { font-size: .84rem; color: var(--text); overflow-wrap: anywhere; }
+    .speech-item .sub { font-size: .7rem; color: var(--text-faint); }
+    .speech-item audio { width: 100%; height: 34px; }
+    @media (max-width: 1050px) {
+      .studio-split { grid-template-columns: 1fr; }
+      .studio-controls { position: static; }
+    }
+    @media (max-width: 900px) {
+      .studio-chat { grid-template-columns: 1fr; height: auto; min-height: 0; }
+      .chat-rail { flex-direction: row; flex-wrap: wrap; align-items: center; }
+      .chat-rail-head { width: 100%; }
+      .chat-sessions { flex-direction: row; overflow-x: auto; flex: 1 1 100%; }
+      .chat-session { width: auto; white-space: nowrap; }
+      .chat-main { min-height: 70vh; }
+    }
+
     @media (max-width: 900px) {
       .shell { grid-template-columns: 1fr; }
       .side { position: static; max-height: none; flex-direction: row; flex-wrap: wrap; border-right: 0; border-bottom: 1px solid var(--card-border); }
@@ -505,6 +660,11 @@
 
   <div class="shell">
     <nav class="side" aria-label="Sections">
+      <div class="grp" data-i18n="cascade.nav.studio">Studio</div>
+      <button class="tab" data-view="chat"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg></span><span>Chat</span></button>
+      <button class="tab" data-view="image"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg></span><span>Image</span></button>
+      <button class="tab" data-view="transcribe"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v1a7 7 0 0 1-14 0v-1M12 18v4M8 22h8"/></svg></span><span>Transcribe</span></button>
+      <button class="tab" data-view="speech"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14"/></svg></span><span>Speech</span></button>
       <div class="grp" data-i18n="cascade.nav.operate">Operate</div>
       <button class="tab active" data-view="overview"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg></span><span data-i18n="cascade.nav.overview">Overview</span></button>
       <button class="tab" data-view="hud"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="2.5"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="18" r="2"/><path d="M6.7 7.4L10 10.4M17.3 7.4L14 10.4M6.7 16.6L10 13.6M17.3 16.6L14 13.6"/></svg></span><span data-i18n="cascade.nav.hud">HUD Topology</span></button>
@@ -538,6 +698,230 @@
           <button type="button" class="btn sm" id="standalone-auth-banner-dismiss">Dismiss</button>
         </div>
       </div>
+      <!-- ============================= STUDIO ============================ -->
+      <section class="view" id="view-chat">
+        <h1>Chat</h1>
+        <p class="sub">A standalone chat that streams straight through the gateway. Conversations live in this browser — nothing is stored server-side.</p>
+        <div class="studio-chat">
+          <aside class="chat-rail" aria-label="Chat sessions">
+            <div class="chat-rail-head">
+              <strong>Sessions</strong>
+              <button class="btn sm" id="chat-new">New</button>
+            </div>
+            <div id="chat-sessions" class="chat-sessions"></div>
+            <div class="btn-row" style="padding-top:.35rem">
+              <button class="btn sm" id="chat-clear-all" style="width:100%">Clear all</button>
+            </div>
+          </aside>
+          <div class="chat-main">
+            <div class="chat-toolbar">
+              <label class="f chat-model-f">
+                <span>Model</span>
+                <input id="chat-model" list="chat-model-list" placeholder="gateway identity" autocomplete="off">
+              </label>
+              <label class="f"><span>Temp</span><input type="number" id="chat-temp" min="0" max="2" step="0.1" value="0.7"></label>
+              <label class="f"><span>Max tokens</span><input type="number" id="chat-max" min="0" step="64" placeholder="auto"></label>
+              <details class="chat-settings">
+                <summary>System &amp; routing</summary>
+                <div class="inner">
+                  <label class="f"><span>System prompt</span><textarea id="chat-system" rows="2" placeholder="You are a helpful assistant."></textarea></label>
+                  <label class="f"><span>Route</span>
+                    <select id="chat-route">
+                      <option value="">Auto (content detection)</option>
+                      <option value="inference">Main model</option>
+                      <option value="auxiliary">Auxiliary model</option>
+                      <option value="ocr">OCR / vision</option>
+                    </select>
+                  </label>
+                </div>
+              </details>
+              <span class="spacer"></span>
+              <span class="badge idle" id="chat-status">ready</span>
+            </div>
+            <div id="chat-log" class="chat-log">
+              <div class="chat-empty">
+                <strong>Chat with your model</strong>
+                <div class="small">Messages stay in this browser. Streaming goes straight through the gateway.</div>
+                <div class="chat-suggest">
+                  <button class="btn sm" data-chat-suggest="Explain what this LLM gateway does in three sentences.">Explain the gateway</button>
+                  <button class="btn sm" data-chat-suggest="Write a short Rust function that reverses a string, with a unit test.">Write Rust code</button>
+                  <button class="btn sm" data-chat-suggest="Translate 'Good morning, how are you?' to German.">Translate to German</button>
+                </div>
+              </div>
+            </div>
+            <div class="chat-composer">
+              <textarea id="chat-input" rows="2" placeholder="Message the model…  Enter to send, Shift+Enter for a new line"></textarea>
+              <div class="chat-composer-bar">
+                <span class="small faint" id="chat-meta">—</span>
+                <span class="spacer"></span>
+                <button class="btn sm" id="chat-clear">Clear chat</button>
+                <button class="btn" id="chat-stop" disabled>Stop</button>
+                <button class="btn primary" id="chat-send">Send</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="view" id="view-image">
+        <h1>Image studio</h1>
+        <p class="sub">Prompt-to-image through the gateway's image role. On CPU, a 512 px image can take roughly a minute.</p>
+        <div class="studio-split">
+          <div class="panel studio-controls">
+            <h2>Prompt</h2>
+            <label class="f">
+              <textarea id="is-prompt" rows="4" placeholder="A small red apple on a white background, studio light…"></textarea>
+            </label>
+            <label class="f">
+              <span>Negative prompt</span>
+              <textarea id="is-negative" rows="2" placeholder="blurry, low quality, watermark, text"></textarea>
+            </label>
+            <div class="f-row">
+              <label class="f"><span>Width</span><input type="number" id="is-w" value="512" min="64" max="2048" step="64"></label>
+              <label class="f"><span>Height</span><input type="number" id="is-h" value="512" min="64" max="2048" step="64"></label>
+            </div>
+            <div class="pill-row" id="is-presets" style="margin-bottom:.8rem">
+              <button class="btn sm" data-size="512x512">512²</button>
+              <button class="btn sm" data-size="512x768">512×768</button>
+              <button class="btn sm" data-size="768x512">768×512</button>
+              <button class="btn sm" data-size="768x768">768²</button>
+              <button class="btn sm" data-size="1024x1024">1024²</button>
+            </div>
+            <div class="f-row">
+              <label class="f"><span>Steps</span><input type="number" id="is-steps" value="20" min="1" max="200"></label>
+              <label class="f"><span>CFG</span><input type="number" id="is-cfg" value="7" min="0" max="30" step="0.5"></label>
+              <label class="f"><span>Seed</span><input type="number" id="is-seed" placeholder="-1 random"></label>
+              <label class="f"><span>Batch</span><input type="number" id="is-batch" value="1" min="1" max="4"></label>
+            </div>
+            <label class="f"><span>Model</span><input id="is-model" list="model-options" placeholder="(image backend default)" autocomplete="off"></label>
+            <label class="row small" style="gap:.35rem;cursor:pointer;margin-bottom:.65rem">
+              <input type="checkbox" id="is-native" checked>
+              <span>Pass negative prompt, steps, CFG and seed as <code>sd.cpp</code> parameters</span>
+            </label>
+            <div class="btn-row">
+              <button class="btn primary" id="is-run">Generate</button>
+              <button class="btn" id="is-rand">Random seed</button>
+            </div>
+            <div class="small faint" id="is-note" style="margin-top:.6rem">Images are returned as base64 and kept in this tab only.</div>
+          </div>
+          <div class="panel">
+            <h2><span>Gallery</span><span class="spacer"></span><button class="btn sm" id="is-clear">Clear gallery</button></h2>
+            <div id="is-gallery" class="is-gallery"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="view" id="view-transcribe">
+        <h1>Transcribe</h1>
+        <p class="sub">Speech-to-text through the gateway's transcription role. Upload a clip or record from the microphone.</p>
+        <div class="studio-split">
+          <div class="panel studio-controls">
+            <h2>Audio</h2>
+            <div class="dropzone" id="stt-drop" tabindex="0" role="button" aria-label="Choose or drop an audio file">
+              <strong>Drop an audio file</strong>
+              <div class="small">or click to choose — WAV, FLAC, OGG, MP3, M4A</div>
+              <input type="file" id="stt-file" accept="audio/*,.wav,.mp3,.flac,.ogg,.m4a,.webm" hidden>
+            </div>
+            <div id="stt-picked" class="small muted" style="margin-top:.5rem"></div>
+            <audio id="stt-audio" controls style="width:100%;margin-top:.5rem;display:none"></audio>
+            <div class="btn-row" style="margin-top:.7rem">
+              <button class="btn" id="stt-record">Record</button>
+              <span class="small faint" id="stt-rec-status"></span>
+            </div>
+            <div class="f-row" style="margin-top:.8rem">
+              <label class="f"><span>Language</span>
+                <select id="stt-lang">
+                  <option value="">Auto-detect</option>
+                  <option value="de">German</option>
+                  <option value="en">English</option>
+                  <option value="fr">French</option>
+                  <option value="es">Spanish</option>
+                  <option value="it">Italian</option>
+                  <option value="nl">Dutch</option>
+                </select>
+              </label>
+              <label class="f"><span>Output</span>
+                <select id="stt-format">
+                  <option value="json">JSON (text)</option>
+                  <option value="verbose_json">Verbose JSON</option>
+                  <option value="text">Plain text</option>
+                  <option value="srt">SRT</option>
+                  <option value="vtt">VTT</option>
+                </select>
+              </label>
+            </div>
+            <label class="f"><span>Model</span><input id="stt-model" list="model-options" placeholder="(transcription default)" autocomplete="off"></label>
+            <div class="btn-row">
+              <button class="btn primary" id="stt-run" disabled>Transcribe</button>
+              <span class="small faint" id="stt-note"></span>
+            </div>
+          </div>
+          <div class="panel">
+            <h2><span>Transcript</span><span class="spacer"></span><span class="small faint" id="stt-meta"></span></h2>
+            <div id="stt-result" class="result-box"><span class="faint">The transcript will appear here.</span></div>
+            <div id="stt-segments" class="seg-list"></div>
+            <div class="btn-row" style="margin-top:.7rem">
+              <button class="btn sm" id="stt-copy">Copy</button>
+              <button class="btn sm" id="stt-download">Download</button>
+              <button class="btn sm" id="stt-clear">Clear</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="view" id="view-speech">
+        <h1>Speech</h1>
+        <p class="sub">Text-to-speech through the gateway's speech role. Audio is generated on demand and kept in this tab only.</p>
+        <div class="studio-split">
+          <div class="panel studio-controls">
+            <h2>Text</h2>
+            <label class="f">
+              <textarea id="tts-text" rows="5" placeholder="Type or paste the text to speak…"></textarea>
+            </label>
+            <div class="f-row">
+              <label class="f"><span>Voice</span><input id="tts-voice" list="voice-options" value="F2" autocomplete="off"></label>
+              <label class="f"><span>Language</span>
+                <select id="tts-lang">
+                  <option value="de">German</option>
+                  <option value="en">English</option>
+                  <option value="fr">French</option>
+                  <option value="it">Italian</option>
+                </select>
+              </label>
+              <label class="f"><span>Format</span>
+                <select id="tts-format">
+                  <option value="wav">WAV</option>
+                  <option value="mp3">MP3</option>
+                </select>
+              </label>
+              <label class="f"><span>Speed</span><input id="tts-speed" type="number" min="0.5" max="2" step="0.05" value="1"></label>
+            </div>
+            <div class="btn-row">
+              <button class="btn primary" id="tts-run">Speak</button>
+              <button class="btn" id="tts-stop" disabled>Stop</button>
+              <span class="small faint" id="tts-note"></span>
+            </div>
+          </div>
+          <div class="panel">
+            <h2><span>History</span><span class="spacer"></span><button class="btn sm" id="tts-clear">Clear</button></h2>
+            <div id="tts-history" class="speech-history"></div>
+          </div>
+        </div>
+      </section>
+
+      <datalist id="chat-model-list"></datalist>
+      <datalist id="model-options"></datalist>
+      <datalist id="voice-options">
+        <option value="F1"></option><option value="F2"></option><option value="F3"></option><option value="F4"></option><option value="F5"></option>
+        <option value="M1"></option><option value="M2"></option><option value="M3"></option><option value="M4"></option><option value="M5"></option>
+        <option value="alloy"></option><option value="echo"></option><option value="fable"></option><option value="onyx"></option>
+        <option value="nova"></option><option value="shimmer"></option><option value="ash"></option><option value="ballad"></option>
+        <option value="coral"></option><option value="marin"></option><option value="cedar"></option><option value="sage"></option>
+        <option value="verse"></option><option value="sandra"></option><option value="hannah"></option><option value="ingrid"></option>
+        <option value="leonie"></option><option value="anna"></option><option value="cosette"></option><option value="estelle"></option>
+        <option value="juergen"></option><option value="markus"></option><option value="otto"></option><option value="leon"></option>
+      </datalist>
+
       <!-- ============================ OVERVIEW ============================ -->
       <section class="view active" id="view-overview">
         <h1>Overview</h1>
@@ -1357,6 +1741,16 @@
     </div>
   </div>
 
+  <dialog id="img-viewer" class="img-viewer">
+    <div class="bar">
+      <strong id="img-viewer-title">Image</strong>
+      <span class="spacer"></span>
+      <a class="btn sm" id="img-viewer-download" download>Download</a>
+      <button class="btn sm" id="img-viewer-close">Close</button>
+    </div>
+    <img id="img-viewer-img" alt="">
+  </dialog>
+
   <div id="toasts"></div>
   <dialog id="modal" style="border:1px solid var(--card-border);border-radius:var(--radius-lg);background:var(--card);color:var(--text);max-width:min(880px,92vw);width:100%;padding:0">
     <div style="padding:1rem 1.2rem;border-bottom:1px solid var(--card-border);display:flex;align-items:center;gap:.6rem">
@@ -1951,7 +2345,7 @@ window.addEventListener("netai-lang-changed", () => {
 /* =========================================================================
  * NAVIGATION
  * ========================================================================= */
-const VIEWS = ["overview", "hud", "backends", "engine", "fleet", "providers", "models", "access", "routing", "diagnostics"];
+const VIEWS = ["chat", "image", "transcribe", "speech", "overview", "hud", "backends", "engine", "fleet", "providers", "models", "access", "routing", "diagnostics"];
 let activeView = "overview";
 
 function showView(name) {
@@ -2028,6 +2422,7 @@ function stamp() {
 
 async function refreshView(name) {
   const fn = ({
+    chat: refreshChat, image: refreshImageStudio, transcribe: refreshTranscribeStudio, speech: refreshSpeechStudio,
     overview: refreshOverview, hud: refreshHud, backends: refreshBackends, engine: refreshEngine,
     fleet: refreshFleet, providers: refreshProviders, models: refreshModels,
     access: refreshAccess, routing: refreshSettings, diagnostics: refreshDiagnostics,
@@ -6739,6 +7134,1265 @@ async function refreshDiagnostics() {
 }
 
 /* =========================================================================
+ * STUDIO — shared helpers + chat
+ * ========================================================================= */
+const STUDIO_CHAT_KEY = "cascade.studio.chat.v1";
+const STUDIO_DEFAULT_MODEL = "cascade";
+
+function studioStoreGet(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch { return fallback; }
+}
+function studioStoreSet(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* quota or private mode */ }
+}
+function studioUid(prefix) {
+  return prefix + "-" + Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-4);
+}
+function studioText(sel) { const n = $(sel); return n ? String(n.value || "") : ""; }
+function studioNum(sel, fallback = null) {
+  const raw = studioText(sel).trim();
+  if (!raw) return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
+function studioSetBadge(id, text, kind = "idle") {
+  const b = $("#" + id);
+  if (!b) return;
+  b.textContent = text;
+  b.className = "badge " + kind;
+}
+function studioFileSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  return (n / (1024 * 1024)).toFixed(1) + " MB";
+}
+function studioB64Blob(b64, mime) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: mime });
+}
+function studioClipboard(text, what = "Copied") {
+  if (!navigator.clipboard || !navigator.clipboard.writeText) {
+    toast("Clipboard is unavailable in this browser context.", "warn");
+    return;
+  }
+  navigator.clipboard.writeText(text).then(() => toast(what + "."), () => toast("Copy failed.", "err"));
+}
+
+/* --- model catalogue (shared by chat / image / transcription) ---------- */
+let studioModelIds = [];
+let studioIdentity = "";
+let studioModelsAt = 0;
+let studioModelsPromise = null;
+
+async function studioLoadModels(force = false) {
+  if (!force && studioModelsPromise) return studioModelsPromise;
+  if (!force && Date.now() - studioModelsAt < 15000 && studioModelIds.length) return studioModelIds;
+  studioModelsPromise = (async () => {
+    const ids = new Set();
+    const settled = await Promise.allSettled([api("/web/api/models"), api("/web/api/active-models")]);
+    const models = settled[0].status === "fulfilled" ? ((settled[0].value || {}).data || []) : [];
+    for (const m of models) {
+      if (m && typeof m.id === "string" && m.id.trim()) ids.add(m.id.trim());
+    }
+    const am = settled[1].status === "fulfilled" ? (settled[1].value || {}) : {};
+    if (am.cascade_model) ids.add(String(am.cascade_model));
+    const roles = am.roles && typeof am.roles === "object" ? am.roles : am;
+    for (const v of Object.values(roles)) {
+      if (v && typeof v === "object" && typeof v.model === "string" && v.model.trim()) ids.add(v.model.trim());
+    }
+    const identityModel = models.find((m) => m && m.advertised_identity === true);
+    studioIdentity = (identityModel && identityModel.id) || am.cascade_model || "";
+    if (studioIdentity) ids.add(String(studioIdentity));
+    studioModelIds = Array.from(ids);
+    studioModelsAt = Date.now();
+    studioFillModelLists();
+    return studioModelIds;
+  })().catch(() => studioModelIds).finally(() => { studioModelsPromise = null; });
+  return studioModelsPromise;
+}
+
+function studioFillModelLists() {
+  for (const id of ["chat-model-list", "model-options"]) {
+    const dl = $("#" + id);
+    if (!dl) continue;
+    clear(dl);
+    for (const m of studioModelIds) dl.append(el("option", { attrs: { value: m } }));
+  }
+}
+
+/* --- persisted conversations ------------------------------------------ */
+const chat = { sessions: [], activeId: null, abort: null, streaming: false };
+
+function chatNewSessionData() {
+  return {
+    id: studioUid("chat"),
+    title: "New chat",
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    messages: [],
+    settings: { model: "", temperature: 0.7, maxTokens: "", system: "", route: "" },
+  };
+}
+function chatLoadStore() {
+  const data = studioStoreGet(STUDIO_CHAT_KEY, null);
+  if (data && Array.isArray(data.sessions) && data.sessions.length) {
+    const defaults = chatNewSessionData().settings;
+    chat.sessions = data.sessions
+      .filter((s) => s && typeof s.id === "string")
+      .map((s) => ({
+        id: s.id,
+        title: typeof s.title === "string" && s.title ? s.title : "New chat",
+        createdAt: s.createdAt || Date.now(),
+        updatedAt: s.updatedAt || Date.now(),
+        messages: Array.isArray(s.messages) ? s.messages.filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string") : [],
+        settings: Object.assign({}, defaults, s.settings && typeof s.settings === "object" ? s.settings : {}),
+      }));
+    chat.activeId = data.activeId && chat.sessions.some((s) => s.id === data.activeId)
+      ? data.activeId : chat.sessions[0].id;
+  } else {
+    chat.sessions = [chatNewSessionData()];
+    chat.activeId = chat.sessions[0].id;
+  }
+}
+function chatSaveStore() {
+  studioStoreSet(STUDIO_CHAT_KEY, { sessions: chat.sessions, activeId: chat.activeId });
+}
+function chatActive() {
+  return chat.sessions.find((s) => s.id === chat.activeId) || null;
+}
+function chatEnsure() {
+  if (!chat.sessions.length) chatLoadStore();
+  if (!chatActive()) chat.activeId = chat.sessions[0].id;
+  return chatActive();
+}
+function chatSyncSettings() {
+  const s = chatEnsure();
+  if (!s) return;
+  const set = (sel, value) => { const n = $(sel); if (n) n.value = value == null ? "" : String(value); };
+  set("#chat-model", s.settings.model || studioIdentity || "");
+  set("#chat-temp", s.settings.temperature == null ? 0.7 : s.settings.temperature);
+  set("#chat-max", s.settings.maxTokens == null ? "" : s.settings.maxTokens);
+  set("#chat-system", s.settings.system || "");
+  set("#chat-route", s.settings.route || "");
+}
+function chatPersistSettings() {
+  const s = chatEnsure();
+  if (!s) return;
+  s.settings.model = studioText("#chat-model").trim();
+  s.settings.temperature = studioNum("#chat-temp", 0.7);
+  s.settings.maxTokens = studioNum("#chat-max", null);
+  s.settings.system = studioText("#chat-system");
+  s.settings.route = studioText("#chat-route");
+  chatSaveStore();
+}
+
+function chatEmptyState() {
+  return el("div", { class: "chat-empty" }, [
+    el("strong", { text: "Chat with your model" }),
+    el("div", { class: "small", text: "Messages stay in this browser. Streaming goes straight through the gateway." }),
+    el("div", { class: "chat-suggest" }, [
+      el("button", { class: "btn sm", text: "Explain the gateway", attrs: { "data-chat-suggest": "Explain what this LLM gateway does in three sentences." } }),
+      el("button", { class: "btn sm", text: "Write Rust code", attrs: { "data-chat-suggest": "Write a short Rust function that reverses a string, with a unit test." } }),
+      el("button", { class: "btn sm", text: "Translate to German", attrs: { "data-chat-suggest": "Translate 'Good morning, how are you?' to German." } }),
+    ]),
+  ]);
+}
+
+function chatRenderSessions() {
+  const host = $("#chat-sessions");
+  if (!host) return;
+  clear(host);
+  if (!chat.sessions.length) {
+    host.append(el("div", { class: "small faint", text: "No sessions yet." }));
+    return;
+  }
+  for (const s of chat.sessions) {
+    const del = el("button", {
+      class: "del", text: "×", attrs: { type: "button", "aria-label": "Delete session", title: "Delete session" },
+      on: { click: (e) => { e.stopPropagation(); chatDelete(s.id); } },
+    });
+    const row = el("div", {
+      class: "chat-session" + (s.id === chat.activeId ? " active" : ""),
+      attrs: { role: "button", tabindex: "0" },
+    }, [el("span", { class: "title", text: s.title || "New chat" }), del]);
+    const open = () => {
+      if (chat.streaming) { toast("Stop the current response before switching sessions.", "warn"); return; }
+      chat.activeId = s.id;
+      chatSaveStore();
+      chatRenderSessions();
+      chatRenderLog();
+      chatSyncSettings();
+    };
+    row.addEventListener("click", open);
+    row.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); }
+    });
+    host.append(row);
+  }
+}
+
+function chatDelete(id) {
+  const idx = chat.sessions.findIndex((s) => s.id === id);
+  if (idx < 0) return;
+  chat.sessions.splice(idx, 1);
+  if (!chat.sessions.length) chat.sessions.push(chatNewSessionData());
+  if (chat.activeId === id) {
+    chat.activeId = chat.sessions[Math.min(idx, chat.sessions.length - 1)].id;
+  }
+  chatSaveStore();
+  chatRenderSessions();
+  chatRenderLog();
+  chatSyncSettings();
+}
+
+function chatRenderLog() {
+  const host = $("#chat-log");
+  if (!host) return;
+  const s = chatEnsure();
+  clear(host);
+  const visible = s.messages.filter((m) => m.role === "user" || m.role === "assistant");
+  if (!visible.length) {
+    host.append(chatEmptyState());
+    return;
+  }
+  visible.forEach((m, i) => host.append(chatMessageNode(m, i, visible)));
+  host.scrollTop = host.scrollHeight;
+}
+
+function chatMessageNode(msg, index, all) {
+  const isUser = msg.role === "user";
+  const bubble = el("div", { class: "bubble" });
+  renderMarkdownInto(bubble, msg.content || "");
+  const who = el("div", { class: "who" }, [
+    el("span", { text: isUser ? "You" : "Assistant" }),
+    msg.ts ? el("span", { class: "faint", text: new Date(msg.ts).toLocaleTimeString() }) : null,
+    msg.route ? badge(msg.route, "idle") : null,
+    msg.ms ? el("span", { class: "faint", text: msg.ms + " ms" }) : null,
+  ]);
+  const body = el("div", { class: "body" }, [who, bubble]);
+  const actions = el("div", { class: "msg-actions" });
+  actions.append(el("button", {
+    type: "button", text: "Copy",
+    on: { click: () => studioClipboard(msg.content || "", "Message copied") },
+  }));
+  const isLast = index === all.length - 1;
+  if (!isUser && isLast) {
+    actions.append(el("button", { type: "button", text: "Regenerate", on: { click: () => chatSend(true) } }));
+  }
+  body.append(actions);
+  return el("div", { class: "msg " + (isUser ? "user" : "assistant") }, [
+    el("div", { class: "avatar", text: isUser ? "You" : "AI" }),
+    body,
+  ]);
+}
+
+function chatUpdateMeta(msg, route, model) {
+  const meta = $("#chat-meta");
+  if (!meta) return;
+  const bits = [];
+  if (model) bits.push(model);
+  if (route) bits.push("route " + route);
+  if (msg && msg.ms) bits.push(msg.ms + " ms");
+  if (msg && msg.usage) bits.push(`${msg.usage.prompt_tokens || 0} → ${msg.usage.completion_tokens || 0} tok`);
+  meta.textContent = bits.join(" · ") || "—";
+}
+
+function chatTakeSseEvent(buffer) {
+  const m = /\r?\n\r?\n/.exec(buffer);
+  if (!m) return null;
+  return { event: buffer.slice(0, m.index), rest: buffer.slice(m.index + m[0].length) };
+}
+function chatConsumeSse(event, msg, bubble) {
+  for (const line of event.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("data:")) continue;
+    const data = trimmed.slice(5).trim();
+    if (!data || data === "[DONE]") continue;
+    let json = null;
+    try { json = JSON.parse(data); } catch { continue; }
+    if (json && json.error) throw new Error(extractError(json, data));
+    if (json && json.usage) msg.usage = json.usage;
+    const choice = json && Array.isArray(json.choices) ? json.choices[0] : null;
+    if (!choice) continue;
+    let piece = choice.delta && typeof choice.delta.content === "string" ? choice.delta.content : "";
+    if (!piece && typeof choice.text === "string") piece = choice.text;
+    if (!piece && choice.message && typeof choice.message.content === "string" && !msg.content) {
+      piece = choice.message.content;
+    }
+    if (piece) {
+      msg.content += piece;
+      if (bubble) bubble.textContent = msg.content;
+    }
+  }
+}
+
+async function chatSend(regenerate = false) {
+  if (chat.streaming) return;
+  const s = chatEnsure();
+  if (!s) return;
+  const input = $("#chat-input");
+  if (regenerate) {
+    while (s.messages.length && s.messages[s.messages.length - 1].role === "assistant") s.messages.pop();
+    if (!s.messages.length || s.messages[s.messages.length - 1].role !== "user") return;
+  } else {
+    const text = input ? input.value.trim() : "";
+    if (!text) return;
+    s.messages.push({ role: "user", content: text, ts: Date.now() });
+    if (input) { input.value = ""; input.style.height = ""; }
+    if (!s.title || s.title === "New chat") s.title = text.replace(/\s+/g, " ").slice(0, 64);
+  }
+  chatPersistSettings();
+  s.updatedAt = Date.now();
+
+  const system = (studioText("#chat-system") || s.settings.system || "").trim();
+  const messages = [];
+  if (system) messages.push({ role: "system", content: system });
+  for (const m of s.messages) {
+    if (m.role === "user" || m.role === "assistant") messages.push({ role: m.role, content: m.content });
+  }
+  const model = (studioText("#chat-model").trim() || s.settings.model || studioIdentity || STUDIO_DEFAULT_MODEL);
+  const payload = { model, messages, stream: true };
+  const temperature = studioNum("#chat-temp", s.settings.temperature);
+  if (temperature != null) payload.temperature = temperature;
+  const maxTokens = studioNum("#chat-max", s.settings.maxTokens);
+  if (maxTokens && maxTokens > 0) payload.max_tokens = Math.round(maxTokens);
+  const route = studioText("#chat-route") || s.settings.route || "";
+  if (route) payload.route = route;
+
+  const assistant = { role: "assistant", content: "", ts: Date.now(), route: "", ms: 0 };
+  s.messages.push(assistant);
+  chatSaveStore();
+  chatRenderSessions();
+  chatRenderLog();
+
+  const log = $("#chat-log");
+  const nodes = log ? log.querySelectorAll(".msg") : [];
+  const node = nodes.length ? nodes[nodes.length - 1] : null;
+  const bubble = node ? node.querySelector(".bubble") : null;
+  if (node) node.classList.add("streaming");
+
+  chat.streaming = true;
+  chat.abort = new AbortController();
+  const sendBtn = $("#chat-send"), stopBtn = $("#chat-stop");
+  if (sendBtn) sendBtn.disabled = true;
+  if (stopBtn) stopBtn.disabled = false;
+  studioSetBadge("chat-status", "streaming…", "warn");
+
+  const started = performance.now();
+  let resolvedRoute = "";
+  try {
+    const resp = await fetch(API.u("/v1/chat/completions"), {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "x-request-origin": "console" },
+      body: JSON.stringify(payload),
+      signal: chat.abort.signal,
+    });
+    resolvedRoute = resp.headers.get("x-cascade-route") || resp.headers.get("x-cascade-node") || "";
+    if (!resp.ok) {
+      const text = await resp.text();
+      let json = null;
+      try { json = JSON.parse(text); } catch { /* plain error body */ }
+      throw new Error(extractError(json, text) || `HTTP ${resp.status}`);
+    }
+    const ctype = resp.headers.get("content-type") || "";
+    if (!ctype.includes("text/event-stream")) {
+      const text = await resp.text();
+      let json = null;
+      try { json = JSON.parse(text); } catch { /* raw */ }
+      const choice = json && Array.isArray(json.choices) ? json.choices[0] : null;
+      const content = choice && choice.message && typeof choice.message.content === "string"
+        ? choice.message.content
+        : (choice && typeof choice.text === "string" ? choice.text : text);
+      assistant.content = typeof content === "string" ? content : JSON.stringify(content);
+      if (json && json.usage) assistant.usage = json.usage;
+      if (bubble) bubble.textContent = assistant.content;
+    } else {
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let take;
+        while ((take = chatTakeSseEvent(buffer))) {
+          buffer = take.rest;
+          chatConsumeSse(take.event, assistant, bubble);
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) chatConsumeSse(buffer, assistant, bubble);
+    }
+    if (!assistant.content) assistant.content = "_(empty response)_";
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      assistant.content += (assistant.content ? "\n\n" : "") + "_Stopped._";
+    } else {
+      assistant.content += (assistant.content ? "\n\n" : "") + "> **Error:** " + (err && err.message ? err.message : String(err));
+    }
+  } finally {
+    assistant.ms = Math.round(performance.now() - started);
+    assistant.route = resolvedRoute;
+    assistant.ts = Date.now();
+    chat.streaming = false;
+    chat.abort = null;
+    if (sendBtn) sendBtn.disabled = false;
+    if (stopBtn) stopBtn.disabled = true;
+    if (node) node.classList.remove("streaming");
+    s.updatedAt = Date.now();
+    chatSaveStore();
+    chatRenderSessions();
+    chatRenderLog();
+    chatUpdateMeta(assistant, resolvedRoute, model);
+    if (resolvedRoute) studioSetBadge("chat-status", "via " + resolvedRoute, "ok");
+    else studioSetBadge("chat-status", "done", "ok");
+  }
+}
+
+function chatStop() {
+  if (chat.abort) chat.abort.abort();
+}
+
+function chatNewSession() {
+  if (chat.streaming) { toast("Stop the current response first.", "warn"); return; }
+  const s = chatNewSessionData();
+  chat.sessions.unshift(s);
+  chat.activeId = s.id;
+  chatSaveStore();
+  chatRenderSessions();
+  chatRenderLog();
+  chatSyncSettings();
+  const input = $("#chat-input");
+  if (input) input.focus();
+}
+
+function chatClearActive() {
+  const s = chatEnsure();
+  if (!s) return;
+  if (chat.streaming) { toast("Stop the current response first.", "warn"); return; }
+  s.messages = [];
+  s.updatedAt = Date.now();
+  chatSaveStore();
+  chatRenderLog();
+  chatUpdateMeta(null, "", "");
+}
+
+function chatClearAll() {
+  if (chat.streaming) { toast("Stop the current response first.", "warn"); return; }
+  if (!window.confirm("Delete every chat session stored in this browser?")) return;
+  chat.sessions = [chatNewSessionData()];
+  chat.activeId = chat.sessions[0].id;
+  chatSaveStore();
+  chatRenderSessions();
+  chatRenderLog();
+  chatSyncSettings();
+}
+
+/* --- safe Markdown → DOM (never innerHTML with model output) ----------- */
+const MD_INLINE_RE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|_[^_\n]+_|\[[^\]\n]+\]\([^)\s]+\))/g;
+
+function mdInline(text) {
+  const frag = document.createDocumentFragment();
+  let last = 0;
+  let match;
+  MD_INLINE_RE.lastIndex = 0;
+  while ((match = MD_INLINE_RE.exec(text))) {
+    if (match.index > last) frag.append(document.createTextNode(text.slice(last, match.index)));
+    const token = match[0];
+    if (token.startsWith("`")) frag.append(el("code", { text: token.slice(1, -1) }));
+    else if (token.startsWith("**") || token.startsWith("__")) frag.append(el("strong", { text: token.slice(2, -2) }));
+    else if (token.startsWith("~~")) frag.append(el("del", { text: token.slice(2, -2) }));
+    else if (token.startsWith("*") || token.startsWith("_")) frag.append(el("em", { text: token.slice(1, -1) }));
+    else {
+      const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token);
+      const href = link ? safeHttpUrl(link[2]) : null;
+      if (link && href) {
+        frag.append(el("a", { text: link[1], attrs: { href, target: "_blank", rel: "noopener noreferrer" } }));
+      } else {
+        frag.append(document.createTextNode(token));
+      }
+    }
+    last = match.index + token.length;
+  }
+  if (last < text.length) frag.append(document.createTextNode(text.slice(last)));
+  return frag;
+}
+
+function mdBlockStart(line) {
+  return /^\s*(```|#{1,6}\s|>\s?|[-*+]\s+|\d+[.)]\s+)/.test(line)
+    || /^\s*([-*_])(\s*\1){2,}\s*$/.test(line);
+}
+
+function renderMarkdownInto(host, text) {
+  clear(host);
+  const lines = String(text == null ? "" : text).replace(/\r\n?/g, "\n").split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+
+    const fence = /^\s*```(.*)$/.exec(line);
+    if (fence) {
+      const lang = fence[1].trim();
+      const code = [];
+      i++;
+      while (i < lines.length && !/^\s*```/.test(lines[i])) { code.push(lines[i]); i++; }
+      if (i < lines.length) i++;
+      const pre = el("pre");
+      const node = el("code", { text: code.join("\n") });
+      if (lang) node.className = "lang-" + lang.replace(/[^\w-]/g, "");
+      pre.append(node);
+      host.append(pre);
+      continue;
+    }
+
+    const heading = /^\s*(#{1,6})\s+(.*)$/.exec(line);
+    if (heading) {
+      const h = el("h" + heading[1].length);
+      h.append(mdInline(heading[2]));
+      host.append(h);
+      i++;
+      continue;
+    }
+
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { host.append(el("hr")); i++; continue; }
+
+    if (/^\s*>\s?/.test(line)) {
+      const quoted = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        quoted.push(lines[i].replace(/^\s*>\s?/, ""));
+        i++;
+      }
+      const bq = el("blockquote");
+      renderMarkdownInto(bq, quoted.join("\n"));
+      host.append(bq);
+      continue;
+    }
+
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const ul = el("ul");
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        const li = el("li");
+        li.append(mdInline(lines[i].replace(/^\s*[-*+]\s+/, "")));
+        ul.append(li);
+        i++;
+      }
+      host.append(ul);
+      continue;
+    }
+
+    if (/^\s*\d+[.)]\s+/.test(line)) {
+      const ol = el("ol");
+      while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
+        const li = el("li");
+        li.append(mdInline(lines[i].replace(/^\s*\d+[.)]\s+/, "")));
+        ol.append(li);
+        i++;
+      }
+      host.append(ol);
+      continue;
+    }
+
+    const para = [line];
+    i++;
+    while (i < lines.length && lines[i].trim() && !/^\s*```/.test(lines[i]) && !mdBlockStart(lines[i])) {
+      para.push(lines[i]);
+      i++;
+    }
+    const p = el("p");
+    p.append(mdInline(para.join(" ")));
+    host.append(p);
+  }
+  if (!host.childNodes.length) host.append(el("span", { class: "faint", text: "_(empty response)_" }));
+}
+
+async function refreshChat() {
+  await studioLoadModels().catch(() => {});
+  const s = chatEnsure();
+  if (s && !s.settings.model && studioIdentity) s.settings.model = studioIdentity;
+  chatRenderSessions();
+  chatRenderLog();
+  chatSyncSettings();
+}
+
+/* =========================================================================
+ * STUDIO — image gallery
+ * ========================================================================= */
+const IMAGE_EXT = { png: "png", jpeg: "jpg", jpg: "jpg", webp: "webp" };
+let imageGallery = [];
+let imageBusy = false;
+let imageAbort = null;
+
+function imageDataUrl(item) {
+  return "data:" + (item.mime || "image/png") + ";base64," + item.b64;
+}
+function imageFilename(item) {
+  const ext = IMAGE_EXT[item.format] || "png";
+  const seed = /^\d+$/.test(String(item.seed)) ? item.seed : "random";
+  return `cascade-${seed}-${String(item.id).slice(-6)}.${ext}`;
+}
+function imageDownload(item) {
+  const url = URL.createObjectURL(studioB64Blob(item.b64, item.mime || "image/png"));
+  const a = el("a", { attrs: { href: url, download: imageFilename(item) } });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+function imageOpenViewer(item) {
+  const dlg = $("#img-viewer");
+  const img = $("#img-viewer-img");
+  const title = $("#img-viewer-title");
+  const dl = $("#img-viewer-download");
+  if (!dlg || !img) return;
+  const url = imageDataUrl(item);
+  img.src = url;
+  img.alt = item.prompt || "Generated image";
+  if (title) title.textContent = item.prompt ? item.prompt.slice(0, 140) : "Image";
+  if (dl) { dl.href = url; dl.download = imageFilename(item); }
+  if (typeof dlg.showModal === "function") dlg.showModal();
+  else dlg.setAttribute("open", "");
+}
+function imageReuse(item) {
+  const set = (sel, v) => { const n = $(sel); if (n) n.value = v; };
+  set("#is-prompt", item.prompt || "");
+  set("#is-negative", item.negative || "");
+  set("#is-w", item.width || 512);
+  set("#is-h", item.height || 512);
+  set("#is-steps", item.steps || 20);
+  set("#is-cfg", item.cfg == null ? 7 : item.cfg);
+  set("#is-seed", /^\d+$/.test(String(item.seed)) ? item.seed : "");
+  if (item.model) set("#is-model", item.model);
+  const controls = $("#view-image .studio-controls");
+  if (controls) controls.scrollIntoView({ behavior: "smooth", block: "start" });
+  toast("Prompt settings loaded.");
+}
+
+function imageRender() {
+  const host = $("#is-gallery");
+  if (!host) return;
+  if (!imageGallery.length) {
+    emptyState(host, "No images yet", "Generate an image and it will appear here.");
+    return;
+  }
+  clear(host);
+  for (const item of imageGallery) {
+    const img = el("img", { attrs: { src: imageDataUrl(item), alt: item.prompt || "Generated image", loading: "lazy" } });
+    const thumb = el("div", {
+      class: "thumb", attrs: { role: "button", tabindex: "0", title: "Open full size" },
+      on: {
+        click: () => imageOpenViewer(item),
+        keydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); imageOpenViewer(item); } },
+      },
+    }, [img]);
+    const seed = /^\d+$/.test(String(item.seed)) ? item.seed : "random";
+    const actions = el("div", { class: "actions" }, [
+      el("button", { class: "btn sm", text: "Download", on: { click: () => imageDownload(item) } }),
+      el("button", { class: "btn sm", text: "Reuse", on: { click: () => imageReuse(item) } }),
+      el("button", {
+        class: "btn sm danger", text: "Delete",
+        on: {
+          click: () => {
+            imageGallery = imageGallery.filter((x) => x.id !== item.id);
+            imageRender();
+          },
+        },
+      }),
+    ]);
+    const meta = el("div", { class: "meta" }, [
+      el("div", { class: "prompt", text: item.prompt }),
+      el("div", { class: "sub", text: `${item.width}×${item.height} · ${item.steps} steps · CFG ${item.cfg} · seed ${seed}` }),
+      el("div", { class: "sub", text: `${(item.ms / 1000).toFixed(1)} s · ${item.model || "backend default"}` }),
+      actions,
+    ]);
+    host.append(el("div", { class: "is-card" }, [thumb, meta]));
+  }
+}
+
+function imageBuildPrompt() {
+  const prompt = studioText("#is-prompt").trim();
+  const native = $("#is-native") ? $("#is-native").checked : true;
+  if (!native) return prompt;
+  const extra = {};
+  const negative = studioText("#is-negative").trim();
+  if (negative) extra.negative_prompt = negative;
+  const parseSeed = () => {
+    const raw = studioText("#is-seed").trim();
+    if (!raw) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : null;
+  };
+  const seed = parseSeed();
+  if (seed != null) extra.seed = seed;
+  const steps = Math.round(studioNum("#is-steps", 20) || 20);
+  const cfg = studioNum("#is-cfg", 7);
+  const sample = { sample_steps: steps };
+  if (cfg != null) sample.guidance = { txt_cfg: cfg };
+  extra.sample_params = sample;
+  return prompt + " <sd_cpp_extra_args>" + JSON.stringify(extra) + "</sd_cpp_extra_args>";
+}
+
+async function imageGenerate() {
+  if (imageBusy) return;
+  const prompt = studioText("#is-prompt").trim();
+  if (!prompt) { toast("Enter a prompt first.", "warn"); return; }
+  const width = Math.max(64, Math.min(2048, Math.round(studioNum("#is-w", 512) / 64) * 64));
+  const height = Math.max(64, Math.min(2048, Math.round(studioNum("#is-h", 512) / 64) * 64));
+  const steps = Math.max(1, Math.min(200, Math.round(studioNum("#is-steps", 20))));
+  const cfg = studioNum("#is-cfg", 7);
+  const batch = Math.max(1, Math.min(4, Math.round(studioNum("#is-batch", 1))));
+  const model = studioText("#is-model").trim();
+  const body = { prompt: imageBuildPrompt(), n: batch, size: `${width}x${height}`, response_format: "b64_json" };
+  if (model) body.model = model;
+
+  imageBusy = true;
+  imageAbort = new AbortController();
+  const btn = $("#is-run");
+  const note = $("#is-note");
+  if (btn) { btn.disabled = true; btn.textContent = "Generating…"; }
+  if (note) { note.classList.add("state", "loading"); note.textContent = "Rendering " + width + "×" + height + "…"; }
+  const started = performance.now();
+  const tick = setInterval(() => {
+    if (note) note.textContent = "Rendering " + width + "×" + height + "… " + ((performance.now() - started) / 1000).toFixed(0) + " s";
+  }, 1000);
+
+  try {
+    const resp = await fetch(API.u("/v1/images/generations"), {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "x-request-origin": "console" },
+      body: JSON.stringify(body),
+      signal: imageAbort.signal,
+    });
+    const text = await resp.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch { /* non-JSON upstream */ }
+    if (!resp.ok) throw new Error(extractError(json, text) || `HTTP ${resp.status}`);
+    const data = json && Array.isArray(json.data) ? json.data : [];
+    if (!data.length) throw new Error("Upstream returned no image data.");
+    const ms = Math.round(performance.now() - started);
+    const format = String(json.output_format || "png").toLowerCase();
+    const mime = format === "jpeg" || format === "jpg" ? "image/jpeg" : format === "webp" ? "image/webp" : "image/png";
+    const seedRaw = studioText("#is-seed").trim();
+    const seedBase = seedRaw && Number(seedRaw) >= 0 ? Number(seedRaw) : "random";
+    let added = 0;
+    data.forEach((entry, index) => {
+      if (!entry || typeof entry.b64_json !== "string" || !entry.b64_json) return;
+      const seed = seedBase === "random" ? "random" : seedBase + index;
+      imageGallery.unshift({
+        id: studioUid("img"),
+        b64: entry.b64_json,
+        mime,
+        format,
+        prompt,
+        negative: studioText("#is-negative").trim(),
+        width, height, steps, cfg, seed, model,
+        ms, createdAt: Date.now(),
+      });
+      added++;
+    });
+    if (!added) throw new Error("Upstream returned no base64 image. URL-only responses are not supported in this view.");
+    imageRender();
+    toast(`Generated ${added} image${added === 1 ? "" : "s"} in ${(ms / 1000).toFixed(1)} s.`);
+    if (note) { note.classList.remove("state", "loading"); note.textContent = `Done in ${(ms / 1000).toFixed(1)} s.`; }
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      toast("Image generation stopped.", "warn");
+      if (note) { note.classList.remove("state", "loading"); note.textContent = "Stopped."; }
+    } else {
+      toast("Image generation failed: " + (err && err.message ? err.message : err), "err", 9000);
+      if (note) { note.classList.remove("state", "loading"); note.textContent = "Failed: " + (err && err.message ? err.message : err); }
+    }
+  } finally {
+    clearInterval(tick);
+    imageBusy = false;
+    imageAbort = null;
+    if (btn) { btn.disabled = false; btn.textContent = "Generate"; }
+  }
+}
+
+async function refreshImageStudio() {
+  await studioLoadModels().catch(() => {});
+  imageRender();
+}
+
+/* =========================================================================
+ * STUDIO — transcription
+ * ========================================================================= */
+const stt = {
+  file: null, url: null, recording: false, recCtx: null, recProc: null, recSource: null,
+  recStream: null, recChunks: [], recStarted: 0, recTimer: null, result: "", busy: false,
+};
+
+function sttSetFile(file) {
+  if (!file) return;
+  if (stt.url) URL.revokeObjectURL(stt.url);
+  stt.file = file;
+  stt.url = URL.createObjectURL(file);
+  const audio = $("#stt-audio");
+  if (audio) { audio.src = stt.url; audio.style.display = "block"; }
+  const picked = $("#stt-picked");
+  if (picked) picked.textContent = `${file.name || "recording.wav"} · ${studioFileSize(file.size)}`;
+  const run = $("#stt-run");
+  if (run) run.disabled = false;
+  const note = $("#stt-note");
+  if (note) note.textContent = "";
+}
+
+function sttUpdateRecordUi() {
+  const btn = $("#stt-record");
+  const status = $("#stt-rec-status");
+  if (btn) {
+    btn.textContent = stt.recording ? "Stop recording" : "Record";
+    btn.classList.toggle("danger", stt.recording);
+  }
+  if (status) {
+    if (!stt.recording) status.textContent = "";
+    else {
+      const secs = Math.max(0, Math.floor((Date.now() - stt.recStarted) / 1000));
+      status.textContent = `${String(Math.floor(secs / 60)).padStart(2, "0")}:${String(secs % 60).padStart(2, "0")} · recording`;
+    }
+  }
+}
+
+function sttEncodeWav(chunks, sampleRate) {
+  let length = 0;
+  for (const c of chunks) length += c.length;
+  const data = new Float32Array(length);
+  let offset = 0;
+  for (const c of chunks) { data.set(c, offset); offset += c.length; }
+  const buffer = new ArrayBuffer(44 + data.length * 2);
+  const view = new DataView(buffer);
+  const writeStr = (o, s) => { for (let i = 0; i < s.length; i++) view.setUint8(o + i, s.charCodeAt(i)); };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + data.length * 2, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, data.length * 2, true);
+  let p = 44;
+  for (let i = 0; i < data.length; i++) {
+    const s = Math.max(-1, Math.min(1, data[i]));
+    view.setInt16(p, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    p += 2;
+  }
+  return new Blob([buffer], { type: "audio/wav" });
+}
+
+async function sttToggleRecord() {
+  if (stt.recording) { sttStopRecording(); return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    toast("Microphone capture needs https:// or localhost. Upload an audio file instead.", "warn", 9000);
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) throw new Error("WebAudio is not available in this browser.");
+    const ctx = new Ctx();
+    if (ctx.resume) await ctx.resume().catch(() => {});
+    const source = ctx.createMediaStreamSource(stream);
+    const proc = ctx.createScriptProcessor(4096, 1, 1);
+    const chunks = [];
+    proc.onaudioprocess = (e) => { chunks.push(new Float32Array(e.inputBuffer.getChannelData(0))); };
+    source.connect(proc);
+    proc.connect(ctx.destination);
+    Object.assign(stt, {
+      recording: true, recCtx: ctx, recProc: proc, recSource: source, recStream: stream,
+      recChunks: chunks, recStarted: Date.now(),
+    });
+    sttUpdateRecordUi();
+    stt.recTimer = setInterval(sttUpdateRecordUi, 250);
+  } catch (err) {
+    toast("Microphone error: " + (err && err.message ? err.message : err), "err", 8000);
+    stt.recording = false;
+    sttUpdateRecordUi();
+  }
+}
+
+function sttStopRecording() {
+  if (!stt.recording) return;
+  const rate = (stt.recCtx && stt.recCtx.sampleRate) || 48000;
+  try { stt.recProc && stt.recProc.disconnect(); } catch { /* already gone */ }
+  try { stt.recSource && stt.recSource.disconnect(); } catch { /* already gone */ }
+  if (stt.recStream) stt.recStream.getTracks().forEach((t) => t.stop());
+  if (stt.recCtx && stt.recCtx.close) stt.recCtx.close().catch(() => {});
+  if (stt.recTimer) { clearInterval(stt.recTimer); stt.recTimer = null; }
+  stt.recording = false;
+  const chunks = stt.recChunks || [];
+  stt.recChunks = [];
+  sttUpdateRecordUi();
+  if (!chunks.length) { toast("No audio was captured.", "warn"); return; }
+  const blob = sttEncodeWav(chunks, rate);
+  const name = "recording-" + new Date().toISOString().replace(/[:.]/g, "-") + ".wav";
+  let file = blob;
+  try { file = new File([blob], name, { type: "audio/wav" }); } catch { /* older browser */ }
+  sttSetFile(file);
+}
+
+async function sttTranscribe() {
+  if (stt.busy || !stt.file) return;
+  const format = studioText("#stt-format") || "json";
+  const fd = new FormData();
+  fd.append("file", stt.file, stt.file.name || "audio.wav");
+  const language = studioText("#stt-lang");
+  if (language) fd.append("language", language);
+  fd.append("response_format", format);
+  const model = studioText("#stt-model").trim();
+  if (model) fd.append("model", model);
+
+  stt.busy = true;
+  const run = $("#stt-run");
+  const note = $("#stt-note");
+  if (run) { run.disabled = true; run.textContent = "Transcribing…"; }
+  if (note) note.textContent = "";
+  const result = $("#stt-result");
+  if (result) clear(result).append(el("div", { class: "state loading", text: "Transcribing…" }));
+  const segments = $("#stt-segments");
+  if (segments) clear(segments);
+  const started = performance.now();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15 * 60 * 1000);
+  try {
+    const resp = await fetch(API.u("/v1/audio/transcriptions"), {
+      method: "POST",
+      credentials: "same-origin",
+      body: fd,
+      signal: ctrl.signal,
+    });
+    const text = await resp.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch { /* plain text formats */ }
+    if (!resp.ok) throw new Error(extractError(json, text) || `HTTP ${resp.status}`);
+    const ms = Math.round(performance.now() - started);
+    let output = text;
+    let segs = [];
+    if (json && typeof json.text === "string") {
+      output = json.text;
+      segs = Array.isArray(json.segments) ? json.segments : [];
+    } else if (json && typeof json === "object") {
+      output = JSON.stringify(json, null, 2);
+    }
+    stt.result = output;
+    if (result) { clear(result); result.textContent = output || "(empty transcript)"; }
+    if (segments && segs.length) {
+      clear(segments);
+      for (const seg of segs) {
+        const start = Number(seg.start) || 0;
+        const end = Number(seg.end) || 0;
+        segments.append(el("div", { class: "seg" }, [
+          el("time", { text: `${sttTs(start)} – ${sttTs(end)}` }),
+          el("span", { text: String(seg.segment || seg.text || "") }),
+        ]));
+      }
+    }
+    const meta = $("#stt-meta");
+    if (meta) {
+      const bits = [`${(ms / 1000).toFixed(1)} s`, format];
+      if (json && json.language) bits.push(String(json.language));
+      if (json && json.duration) bits.push(`${Number(json.duration).toFixed(1)} s audio`);
+      meta.textContent = bits.join(" · ");
+    }
+    toast("Transcription complete.");
+  } catch (err) {
+    const message = err && err.name === "AbortError" ? "Transcription timed out." : (err && err.message ? err.message : String(err));
+    if (result) clear(result).append(el("div", { class: "state error", text: "Transcription failed: " + message }));
+    toast("Transcription failed: " + message, "err", 9000);
+  } finally {
+    clearTimeout(timer);
+    stt.busy = false;
+    if (run) { run.disabled = false; run.textContent = "Transcribe"; }
+  }
+}
+
+function sttTs(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, "0")}:${r.toFixed(1).padStart(4, "0")}`;
+}
+
+function sttResultFilename() {
+  const ext = { json: "json", verbose_json: "json", text: "txt", srt: "srt", vtt: "vtt" }[studioText("#stt-format")] || "txt";
+  return "transcript-" + new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-") + "." + ext;
+}
+function sttDownload() {
+  if (!stt.result) { toast("Nothing to download yet.", "warn"); return; }
+  const blob = new Blob([stt.result], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = el("a", { attrs: { href: url, download: sttResultFilename() } });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+function sttClear() {
+  stt.result = "";
+  const result = $("#stt-result");
+  if (result) { clear(result); result.append(el("span", { class: "faint", text: "The transcript will appear here." })); }
+  const segments = $("#stt-segments");
+  if (segments) clear(segments);
+  const meta = $("#stt-meta");
+  if (meta) meta.textContent = "";
+}
+
+async function refreshTranscribeStudio() {
+  await studioLoadModels().catch(() => {});
+}
+
+/* =========================================================================
+ * STUDIO — speech
+ * ========================================================================= */
+let speechHistory = [];
+let speechBusy = false;
+let speechAbort = null;
+
+function ttsRender() {
+  const host = $("#tts-history");
+  if (!host) return;
+  if (!speechHistory.length) {
+    emptyState(host, "Nothing spoken yet", "Generated clips appear here with an audio player and download button.");
+    return;
+  }
+  clear(host);
+  for (const item of speechHistory) {
+    const audio = el("audio", { attrs: { controls: true, preload: "metadata", src: item.url, "data-tts-id": item.id } });
+    const actions = el("div", { class: "btn-row" }, [
+      el("button", {
+        class: "btn sm", text: "Play",
+        on: { click: () => { audio.currentTime = 0; audio.play().catch(() => {}); } },
+      }),
+      el("button", { class: "btn sm", text: "Download", on: { click: () => ttsDownload(item) } }),
+      el("button", {
+        class: "btn sm danger", text: "Delete",
+        on: {
+          click: () => {
+            URL.revokeObjectURL(item.url);
+            speechHistory = speechHistory.filter((x) => x.id !== item.id);
+            ttsRender();
+          },
+        },
+      }),
+    ]);
+    host.append(el("div", { class: "speech-item" }, [
+      el("div", { class: "txt", text: item.text }),
+      el("div", { class: "sub", text: `${item.voice} · ${item.lang} · ${String(item.format).toUpperCase()} · generated in ${(item.ms / 1000).toFixed(1)} s` }),
+      audio,
+      actions,
+    ]));
+  }
+}
+
+function ttsDownload(item) {
+  const a = el("a", {
+    attrs: {
+      href: item.url,
+      download: `speech-${item.lang}-${item.voice}-${String(item.id).slice(-6)}.${item.format === "mp3" ? "mp3" : "wav"}`,
+    },
+  });
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+
+async function ttsSpeak() {
+  if (speechBusy) return;
+  const text = studioText("#tts-text").trim();
+  if (!text) { toast("Enter some text to speak.", "warn"); return; }
+  const voice = studioText("#tts-voice").trim() || "F2";
+  const lang = studioText("#tts-lang") || "de";
+  const format = studioText("#tts-format") || "wav";
+  const speed = Math.max(0.5, Math.min(2, studioNum("#tts-speed", 1)));
+  const body = { input: text, model: `supertonic-3-${lang}`, voice, lang, response_format: format, speed };
+
+  speechBusy = true;
+  speechAbort = new AbortController();
+  const run = $("#tts-run"), stop = $("#tts-stop"), note = $("#tts-note");
+  if (run) { run.disabled = true; run.textContent = "Speaking…"; }
+  if (stop) stop.disabled = false;
+  if (note) note.textContent = "Generating audio…";
+  const started = performance.now();
+  try {
+    const resp = await fetch(API.u("/v1/audio/speech"), {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "x-request-origin": "console" },
+      body: JSON.stringify(body),
+      signal: speechAbort.signal,
+    });
+    if (!resp.ok) {
+      const errorText = await resp.text();
+      let json = null;
+      try { json = JSON.parse(errorText); } catch { /* plain body */ }
+      throw new Error(extractError(json, errorText) || `HTTP ${resp.status}`);
+    }
+    const blob = await resp.blob();
+    const type = blob.type || resp.headers.get("content-type") || (format === "mp3" ? "audio/mpeg" : "audio/wav");
+    const url = URL.createObjectURL(new Blob([blob], { type }));
+    const ms = Math.round(performance.now() - started);
+    const item = { id: studioUid("tts"), text, voice, lang, format, type, url, ms, createdAt: Date.now() };
+    speechHistory.unshift(item);
+    ttsRender();
+    if (note) note.textContent = `Done in ${(ms / 1000).toFixed(1)} s · ${studioFileSize(blob.size)}`;
+    const player = document.querySelector(`audio[data-tts-id="${item.id}"]`);
+    if (player) player.play().catch(() => {});
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      toast("Speech generation stopped.", "warn");
+      if (note) note.textContent = "Stopped.";
+    } else {
+      const message = err && err.message ? err.message : String(err);
+      toast("Speech failed: " + message, "err", 9000);
+      if (note) note.textContent = "Failed: " + message;
+    }
+  } finally {
+    speechBusy = false;
+    speechAbort = null;
+    if (run) { run.disabled = false; run.textContent = "Speak"; }
+    if (stop) stop.disabled = true;
+  }
+}
+
+async function refreshSpeechStudio() {
+  ttsRender();
+}
+
+/* =========================================================================
+ * STUDIO — wiring
+ * ========================================================================= */
+let studioBound = false;
+
+function studioBind() {
+  if (studioBound) return;
+  studioBound = true;
+
+  $("#chat-send")?.addEventListener("click", () => chatSend());
+  $("#chat-stop")?.addEventListener("click", chatStop);
+  $("#chat-new")?.addEventListener("click", chatNewSession);
+  $("#chat-clear")?.addEventListener("click", chatClearActive);
+  $("#chat-clear-all")?.addEventListener("click", chatClearAll);
+
+  const chatInput = $("#chat-input");
+  if (chatInput) {
+    chatInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); chatSend(); }
+    });
+    chatInput.addEventListener("input", () => {
+      chatInput.style.height = "auto";
+      chatInput.style.height = Math.min(chatInput.scrollHeight, 190) + "px";
+    });
+  }
+  for (const id of ["chat-model", "chat-temp", "chat-max", "chat-system", "chat-route"]) {
+    const node = $("#" + id);
+    if (node) node.addEventListener("change", chatPersistSettings);
+  }
+  document.addEventListener("click", (e) => {
+    const suggestion = e.target.closest && e.target.closest("[data-chat-suggest]");
+    if (!suggestion) return;
+    const input = $("#chat-input");
+    if (!input) return;
+    input.value = suggestion.getAttribute("data-chat-suggest") || "";
+    chatSend();
+  });
+
+  $("#is-run")?.addEventListener("click", imageGenerate);
+  $("#is-rand")?.addEventListener("click", () => {
+    const seed = $("#is-seed");
+    if (seed) seed.value = String(Math.floor(Math.random() * 2147483647));
+  });
+  $("#is-clear")?.addEventListener("click", () => {
+    if (!imageGallery.length) return;
+    if (!window.confirm("Clear the image gallery for this tab?")) return;
+    imageGallery = [];
+    imageRender();
+  });
+  const presets = $("#is-presets");
+  if (presets) {
+    presets.addEventListener("click", (e) => {
+      const btn = e.target.closest && e.target.closest("[data-size]");
+      if (!btn) return;
+      const [w, h] = String(btn.getAttribute("data-size")).split("x").map(Number);
+      const wEl = $("#is-w"), hEl = $("#is-h");
+      if (wEl) wEl.value = String(w);
+      if (hEl) hEl.value = String(h);
+    });
+  }
+  const viewer = $("#img-viewer");
+  if (viewer) {
+    $("#img-viewer-close")?.addEventListener("click", () => viewer.close && viewer.close());
+    viewer.addEventListener("click", (e) => { if (e.target === viewer) viewer.close && viewer.close(); });
+  }
+
+  const drop = $("#stt-drop");
+  if (drop) {
+    drop.addEventListener("click", () => $("#stt-file")?.click());
+    drop.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("#stt-file")?.click(); }
+    });
+    ["dragenter", "dragover"].forEach((ev) => drop.addEventListener(ev, (e) => {
+      e.preventDefault();
+      drop.classList.add("drag");
+    }));
+    ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => {
+      e.preventDefault();
+      drop.classList.remove("drag");
+    }));
+    drop.addEventListener("drop", (e) => {
+      const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (file) sttSetFile(file);
+    });
+  }
+  $("#stt-file")?.addEventListener("change", (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (file) sttSetFile(file);
+    e.target.value = "";
+  });
+  $("#stt-record")?.addEventListener("click", sttToggleRecord);
+  $("#stt-run")?.addEventListener("click", sttTranscribe);
+  $("#stt-copy")?.addEventListener("click", () => {
+    if (!stt.result) { toast("Nothing to copy yet.", "warn"); return; }
+    studioClipboard(stt.result, "Transcript copied");
+  });
+  $("#stt-download")?.addEventListener("click", sttDownload);
+  $("#stt-clear")?.addEventListener("click", sttClear);
+
+  $("#tts-run")?.addEventListener("click", ttsSpeak);
+  $("#tts-stop")?.addEventListener("click", () => { if (speechAbort) speechAbort.abort(); });
+  $("#tts-clear")?.addEventListener("click", () => {
+    if (!speechHistory.length) return;
+    if (!window.confirm("Clear the speech history for this tab?")) return;
+    speechHistory.forEach((item) => URL.revokeObjectURL(item.url));
+    speechHistory = [];
+    ttsRender();
+  });
+}
+
+function studioInit() {
+  studioBind();
+  chatLoadStore();
+  chatRenderSessions();
+  chatRenderLog();
+  chatSyncSettings();
+  imageRender();
+  ttsRender();
+  studioLoadModels().catch(() => {});
+}
+
+/* =========================================================================
  * BOOT & STANDALONE AUTH
  * ========================================================================= */
 function initFallbackThemeControls() {
@@ -6832,6 +8486,7 @@ async function startConsole() {
   consoleStarted = true;
   resetProviderForm();
   applyLocalI18n();
+  studioInit();
   try { await refreshOverview(); } catch {}
   showView(location.hash.slice(1) || "overview");
   loadRoleCatalog().catch(() => {});
