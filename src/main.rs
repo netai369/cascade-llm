@@ -253,6 +253,7 @@ async fn async_main(dotenv_loaded: Option<(String, usize)>) {
     }
 
     let bind_addr = format!("{}:{}", state.config.listen_host, state.config.listen_port);
+    let shutdown_state = state.clone();
     let app = router::build_router(state);
 
     let listener = TcpListener::bind(&bind_addr)
@@ -264,7 +265,31 @@ async fn async_main(dotenv_loaded: Option<(String, usize)>) {
     info!(
         "Features: Dynamic Upstream Registry, Health Prober, Multi-Modal Routing, RAG Workers, Prometheus, Web Dashboard"
     );
-    axum::serve(listener, app).await.unwrap();
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal(shutdown_state))
+        .await
+        .unwrap();
+}
+
+async fn shutdown_signal(state: Arc<GatewayState>) {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    info!("Shutting down managed local inference processes...");
+    state.local_runtime.shutdown_all(&state).await;
 }
 
 fn migrate_tts_url(url: &str) -> String {

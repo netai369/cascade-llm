@@ -102,6 +102,55 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/host-engine/*tail",
             get(crate::engine::proxy).post(crate::engine::proxy),
         )
+        // Standalone local `llama.cpp` launcher mutations (admin-only).
+        .route(
+            "/web/api/local-engine/hardware/refresh",
+            post(crate::local_runtime::refresh_hardware),
+        )
+        .route(
+            "/api/local-engine/hardware/refresh",
+            post(crate::local_runtime::refresh_hardware),
+        )
+        .route(
+            "/web/api/local-engine/install",
+            post(crate::local_runtime::install_runtime),
+        )
+        .route(
+            "/api/local-engine/install",
+            post(crate::local_runtime::install_runtime),
+        )
+        .route(
+            "/web/api/local-engine/launch",
+            post(crate::local_runtime::launch_model),
+        )
+        .route(
+            "/api/local-engine/launch",
+            post(crate::local_runtime::launch_model),
+        )
+        .route(
+            "/web/api/local-engine/instances/:id/stop",
+            post(crate::local_runtime::stop_instance),
+        )
+        .route(
+            "/api/local-engine/instances/:id/stop",
+            post(crate::local_runtime::stop_instance),
+        )
+        .route(
+            "/web/api/local-engine/instances/:id",
+            delete(crate::local_runtime::delete_instance),
+        )
+        .route(
+            "/api/local-engine/instances/:id",
+            delete(crate::local_runtime::delete_instance),
+        )
+        .route(
+            "/web/api/local-engine/dirs",
+            put(crate::local_runtime::update_dirs),
+        )
+        .route(
+            "/api/local-engine/dirs",
+            put(crate::local_runtime::update_dirs),
+        )
         // Dynamic upstream registry mutations + admin endpoints (guarded before JSON extraction).
         .route(
             "/web/api/upstreams/:role",
@@ -198,6 +247,25 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/extraction-backends",
             get(handlers::list_extraction_backends),
         )
+        // Standalone local engine read + Hugging Face GGUF catalog routes.
+        .route("/web/api/local-engine/status", get(crate::local_runtime::status))
+        .route("/api/local-engine/status", get(crate::local_runtime::status))
+        .route("/web/api/local-engine/catalog", get(crate::local_runtime::catalog))
+        .route("/api/local-engine/catalog", get(crate::local_runtime::catalog))
+        .route("/web/api/local-engine/instances", get(crate::local_runtime::instances))
+        .route("/api/local-engine/instances", get(crate::local_runtime::instances))
+        .route(
+            "/web/api/local-engine/instances/:id/logs",
+            get(crate::local_runtime::instance_logs),
+        )
+        .route(
+            "/api/local-engine/instances/:id/logs",
+            get(crate::local_runtime::instance_logs),
+        )
+        .route("/web/api/hf/search", get(crate::local_runtime::hf_search))
+        .route("/api/hf/search", get(crate::local_runtime::hf_search))
+        .route("/web/api/hf/model/:owner/:repo", get(crate::local_runtime::hf_model_detail))
+        .route("/api/hf/model/:owner/:repo", get(crate::local_runtime::hf_model_detail))
         .route_layer(middleware::from_fn(|req, next| {
             enforce_body_limit(ADMIN_BODY_LIMIT, req, next)
         }))

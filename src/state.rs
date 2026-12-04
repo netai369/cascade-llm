@@ -337,6 +337,10 @@ pub struct GatewayState {
     pub tenant_limiter: Arc<crate::tenant_limit::TenantLimiter>,
     /// In-memory session store for standalone MD5/admin-key console login.
     pub admin_sessions: Arc<crate::auth::AdminSessionStore>,
+    /// Standalone cross-platform `llama.cpp` launcher and hardware detector.
+    pub local_runtime: Arc<crate::local_runtime::LocalRuntimeManager>,
+    /// Short-lived cache for Hugging Face GGUF search and file metadata.
+    pub hf_cache: Cache<String, serde_json::Value>,
 }
 
 
@@ -514,6 +518,11 @@ impl GatewayState {
                 crate::tenant_limit::TenantLimitConfig::from_env(),
             )),
             admin_sessions: Arc::new(crate::auth::AdminSessionStore::new()),
+            local_runtime: Arc::new(crate::local_runtime::LocalRuntimeManager::new()),
+            hf_cache: Cache::builder()
+                .max_capacity(256)
+                .time_to_live(Duration::from_secs(300))
+                .build(),
             runtime: Arc::new(tokio::sync::RwLock::new(crate::types::RuntimeSettings {
                 router_threshold: config.router_threshold,
                 confidence_threshold: config.confidence_threshold,

@@ -3606,6 +3606,7 @@ pub async fn overview(
             },
             "provisioner": { "configured": configured, "reachable": reachable },
             "host_engine": { "configured": state.config.stack_health_url.is_some() },
+            "local_engine": state.local_runtime.overview_summary(&state.config, &state.db).await,
             "billing": { "configured": state.config.billing_url.is_some() },
             "metrics": metrics,
             "extraction_backends": state.extraction_backends.read().await.len(),

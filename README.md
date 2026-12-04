@@ -353,6 +353,10 @@ upstreams:
 | `CASCADE_USAGE_FLUSH_SECS` / `_MAX_PENDING_ROWS` | `5` / `100000` | Billing webhook batch flush interval (seconds) & max queued undelivered rows |
 | `CASCADE_USAGE_WEBHOOK_URL` / `_KEY` | unset | Async billing webhook shipping |
 | `CASCADE_TENANT_MAX_CONCURRENCY` / `_BY_PLAN` / `_QUEUE_WAIT_SECS` | `0` (off) / unset / `30` | Per-tenant fair-share concurrency gate |
+| `CASCADE_MODELS_DIR` | auto (`./models/gguf`, `../models/gguf`, `~/.cache/llama.cpp`) | Path-separated list of directories scanned for local `.gguf` files (sibling `mmproj` paired automatically) |
+| `CASCADE_LLAMA_SERVER_BIN` | unset | Explicit `llama-server` executable path (overrides managed install & `PATH`) |
+| `CASCADE_LOCAL_DATA_DIR` | `/data/local-engine` or `./.cascade-local` | Storage directory for one-click downloaded `llama.cpp` runtime binaries |
+| `HF_TOKEN` | unset | Optional Hugging Face token for gated GGUF search and `llama-server -hf` downloads |
 | `RUST_LOG` | `info` | Tracing log filter |
 
 ### Optional NetAI Stack Integrations

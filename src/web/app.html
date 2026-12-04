@@ -11,66 +11,66 @@
       --radius-sm: 6px;
       --radius: 10px;
       --radius-lg: 14px;
-      --bg: #0b1120;
-      --bg-soft: #111827;
-      --card: #151e31;
-      --card-border: #243047;
-      --input-bg: #0f172a;
-      --button-bg: #1e293b;
+      --bg: #0c0f14;
+      --bg-soft: #11151c;
+      --card: #161b24;
+      --card-border: #242c3b;
+      --input-bg: #0f141c;
+      --button-bg: #1c222e;
       --hover-bg: rgba(148, 163, 184, 0.12);
       --row-hover-bg: rgba(148, 163, 184, 0.06);
       --table-row-border: rgba(148, 163, 184, 0.12);
-      --text: #f1f5f9;
-      --text-muted: #94a3b8;
-      --text-faint: #64748b;
-      --accent: #2dd4bf;
-      --accent-soft-bg: rgba(45, 212, 191, 0.14);
-      --ring: rgba(45, 212, 191, 0.28);
-      --success: #34d399;
-      --success-bg: rgba(16, 185, 129, 0.16);
-      --running: #fbbf24;
-      --running-bg: rgba(245, 158, 11, 0.16);
-      --error: #f87171;
-      --error-bg: rgba(239, 68, 68, 0.16);
-      --idle: #94a3b8;
+      --text: #edf1f7;
+      --text-muted: #98a2b3;
+      --text-faint: #667085;
+      --accent: #4f8ff7;
+      --accent-soft-bg: rgba(79, 143, 247, 0.14);
+      --ring: rgba(79, 143, 247, 0.28);
+      --success: #3fb950;
+      --success-bg: rgba(63, 185, 80, 0.14);
+      --running: #d97706;
+      --running-bg: rgba(217, 119, 6, 0.14);
+      --error: #f85149;
+      --error-bg: rgba(248, 81, 73, 0.14);
+      --idle: #98a2b3;
       --idle-bg: rgba(148, 163, 184, 0.14);
-      --code-bg: #090e1a;
-      --code-border: #1e293b;
+      --code-bg: #0c0f14;
+      --code-border: #1e2636;
       --code-text: #cbd5e1;
       --spinner-track: rgba(148, 163, 184, 0.2);
-      --spinner-fg: #2dd4bf;
-      --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      --spinner-fg: #4f8ff7;
+      --shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
     }
     :root[data-theme='light'] {
-      --bg: #f1f5f9;
-      --bg-soft: #e8eef5;
+      --bg: #f6f7f9;
+      --bg-soft: #eef1f5;
       --card: #ffffff;
-      --card-border: #d5dde7;
-      --input-bg: #f8fafc;
+      --card-border: #d4dbe6;
+      --input-bg: #f9fafb;
       --button-bg: #ffffff;
       --hover-bg: rgba(15, 23, 42, 0.06);
       --row-hover-bg: rgba(15, 23, 42, 0.03);
-      --table-row-border: #e2e8f0;
-      --text: #0f172a;
-      --text-muted: #475569;
-      --text-faint: #64748b;
-      --accent: #0f766e;
-      --accent-soft-bg: rgba(15, 118, 110, 0.11);
-      --ring: rgba(15, 118, 110, 0.22);
-      --success: #059669;
-      --success-bg: rgba(5, 150, 105, 0.12);
-      --running: #d97706;
-      --running-bg: rgba(217, 119, 6, 0.12);
-      --error: #dc2626;
-      --error-bg: rgba(220, 38, 38, 0.12);
-      --idle: #64748b;
+      --table-row-border: #e4e9f0;
+      --text: #111622;
+      --text-muted: #4b5568;
+      --text-faint: #6b7280;
+      --accent: #1d5bd6;
+      --accent-soft-bg: rgba(29, 91, 214, 0.10);
+      --ring: rgba(29, 91, 214, 0.22);
+      --success: #15803d;
+      --success-bg: rgba(21, 128, 61, 0.10);
+      --running: #b45309;
+      --running-bg: rgba(180, 83, 9, 0.10);
+      --error: #b91c1c;
+      --error-bg: rgba(185, 28, 28, 0.10);
+      --idle: #6b7280;
       --idle-bg: rgba(100, 116, 139, 0.12);
-      --code-bg: #f8fafc;
-      --code-border: #e2e8f0;
+      --code-bg: #f4f6f9;
+      --code-border: #d4dbe6;
       --code-text: #1e293b;
       --spinner-track: rgba(15, 23, 42, 0.15);
-      --spinner-fg: #0f766e;
-      --shadow: 0 10px 28px rgba(15, 23, 42, 0.12);
+      --spinner-fg: #1d5bd6;
+      --shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
     }
     header {
       background: var(--bg-soft);
@@ -188,8 +188,8 @@
     }
   </style>
   <!--NETAI_THEME_START-->
-  <link rel="stylesheet" href="/theme/netai-theme.css">
-  <script src="/theme/netai-theme.js"></script>
+  <link rel="stylesheet" href="/theme/netai-theme.css?v=20261201">
+  <script src="/theme/netai-theme.js?v=20261201"></script>
   <script src="/theme/netai-lang.js"></script>
   <!--NETAI_THEME_END-->
   <style>
@@ -234,10 +234,10 @@
     }
     .side button.tab:hover { background: var(--hover-bg); color: var(--text); }
     .side button.tab.active { background: var(--accent-soft-bg); color: var(--accent); font-weight: 600; }
-    .side button.tab .ic { width: 1.1rem; text-align: center; opacity: .85; }
+    .side button.tab .ic { width: 1rem; height: 1rem; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; opacity: .85; }
     .side button.tab .count {
-      margin-left: auto; font-size: .7rem; background: var(--card);
-      border: 1px solid var(--card-border); border-radius: 999px; padding: 0 .45rem;
+      margin-left: auto; font-size: .7rem; font-family: var(--font-mono); font-variant-numeric: tabular-nums;
+      background: var(--card); border: 1px solid var(--card-border); border-radius: 999px; padding: 0 .45rem;
       color: var(--text-muted);
     }
     .side .foot { margin-top: auto; padding: .8rem .6rem 0; font-size: .72rem; color: var(--text-faint); border-top: 1px solid var(--card-border); }
@@ -268,7 +268,7 @@
 
     .stat { background: var(--input-bg); border: 1px solid var(--card-border); border-radius: var(--radius); padding: .8rem .9rem; }
     .stat .k { font-size: .72rem; color: var(--text-faint); text-transform: uppercase; letter-spacing: .06em; }
-    .stat .v { font-size: 1.45rem; font-weight: 700; margin-top: .15rem; word-break: break-all; }
+    .stat .v { font-size: 1.45rem; font-weight: 700; margin-top: .15rem; word-break: break-all; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
     .stat .s { font-size: .74rem; color: var(--text-muted); margin-top: .15rem; word-break: break-all; }
 
     /* --- tables -------------------------------------------------------- */
@@ -281,7 +281,7 @@
     }
     td { padding: .55rem .5rem; border-bottom: 1px solid var(--table-row-border); vertical-align: top; }
     tbody tr:hover { background: var(--row-hover-bg); }
-    td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    td.num { text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
     .nowrap { white-space: nowrap; }
     /* URLs and node ids are the longest strings in every table; break them
        inside the cell so one long endpoint cannot force a page-wide horizontal
@@ -418,13 +418,12 @@
     /* --- HUD Topology View --------------------------------------------- */
     #hud-canvas-wrap {
       position: relative; width: 100%; border-radius: var(--radius-lg);
-      background: radial-gradient(circle at 45% 50%, rgba(18, 24, 38, 0.95) 0%, rgba(10, 14, 23, 0.98) 100%);
+      background: var(--bg-inset, #0c0f14);
       border: 1px solid var(--card-border); overflow: hidden;
-      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35); margin-bottom: 1rem;
+      margin-bottom: 1rem;
     }
     :root[data-theme='light'] #hud-canvas-wrap {
-      background: radial-gradient(circle at 45% 50%, #ffffff 0%, #f1f5f9 100%);
-      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08);
+      background: var(--bg-inset, #eef1f5);
     }
     #cascade-hud-canvas { display: block; width: 100%; height: auto; cursor: grab; user-select: none; }
     #cascade-hud-canvas:active { cursor: grabbing; }
@@ -462,18 +461,16 @@
       padding: .75rem .9rem; display: flex; flex-direction: column; gap: .3rem;
     }
     .hud-card .hk { font-size: .7rem; text-transform: uppercase; letter-spacing: .05em; color: var(--text-faint); font-weight: 600; }
-    .hud-card .hv { font-size: 1.15rem; font-weight: 700; color: var(--text); }
+    .hud-card .hv { font-size: 1.15rem; font-weight: 700; color: var(--text); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
     .hud-card .hs { font-size: .74rem; color: var(--text-muted); }
     .hud-live-tag {
       display: inline-flex; align-items: center; gap: .35rem; font-size: .75rem;
-      padding: .2rem .5rem; border-radius: 999px; background: rgba(16, 185, 129, 0.15);
+      padding: .2rem .5rem; border-radius: 999px; background: var(--status-ok-bg, rgba(63, 185, 80, 0.14));
       color: var(--success); font-weight: 600;
     }
     .hud-live-tag::before {
       content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--success);
-      box-shadow: 0 0 6px var(--success); animation: pulse 1.5s infinite;
     }
-    @keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .4; transform: scale(.8); } }
 
     @media (max-width: 900px) {
       .shell { grid-template-columns: 1fr; }
@@ -488,10 +485,10 @@
   <header>
     <div class="bar">
       <a class="netai-brandmark" id="hdr-brand-link" href="/menu/" title="Main menu">
-        <!--NETAI_LOGO_START--><img src="/theme/NETAI_LOGO_Gold_Black_big.png" alt="NetAI logo"><!--NETAI_LOGO_END-->
+        <!--NETAI_LOGO_START--><img src="/theme/netai-mark.png" alt="NetAI logo"><!--NETAI_LOGO_END-->
         <svg class="cascade-logo" viewBox="0 0 36 36" fill="none" aria-hidden="true">
-          <rect x="2" y="2" width="32" height="32" rx="9" fill="#0f172a" stroke="#2dd4bf" stroke-width="2"/>
-          <path d="M10 13h10l-3 5h9l-9 9 2.5-6H10l3-8z" fill="#2dd4bf"/>
+          <rect x="2" y="2" width="32" height="32" rx="9" fill="#0f172a" stroke="#4f8ff7" stroke-width="2"/>
+          <path d="M10 13h10l-3 5h9l-9 9 2.5-6H10l3-8z" fill="#4f8ff7"/>
         </svg>
         <span class="wordmark"><strong data-i18n="menu.cascade">Cascade LLM</strong><span id="hdr-subtitle" data-i18n="menu.subtitle">On-premise AI for your business</span></span>
       </a>
@@ -509,19 +506,19 @@
   <div class="shell">
     <nav class="side" aria-label="Sections">
       <div class="grp" data-i18n="cascade.nav.operate">Operate</div>
-      <button class="tab active" data-view="overview"><span class="ic">◈</span><span data-i18n="cascade.nav.overview">Overview</span></button>
-      <button class="tab" data-view="hud"><span class="ic">⚡</span><span data-i18n="cascade.nav.hud">HUD Topology</span></button>
-      <button class="tab" data-view="backends"><span class="ic">▤</span><span data-i18n="cascade.nav.backends">Backends</span><span class="count" id="cnt-backends">–</span></button>
-      <button class="tab" data-view="engine"><span class="ic">⚙</span><span data-i18n="cascade.nav.engine">Local engine</span></button>
-      <button class="tab" data-view="fleet"><span class="ic">▣</span><span data-i18n="cascade.nav.fleet">GPU fleet</span><span class="count" id="cnt-fleet">–</span></button>
+      <button class="tab active" data-view="overview"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg></span><span data-i18n="cascade.nav.overview">Overview</span></button>
+      <button class="tab" data-view="hud"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="2.5"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="18" r="2"/><path d="M6.7 7.4L10 10.4M17.3 7.4L14 10.4M6.7 16.6L10 13.6M17.3 16.6L14 13.6"/></svg></span><span data-i18n="cascade.nav.hud">HUD Topology</span></button>
+      <button class="tab" data-view="backends"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><circle cx="7" cy="7" r=".8"/><circle cx="7" cy="17" r=".8"/></svg></span><span data-i18n="cascade.nav.backends">Backends</span><span class="count" id="cnt-backends">–</span></button>
+      <button class="tab" data-view="engine"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span><span data-i18n="cascade.nav.engine">Local engine</span></button>
+      <button class="tab" data-view="fleet"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1.5"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/></svg></span><span data-i18n="cascade.nav.fleet">GPU fleet</span><span class="count" id="cnt-fleet">–</span></button>
       <div class="grp" data-i18n="cascade.nav.supply">Supply</div>
-      <button class="tab" data-view="providers"><span class="ic">◈</span><span data-i18n="cascade.nav.providers">Providers</span><span class="count" id="cnt-providers">–</span></button>
-      <button class="tab" data-view="models"><span class="ic">◇</span><span data-i18n="cascade.nav.models">Models</span><span class="count" id="cnt-models">–</span></button>
+      <button class="tab" data-view="providers"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg></span><span data-i18n="cascade.nav.providers">Providers</span><span class="count" id="cnt-providers">–</span></button>
+      <button class="tab" data-view="models"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 21 7 21 17 12 22 3 17 3 7"/><path d="M3 7l9 5 9-5M12 12v10"/></svg></span><span data-i18n="cascade.nav.models">Models</span><span class="count" id="cnt-models">–</span></button>
       <div class="grp" data-i18n="cascade.nav.connect">Connect</div>
-      <button class="tab" data-view="access"><span class="ic">↗</span><span data-i18n="cascade.nav.access">External access</span></button>
+      <button class="tab" data-view="access"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg></span><span data-i18n="cascade.nav.access">External access</span></button>
       <div class="grp" data-i18n="cascade.nav.configure">Configure</div>
-      <button class="tab" data-view="routing"><span class="ic">⇄</span><span data-i18n="cascade.nav.routing">Routing</span></button>
-      <button class="tab" data-view="diagnostics"><span class="ic">⚑</span><span data-i18n="cascade.nav.diagnostics">Diagnostics</span></button>
+      <button class="tab" data-view="routing"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg></span><span data-i18n="cascade.nav.routing">Routing</span></button>
+      <button class="tab" data-view="diagnostics"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></span><span data-i18n="cascade.nav.diagnostics">Diagnostics</span></button>
       <div class="foot">
         <div id="foot-uptime">uptime –</div>
         <div id="foot-admin"></div>
@@ -631,13 +628,13 @@
             </select>
           </label>
           <input type="text" id="hud-sim-prompt" value="Say only ping" placeholder="Prompt (e.g. Say only ping)" style="width:140px;padding:.2rem .45rem;font-size:.78rem">
-          <button class="btn primary sm" id="hud-btn-trigger">⚡ Send Ping</button>
+          <button class="btn primary sm" id="hud-btn-trigger" style="display:inline-flex;align-items:center;gap:.3rem"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"/></svg> Send Ping</button>
           <span class="row small muted" style="gap:.2rem;margin-left:.2rem">
             <button class="btn sm" id="hud-btn-zoom-in" title="Zoom in" style="padding:.2rem .45rem;font-weight:bold">+</button>
             <span id="hud-zoom-val" style="min-width:38px;text-align:center;font-family:var(--font-mono);font-size:.76rem">100%</span>
             <button class="btn sm" id="hud-btn-zoom-out" title="Zoom out" style="padding:.2rem .45rem;font-weight:bold">−</button>
           </span>
-          <button class="btn sm" id="hud-btn-recenter" title="Reset layout, zoom &amp; position">⊙ Reset</button>
+          <button class="btn sm" id="hud-btn-recenter" title="Reset layout, zoom &amp; position" style="display:inline-flex;align-items:center;gap:.3rem"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg> Reset</button>
         </div>
 
         <div id="hud-live-output" hidden>
@@ -645,7 +642,7 @@
           <span class="row" style="gap:.6rem;margin-left:auto">
             <span id="hud-live-audio"></span>
             <span id="hud-live-meta" class="faint"></span>
-            <button class="btn sm" id="hud-live-close" title="Close" style="padding:.1rem .4rem;line-height:1.1">✕</button>
+            <button class="btn sm" id="hud-live-close" title="Close" style="padding:.2rem .35rem;display:inline-flex;align-items:center"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
           </span>
         </div>
 
@@ -787,8 +784,151 @@
       <!-- ============================ LOCAL ENGINE ========================= -->
       <section class="view" id="view-engine">
         <h1 data-i18n="cascade.engine.title">Local engine</h1>
-        <p class="sub" data-i18n="cascade.engine.sub">Live host inference engine telemetry (OVMS / vLLM / llama.cpp), local model slot selector, and backend configuration.</p>
+        <p class="sub" data-i18n="cascade.engine.sub">Launch local GGUF or Hugging Face models via llama.cpp across NVIDIA, AMD, Intel, and Apple Silicon — or inspect the host inference engine.</p>
 
+        <div id="eng-local-wrap">
+          <div class="panel" id="le-hw-panel">
+            <h2>
+              <span>Hardware &amp; llama.cpp runtime</span>
+              <span class="spacer"></span>
+              <span class="badge idle" id="le-bin-badge">Checking…</span>
+              <button class="btn sm" id="le-hw-refresh">Refresh hardware</button>
+            </h2>
+            <div id="le-hw-info"><div class="state loading">Detecting CPU, RAM, and GPUs…</div></div>
+            <div class="f-row" style="margin-top:.8rem;align-items:end">
+              <label class="f" style="margin-bottom:0">
+                <span>Backend target</span>
+                <select id="le-backend">
+                  <option value="auto">Auto (recommended)</option>
+                  <option value="vulkan">Vulkan (NVIDIA / AMD / Intel)</option>
+                  <option value="cuda">CUDA (NVIDIA CC 7.5+)</option>
+                  <option value="metal">Metal (Apple Silicon)</option>
+                  <option value="rocm">ROCm (AMD)</option>
+                  <option value="sycl">SYCL (Intel)</option>
+                  <option value="cpu">CPU only</option>
+                </select>
+              </label>
+              <div class="btn-row" style="padding-bottom:.05rem">
+                <button class="btn primary" id="le-install-btn">Install / update llama.cpp</button>
+                <span class="small muted" id="le-install-status"></span>
+              </div>
+            </div>
+            <details class="form" style="margin-top:.85rem">
+              <summary>Model folders &amp; Hugging Face token</summary>
+              <div class="small muted" id="le-dirs-list" style="margin-bottom:.65rem"></div>
+              <div class="f-row">
+                <label class="f">
+                  <span>Add local GGUF folder</span>
+                  <input type="text" id="le-extra-dir" placeholder="/path/to/models/gguf" autocomplete="off">
+                </label>
+                <label class="f">
+                  <span>Hugging Face token (optional, gated models)</span>
+                  <input type="password" id="le-hf-token" placeholder="hf_…" autocomplete="off">
+                </label>
+              </div>
+              <div class="btn-row">
+                <button class="btn sm primary" id="le-save-dirs-btn">Save folders &amp; token</button>
+                <span class="small faint" id="le-hf-tok-status"></span>
+              </div>
+            </details>
+          </div>
+
+          <div class="grid2">
+            <div class="panel" id="le-select-panel">
+              <h2>
+                <span>Quick launch (select box)</span>
+                <span class="spacer"></span>
+                <button class="btn sm" id="le-catalog-reload">Rescan GGUFs</button>
+              </h2>
+              <div class="f-row">
+                <label class="f">
+                  <span>Router role</span>
+                  <select id="le-role">
+                    <option value="main">main</option>
+                    <option value="auxiliary">auxiliary</option>
+                    <option value="ocr">ocr</option>
+                    <option value="embeddings">embeddings</option>
+                    <option value="rerank">rerank</option>
+                    <option value="extraction">extraction</option>
+                    <option value="rag_worker">rag_worker</option>
+                  </select>
+                </label>
+                <label class="f">
+                  <span>Context tokens</span>
+                  <input type="number" id="le-ctx" min="512" max="262144" step="512" value="4096">
+                </label>
+              </div>
+              <label class="f">
+                <span>Model (local GGUF or curated HF preset)</span>
+                <select id="le-model-select"></select>
+                <span class="h" id="le-selected-meta">Select a model to inspect size &amp; VRAM fit.</span>
+              </label>
+              <div class="f-row">
+                <label class="f">
+                  <span>GPU layers (-ngl)</span>
+                  <input type="number" id="le-ngl" min="-1" max="999" placeholder="99 (auto)">
+                </label>
+                <label class="f">
+                  <span>Model alias override</span>
+                  <input type="text" id="le-alias" placeholder="optional display/API name" autocomplete="off">
+                </label>
+              </div>
+              <div class="btn-row" style="margin-bottom:.75rem;font-size:.82rem">
+                <label class="row" style="gap:.35rem;cursor:pointer" id="le-mmproj-wrap">
+                  <input type="checkbox" id="le-mmproj" checked>
+                  <span>Attach sibling vision mmproj</span>
+                </label>
+                <label class="row" style="gap:.35rem;cursor:pointer">
+                  <input type="checkbox" id="le-replace-role" checked>
+                  <span>Replace active slot on same role</span>
+                </label>
+                <label class="row" style="gap:.35rem;cursor:pointer">
+                  <input type="checkbox" id="le-evict-vram">
+                  <span>Auto-evict oldest slot if low VRAM</span>
+                </label>
+              </div>
+              <div class="btn-row">
+                <button class="btn primary" id="le-launch-btn">Launch model</button>
+                <span class="small muted" id="le-launch-msg"></span>
+              </div>
+            </div>
+
+            <div class="panel" id="le-hf-panel">
+              <h2>
+                <span>Hugging Face GGUF search</span>
+                <span class="spacer"></span>
+                <span class="hint">Click a repo to pick quant &amp; launch</span>
+              </h2>
+              <div class="f-row" style="grid-template-columns:1fr 125px auto;align-items:end;margin-bottom:.75rem">
+                <label class="f" style="margin-bottom:0">
+                  <span>Search GGUF repos</span>
+                  <input type="text" id="le-hf-q" placeholder="Qwen3, LFM2.5, Llama-3.2, Gemma…" autocomplete="off">
+                </label>
+                <label class="f" style="margin-bottom:0">
+                  <span>Sort</span>
+                  <select id="le-hf-sort">
+                    <option value="downloads">Downloads</option>
+                    <option value="likes">Likes</option>
+                    <option value="lastModified">Recent</option>
+                  </select>
+                </label>
+                <button class="btn primary" id="le-hf-btn">Search</button>
+              </div>
+              <div id="le-hf-results"><div class="state">Type a model name or click Search to browse top GGUF repos.</div></div>
+            </div>
+          </div>
+
+          <div class="panel" id="le-slots-panel">
+            <h2>
+              <span>Managed local model slots</span>
+              <span class="spacer"></span>
+              <button class="btn sm" id="le-slots-refresh">Refresh</button>
+            </h2>
+            <div id="le-slots"><div class="state loading">Loading local slots…</div></div>
+          </div>
+        </div>
+
+        <div id="eng-host-wrap">
         <div class="panel">
           <h2>
             <span data-i18n="cascade.engine.telemetry">Host engine &amp; loaded models</span>
@@ -847,6 +987,7 @@
           <div class="btn-row" style="margin-top:.8rem">
             <button class="btn primary" id="eng-set-save" style="display:none" data-i18n="registry.modelselection.settings.save">Save Settings</button>
           </div>
+        </div>
         </div>
       </section>
 
@@ -1178,8 +1319,8 @@
     <div class="auth-card">
       <div class="auth-head">
         <svg width="36" height="36" viewBox="0 0 36 36" fill="none" aria-hidden="true">
-          <rect x="2" y="2" width="32" height="32" rx="9" fill="#0f172a" stroke="#2dd4bf" stroke-width="2"/>
-          <path d="M10 13h10l-3 5h9l-9 9 2.5-6H10l3-8z" fill="#2dd4bf"/>
+          <rect x="2" y="2" width="32" height="32" rx="9" fill="#0f172a" stroke="#4f8ff7" stroke-width="2"/>
+          <path d="M10 13h10l-3 5h9l-9 9 2.5-6H10l3-8z" fill="#4f8ff7"/>
         </svg>
         <div>
           <h1>Cascade LLM Admin</h1>
@@ -1398,6 +1539,7 @@ const isAdminAuthConfigured = () => Boolean(
 );
 const hasProvisioner = () => cache.overview?.provisioner?.configured ?? !authState.standalone;
 const hasHostEngine = () => cache.overview?.host_engine?.configured ?? !authState.standalone;
+const hasLocalEngine = () => cache.overview?.local_engine?.available !== false;
 
 function safeHttpUrl(raw) {
   if (typeof raw !== "string") return null;
@@ -1500,6 +1642,7 @@ function openAuthGate(errMessage) {
   stopPolling();
   stopHudPolling();
   if (engineTimer) { clearInterval(engineTimer); engineTimer = null; }
+  if (localEngineTimer) { clearInterval(localEngineTimer); localEngineTimer = null; }
   clearSensitiveState();
   const gate = $("#auth-gate");
   if (!gate) return;
@@ -1536,12 +1679,17 @@ function applyOverviewVisibility(d) {
   if (!d) return;
   applyStandaloneChrome(!!d.standalone);
   updateStandaloneAuthBanner(d);
-  const showEngine = d.host_engine?.configured !== false;
+  const showHostEngine = d.host_engine?.configured === true;
+  const showLocalEngine = d.local_engine?.available !== false;
+  const showEngine = showHostEngine || showLocalEngine;
   const showFleet = d.provisioner?.configured !== false;
   const engTab = $('.side button.tab[data-view="engine"]');
   const flTab = $('.side button.tab[data-view="fleet"]');
   if (engTab) engTab.style.display = showEngine ? "" : "none";
   if (flTab) flTab.style.display = showFleet ? "" : "none";
+  const hostWrap = $("#eng-host-wrap"), localWrap = $("#eng-local-wrap");
+  if (hostWrap) hostWrap.style.display = showHostEngine ? "" : "none";
+  if (localWrap) localWrap.style.display = showLocalEngine ? "" : "none";
   const raPanel = $("#ra-panel"), flProv = $("#fl-prov-panel"), dxBind = $("#dx-bindings-panel");
   if (raPanel) raPanel.style.display = (showFleet && !d.standalone) ? "" : "none";
   if (flProv) flProv.style.display = (showFleet && !d.standalone) ? "" : "none";
@@ -2821,7 +2969,7 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
       }
       if (statusEl) {
         clear(statusEl).append(
-          el("strong", { style: { color: "var(--success)" }, text: "🔊 200 OK" }),
+          el("strong", { style: { color: "var(--success)" }, text: "200 OK" }),
           " · Route: ",
           el("span", { style: { color: "var(--accent)", fontWeight: "600" }, text: actualRoute }),
           " · ",
@@ -2864,7 +3012,7 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
 
       if (statusEl) {
         clear(statusEl).append(
-          el("strong", { style: { color: "var(--success)" }, text: "🟢 200 OK" }),
+          el("strong", { style: { color: "var(--success)" }, text: "200 OK" }),
           " · Route: ",
           el("span", { style: { color: "var(--accent)", fontWeight: "600" }, text: actualRoute }),
           " · ",
@@ -2881,7 +3029,7 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
       const errDetail = extractError(json, text) || `HTTP ${resp.status}`;
       if (statusEl) {
         clear(statusEl).append(
-          el("strong", { style: { color: "var(--error)" }, text: `🔴 HTTP ${resp.status}` }),
+          el("strong", { style: { color: "var(--error)" }, text: `HTTP ${resp.status}` }),
           ` (${latencyMs} ms): `,
           el("code", { text: String(errDetail) }),
         );
@@ -2895,7 +3043,7 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
     const msg = err && err.name === "AbortError" ? `timed out after ${HUD_PING_TIMEOUT_MS} ms` : (err?.message || String(err));
     if (statusEl) {
       clear(statusEl).append(
-        el("strong", { style: { color: "var(--error)" }, text: "🔴 Network error" }),
+        el("strong", { style: { color: "var(--error)" }, text: "Network error" }),
         ` (${latencyMs} ms): `,
         el("code", { text: msg }),
       );
@@ -2980,7 +3128,7 @@ function drawHudCanvas() {
   const h = canvas.height / dpr;
   const isLight = document.documentElement.getAttribute("data-theme") === "light";
   const theme = {
-    accent: cssVar("--accent", isLight ? "#0f766e" : "#2dd4bf"),
+    accent: cssVar("--accent", isLight ? "#1d5bd6" : "#4f8ff7"),
     fontSans: cssVar("--font-sans", "sans-serif"),
     fontMono: cssVar("--font-mono", "monospace"),
   };
@@ -3395,8 +3543,13 @@ function renderHudCenterCore(ctx, isLight, theme) {
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
 
-  ctx.font = "16px sans-serif";
-  ctx.fillText("⚡", c.x, c.y - 16);
+  ctx.beginPath();
+  ctx.arc(c.x, c.y - 16, 4.5, 0, Math.PI * 2);
+  ctx.fillStyle = theme.accent;
+  ctx.fill();
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
 
   ctx.font = `bold 11.5px ${theme.fontSans}`;
   ctx.fillStyle = "#ffffff";
@@ -4354,19 +4507,537 @@ async function saveEngineSettings() {
   finally { btn.disabled = false; }
 }
 
+let localEngineTimer = null;
+let localEngineActiveWork = false;
+let leCatalogItems = {};
+let leRoleManual = false;
+let leCatalogLoaded = false;
+
+function fitBadge(fit) {
+  if (fit === "fits") return badge("Fits VRAM ✓", "ok");
+  if (fit === "partial") return badge("Partial offload ⚠", "warn");
+  return badge("Too large ✗", "err");
+}
+
+function fitShortTag(fit) {
+  if (fit === "fits") return "Fits ✓";
+  if (fit === "partial") return "Partial ⚠";
+  return "Too large ✗";
+}
+
+function leRoleOptions(selectedRole) {
+  const roles = (cache.roleCatalog && cache.roleCatalog.length)
+    ? cache.roleCatalog.map((r) => r.role)
+    : ["main", "auxiliary", "ocr", "embeddings", "rerank", "extraction", "rag_worker", "image", "transcription", "speech"];
+  return roles.map((r) => el("option", { text: r, attrs: { value: r, selected: r === selectedRole } }));
+}
+
+function renderLocalHardware(status) {
+  const hw = status && status.hardware;
+  const bin = status && status.llama_server;
+  const inst = status && status.install;
+  const hwHost = $("#le-hw-info");
+  const binBadge = $("#le-bin-badge");
+  const instEl = $("#le-install-status");
+  const instBtn = $("#le-install-btn");
+  if (!hw || !hwHost) return;
+
+  const gpuText = (hw.gpus && hw.gpus.length)
+    ? hw.gpus.map((g) => {
+        const parts = [g.name];
+        if (g.vram_mb) parts.push((g.vram_mb / 1024).toFixed(1) + " GB VRAM");
+        if (g.compute_cap != null) parts.push("CC " + Number(g.compute_cap).toFixed(1));
+        if (g.unified_memory) parts.push("unified");
+        return parts.join(" · ");
+      }).join("; ")
+    : "None detected (CPU)";
+
+  clear(hwHost).append(el("dl", { class: "kv" }, [
+    el("dt", { text: "Platform" }), el("dd", { class: "small", text: `${hw.os}/${hw.arch} · ${hw.cpu_cores} cores · ${(hw.ram_mb / 1024).toFixed(1)} GB RAM` }),
+    hw.cpu_brand ? el("dt", { text: "CPU" }) : null,
+    hw.cpu_brand ? el("dd", { class: "small", text: hw.cpu_brand }) : null,
+    el("dt", { text: "GPU(s)" }), el("dd", { class: "small", text: gpuText }),
+    el("dt", { text: "Recommended" }), el("dd", { class: "row" }, [
+      badge(hw.recommended_backend || "cpu", "info"),
+      el("span", { class: "small muted", text: hw.backend_reason || "" }),
+    ]),
+  ]));
+
+  if (binBadge) {
+    if (bin && bin.path) {
+      binBadge.textContent = "llama-server ready (" + (bin.version || bin.source) + ")";
+      binBadge.className = "badge ok";
+      binBadge.title = bin.path;
+    } else {
+      binBadge.textContent = "llama-server missing";
+      binBadge.className = "badge err";
+      binBadge.title = "Click Install / update llama.cpp";
+    }
+  }
+
+  let installing = false;
+  if (inst && instEl) {
+    if (inst.state === "fetching_release") {
+      installing = true;
+      instEl.textContent = "Fetching latest ggml-org/llama.cpp release…";
+    } else if (inst.state === "downloading") {
+      installing = true;
+      const pct = inst.total_bytes ? Math.round((inst.downloaded_bytes / inst.total_bytes) * 100) + "%" : engineBytes(inst.downloaded_bytes);
+      instEl.textContent = `Downloading ${inst.asset} (${pct})…`;
+    } else if (inst.state === "extracting") {
+      installing = true;
+      instEl.textContent = `Extracting ${inst.asset}…`;
+    } else if (inst.state === "ready") {
+      instEl.textContent = `Installed ${inst.tag} (${inst.path})`;
+    } else if (inst.state === "failed") {
+      instEl.textContent = "Install failed: " + (inst.error || "unknown error");
+    } else {
+      instEl.textContent = bin ? `Active binary: ${bin.path}` : "Click Install to fetch the matching prebuilt binary.";
+    }
+  }
+  if (instBtn) instBtn.disabled = installing;
+
+  const ctxInp = $("#le-ctx");
+  if (ctxInp && !dirtyPanels.has(panelOf(ctxInp)) && hw.default_ctx_size && !leCatalogLoaded) {
+    ctxInp.value = String(hw.default_ctx_size);
+  }
+
+  const dirsList = $("#le-dirs-list");
+  if (dirsList) {
+    const dirs = Array.isArray(status.model_dirs) ? status.model_dirs : [];
+    dirsList.textContent = dirs.length
+      ? "Scanning: " + dirs.join(" · ")
+      : "No existing local GGUF folders found yet — add a folder below or search Hugging Face.";
+  }
+  const tokStat = $("#le-hf-tok-status");
+  if (tokStat) {
+    tokStat.textContent = status.hf_token_set ? "HF token: configured (masked)" : "HF token: not set";
+  }
+  return installing;
+}
+
+function updateSelectedModelMeta() {
+  const sel = $("#le-model-select");
+  const meta = $("#le-selected-meta");
+  const mmWrap = $("#le-mmproj-wrap");
+  const mmCb = $("#le-mmproj");
+  if (!sel || !meta) return;
+  const item = leCatalogItems[sel.value];
+  if (!item) {
+    meta.textContent = "Select a model to inspect size & VRAM fit.";
+    if (mmWrap) mmWrap.style.display = "none";
+    return;
+  }
+  const v = item.vram;
+  const vramStr = v ? `${v.total_mb} MB est. VRAM (${v.weights_mb} weights + ${v.kv_cache_mb} KV${v.mmproj_mb ? " + " + v.mmproj_mb + " mmproj" : ""}) · ${fitShortTag(v.fit)}` : "";
+  if (item._kind === "local") {
+    meta.textContent = `${item.relative_path} · ${engineBytes(item.size_bytes)}${item.shard_count > 1 ? ` (${item.shard_count} shards)` : ""} · ${vramStr}`;
+    if (mmWrap && mmCb) {
+      mmWrap.style.display = item.mmproj_path ? "" : "none";
+      mmCb.disabled = !item.mmproj_path;
+    }
+    if (!leRoleManual && item.suggested_role) $("#le-role").value = item.suggested_role;
+  } else {
+    meta.textContent = `${item.hf_repo}:${item.quant} · ${item.description} · ${vramStr}`;
+    if (mmWrap) mmWrap.style.display = "none";
+    if (!leRoleManual && item.role) $("#le-role").value = item.role;
+  }
+}
+
+async function loadLocalEngineStatus() {
+  const status = await api("/web/api/local-engine/status", { timeout: 15000 });
+  cache.localEngineStatus = status;
+  return renderLocalHardware(status);
+}
+
+async function loadLocalCatalog({ force = false } = {}) {
+  const sel = $("#le-model-select");
+  if (!force && leCatalogLoaded && sel && sel.options.length > 0 && panelOf(sel) && dirtyPanels.has(panelOf(sel))) {
+    return;
+  }
+  const data = await api("/web/api/local-engine/catalog", { timeout: 15000 });
+  leCatalogLoaded = true;
+  if (Array.isArray(data.roles) && data.roles.length) {
+    cache.roleCatalog = data.roles;
+    const roleSel = $("#le-role");
+    if (roleSel && (!panelOf(roleSel) || !dirtyPanels.has(panelOf(roleSel)))) {
+      const prevRole = roleSel.value || "main";
+      roleSel.replaceChildren(...leRoleOptions(prevRole));
+    }
+  }
+  if (!sel) return;
+  const prevVal = sel.value;
+  leCatalogItems = {};
+  sel.replaceChildren();
+
+  const locals = Array.isArray(data.local_models) ? data.local_models : [];
+  if (locals.length) {
+    const grp = el("optgroup", { attrs: { label: `Local GGUF files (${locals.length})` } });
+    locals.forEach((m) => {
+      const key = "local:" + m.path;
+      leCatalogItems[key] = { ...m, _kind: "local" };
+      const tags = [engineBytes(m.size_bytes), m.quant || "", m.mmproj_path ? "vision" : "", fitShortTag(m.vram?.fit)].filter(Boolean).join(" · ");
+      grp.append(el("option", { text: `${m.name} (${tags})`, attrs: { value: key, selected: prevVal === key } }));
+    });
+    sel.append(grp);
+  }
+
+  const curated = Array.isArray(data.curated) ? data.curated : [];
+  if (curated.length) {
+    const grp = el("optgroup", { attrs: { label: `Curated starter models (Hugging Face)` } });
+    curated.forEach((m) => {
+      const key = "hf:" + m.hf_repo + ":" + m.quant;
+      leCatalogItems[key] = { ...m, _kind: "curated" };
+      const tags = [m.role, engineBytes(m.approx_size_bytes), fitShortTag(m.vram?.fit)].filter(Boolean).join(" · ");
+      grp.append(el("option", { text: `${m.label} (${tags})`, attrs: { value: key, selected: prevVal === key } }));
+    });
+    sel.append(grp);
+  }
+
+  if (!sel.options.length) {
+    sel.append(el("option", { text: "— no models available —", attrs: { value: "", disabled: true, selected: true } }));
+  }
+  updateSelectedModelMeta();
+}
+
+function slotStatusKind(status) {
+  if (status === "ready") return "ok";
+  if (status === "starting" || status === "downloading" || status === "loading") return "warn";
+  if (status === "failed") return "err";
+  return "idle";
+}
+
+async function loadLocalSlots() {
+  const host = $("#le-slots");
+  if (!host) return false;
+  const data = await api("/web/api/local-engine/instances", { timeout: 10000 });
+  const list = Array.isArray(data.instances) ? data.instances : [];
+  let activeWork = false;
+  if (!list.length) {
+    emptyState(host, "No managed local models launched yet.", "Pick a local GGUF or search Hugging Face above to launch one.");
+    return false;
+  }
+  const tbl = el("table", {}, [el("thead", {}, [el("tr", {}, [
+    el("th", { text: "Role" }),
+    el("th", { text: "Model" }),
+    el("th", { text: "Status" }),
+    el("th", { text: "Endpoint" }),
+    el("th", { text: "Config" }),
+    el("th", { text: "Actions" }),
+  ])])]);
+  const tb = el("tbody");
+  list.forEach((s) => {
+    if (["starting", "downloading", "loading"].includes(s.status)) activeWork = true;
+    const isLive = ["starting", "downloading", "loading", "ready"].includes(s.status);
+    const statusCell = el("td", {}, [
+      badge(s.status, slotStatusKind(s.status)),
+      s.error
+        ? el("div", { class: "small", style: { color: "var(--error)", marginTop: ".2rem" }, text: s.error })
+        : (s.progress_hint ? el("div", { class: "small faint", style: { marginTop: ".2rem" }, text: s.progress_hint }) : null),
+    ]);
+    const acts = el("td", { class: "btn-row nowrap" }, [
+      el("button", { class: "btn sm", text: "Logs", on: { click: () => openLocalSlotLogs(s.id, s.display_name) } }),
+      isLive
+        ? el("button", { class: "btn sm danger", text: "Stop", on: { click: () => stopLocalSlot(s.id) } })
+        : el("button", { class: "btn sm", text: "Remove", on: { click: () => deleteLocalSlot(s.id) } }),
+    ]);
+    tb.append(el("tr", {}, [
+      el("td", {}, [badge(s.role, "info")]),
+      el("td", {}, [
+        el("strong", { class: "small", text: s.display_name }),
+        el("div", { class: "small faint mono", text: `${s.source_kind}: ${s.source_ref}` }),
+      ]),
+      statusCell,
+      el("td", { class: "small mono", text: s.endpoint_url }),
+      el("td", { class: "small muted", text: `${s.backend} · ctx ${s.ctx_size} · ngl ${s.gpu_layers}${s.mmproj_attached ? " · vision" : ""}${s.estimated_vram_mb ? " · ~" + s.estimated_vram_mb + " MB" : ""}` }),
+      acts,
+    ]));
+  });
+  tbl.append(tb);
+  clear(host).append(el("div", { class: "tw" }, [tbl]));
+  return activeWork;
+}
+
+async function openLocalSlotLogs(id, name) {
+  try {
+    const r = await api(`/web/api/local-engine/instances/${encodeURIComponent(id)}/logs`, { timeout: 10000 });
+    const lines = Array.isArray(r.lines) ? r.lines : [];
+    showModal(`Logs: ${name} (${id})`, lines.length ? lines.join("\n") : "(no output captured yet)");
+  } catch (e) { toast("Could not load logs: " + e.message, "err"); }
+}
+
+async function stopLocalSlot(id) {
+  try {
+    await api(`/web/api/local-engine/instances/${encodeURIComponent(id)}/stop`, { method: "POST" });
+    toast(`Stopped ${id}.`);
+    cache.upstreams = null;
+    await loadLocalSlots();
+    armLocalEnginePolling();
+  } catch (e) { toast("Stop failed: " + e.message, "err"); }
+}
+
+async function deleteLocalSlot(id) {
+  try {
+    await api(`/web/api/local-engine/instances/${encodeURIComponent(id)}`, { method: "DELETE" });
+    toast(`Removed ${id}.`);
+    await loadLocalSlots();
+  } catch (e) { toast("Remove failed: " + e.message, "err"); }
+}
+
+async function launchLocalPayload(payload, statusTarget) {
+  if (statusTarget) statusTarget.textContent = "Launching llama-server…";
+  try {
+    const r = await api("/web/api/local-engine/launch", { method: "POST", body: payload, timeout: 30000 });
+    const inst = r && r.instance;
+    toast(`Started ${inst ? inst.display_name : payload.role} on :${inst ? inst.port : "?"}. Waiting for /health…`);
+    if (statusTarget) statusTarget.textContent = inst ? `Starting on port ${inst.port}…` : "Starting…";
+    leRoleManual = false;
+    clearDirty($("#le-select-panel"));
+    cache.upstreams = null;
+    await loadLocalSlots();
+    armLocalEnginePolling();
+  } catch (e) {
+    if (statusTarget) statusTarget.textContent = e.message;
+    toast("Launch failed: " + e.message, "err", 7000);
+  }
+}
+
+async function searchHfModels() {
+  const q = ($("#le-hf-q")?.value || "").trim();
+  const sort = $("#le-hf-sort")?.value || "downloads";
+  const host = $("#le-hf-results");
+  if (!host) return;
+  loading(host, "Searching Hugging Face");
+  try {
+    const data = await api(`/web/api/hf/search?q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}&limit=12`, { timeout: 15000 });
+    const hits = Array.isArray(data.models) ? data.models : [];
+    if (!hits.length) {
+      emptyState(host, "No matching GGUF repositories found.", "Try a broader search like Qwen, Llama, Gemma, or Mistral.");
+      return;
+    }
+    const list = el("div", { style: { display: "flex", flexDirection: "column", gap: ".45rem", maxHeight: "340px", overflowY: "auto" } });
+    hits.forEach((h) => {
+      const detailBox = el("div", { style: { display: "none", marginTop: ".45rem", paddingTop: ".45rem", borderTop: "1px solid var(--table-row-border)" } });
+      const btn = el("button", {
+        class: "btn sm",
+        text: "Quants",
+        on: {
+          click: async () => {
+            if (detailBox.style.display === "block") {
+              detailBox.style.display = "none";
+              return;
+            }
+            detailBox.style.display = "block";
+            await loadHfRepoQuants(h.id, detailBox);
+          },
+        },
+      });
+      const row = el("div", {
+        style: { border: "1px solid var(--card-border)", borderRadius: "var(--radius-sm)", padding: ".45rem .6rem", background: "var(--input-bg)" },
+      }, [
+        el("div", { class: "row", style: { justifyContent: "space-between", alignItems: "center", gap: ".5rem" } }, [
+          el("div", {}, [
+            el("strong", { class: "small mono", text: h.id }),
+            el("div", { class: "small faint", text: `${(h.downloads || 0).toLocaleString()} downloads · ${(h.likes || 0).toLocaleString()} likes` }),
+          ]),
+          btn,
+        ]),
+        detailBox,
+      ]);
+      list.append(row);
+    });
+    clear(host).append(list);
+  } catch (e) {
+    errorState(host, e);
+  }
+}
+
+async function loadHfRepoQuants(repoId, host) {
+  const parts = repoId.split("/");
+  if (parts.length !== 2) {
+    host.replaceChildren(el("div", { class: "small", text: "Invalid repo id" }));
+    return;
+  }
+  host.replaceChildren(el("div", { class: "small muted", text: "Loading GGUF files & VRAM estimates…" }));
+  try {
+    const data = await api(`/web/api/hf/model/${encodeURIComponent(parts[0])}/${encodeURIComponent(parts[1])}`, { timeout: 15000 });
+    const m = data.model;
+    const quants = (m && Array.isArray(m.quants)) ? m.quants : [];
+    if (!quants.length) {
+      host.replaceChildren(el("div", { class: "small faint", text: "No standalone GGUF files found in this repo." }));
+      return;
+    }
+    const roleSel = el("select", { style: { width: "auto" } }, leRoleOptions($("#le-role")?.value || "main"));
+    const header = el("div", { class: "row", style: { justifyContent: "space-between", alignItems: "center", marginBottom: ".4rem", gap: ".5rem" } }, [
+      el("div", { class: "row", style: { gap: ".4rem" } }, [
+        el("span", { class: "small muted", text: "Target role:" }),
+        roleSel,
+        m.has_mmproj ? badge("Auto mmproj", "info") : null,
+      ]),
+    ]);
+    const list = el("div", { style: { display: "flex", flexDirection: "column", gap: ".3rem" } });
+    quants.forEach((q) => {
+      const launchBtn = el("button", {
+        class: "btn sm primary",
+        text: "Download & Launch",
+        on: {
+          click: () => {
+            const ctxVal = parseInt($("#le-ctx")?.value || "", 10);
+            const nglVal = parseInt($("#le-ngl")?.value || "", 10);
+            const backend = $("#le-backend")?.value || "auto";
+            launchLocalPayload({
+              role: roleSel.value,
+              hf_repo: `${m.id}:${q.quant}`,
+              ctx_size: Number.isFinite(ctxVal) ? ctxVal : undefined,
+              gpu_layers: Number.isFinite(nglVal) ? nglVal : undefined,
+              backend: backend === "auto" ? undefined : backend,
+              replace_role: Boolean($("#le-replace-role")?.checked),
+              auto_evict_vram: Boolean($("#le-evict-vram")?.checked),
+            }, $("#le-launch-msg"));
+          },
+        },
+      });
+      list.append(el("div", { class: "row", style: { justifyContent: "space-between", alignItems: "center", gap: ".4rem", padding: ".25rem 0", borderTop: "1px solid var(--table-row-border)" } }, [
+        el("div", { class: "row", style: { gap: ".35rem", flexWrap: "wrap" } }, [
+          el("span", { class: "small mono", text: q.quant }),
+          el("span", { class: "small muted", text: engineBytes(q.size_bytes) }),
+          q.shard_count > 1 ? badge(`${q.shard_count} shards`, "idle") : null,
+          q.recommended ? badge("Recommended", "info") : null,
+          q.vram ? fitBadge(q.vram.fit) : null,
+        ]),
+        launchBtn,
+      ]));
+    });
+    host.replaceChildren(header, list);
+  } catch (e) {
+    host.replaceChildren(el("div", { class: "small", style: { color: "var(--error)" }, text: e.message }));
+  }
+}
+
+async function refreshLocalEngine({ reloadCatalog = false } = {}) {
+  const [installing, activeWork] = await Promise.all([
+    loadLocalEngineStatus().catch(() => false),
+    loadLocalSlots().catch(() => false),
+  ]);
+  await loadLocalCatalog({ force: reloadCatalog }).catch(() => {});
+  localEngineActiveWork = Boolean(installing || activeWork);
+}
+
+function armLocalEnginePolling() {
+  if (localEngineTimer) { clearInterval(localEngineTimer); localEngineTimer = null; }
+  if (activeView !== "engine" || !hasLocalEngine() || document.hidden) return;
+  const interval = localEngineActiveWork ? 2000 : 6000;
+  localEngineTimer = setInterval(async () => {
+    if (activeView !== "engine" || document.hidden || !hasLocalEngine()) return;
+    const prev = localEngineActiveWork;
+    const [installing, activeWork] = await Promise.all([
+      loadLocalEngineStatus().catch(() => false),
+      loadLocalSlots().catch(() => false),
+    ]);
+    localEngineActiveWork = Boolean(installing || activeWork);
+    if (prev !== localEngineActiveWork) armLocalEnginePolling();
+  }, interval);
+}
+
 function armEnginePolling() {
   if (engineTimer) { clearInterval(engineTimer); engineTimer = null; }
+  if (localEngineTimer) { clearInterval(localEngineTimer); localEngineTimer = null; }
+  armLocalEnginePolling();
   const cb = $("#eng-autorefresh");
-  if (activeView !== "engine" || !cb || !cb.checked || document.hidden) return;
+  if (activeView !== "engine" || !hasHostEngine() || !cb || !cb.checked || document.hidden) return;
   engineTimer = setInterval(() => {
     if (activeView === "engine" && !document.hidden && !isEditing()) loadEngineTelemetry();
   }, 5000);
 }
 
 async function refreshEngine() {
-  await Promise.all([loadEngineTelemetry(), loadEngineCatalog(), loadEngineSettings()]);
+  const jobs = [];
+  if (hasLocalEngine()) jobs.push(refreshLocalEngine());
+  if (hasHostEngine()) jobs.push(loadEngineTelemetry(), loadEngineCatalog(), loadEngineSettings());
+  await Promise.all(jobs);
   armEnginePolling();
 }
+
+$("#le-hw-refresh")?.addEventListener("click", async () => {
+  try {
+    const r = await api("/web/api/local-engine/hardware/refresh", { method: "POST" });
+    if (r.hardware) {
+      await refreshLocalEngine({ reloadCatalog: true });
+      toast("Hardware inventory refreshed.");
+    }
+  } catch (e) { toast("Refresh failed: " + e.message, "err"); }
+});
+
+$("#le-install-btn")?.addEventListener("click", async () => {
+  const backend = $("#le-backend")?.value || "auto";
+  try {
+    await api("/web/api/local-engine/install", {
+      method: "POST",
+      body: { backend: backend === "auto" ? null : backend },
+    });
+    localEngineActiveWork = true;
+    await loadLocalEngineStatus();
+    armLocalEnginePolling();
+    toast("Downloading llama.cpp binary…");
+  } catch (e) { toast("Install failed: " + e.message, "err", 7000); }
+});
+
+$("#le-save-dirs-btn")?.addEventListener("click", async () => {
+  const extra = ($("#le-extra-dir")?.value || "").trim();
+  const tok = ($("#le-hf-token")?.value || "").trim();
+  const currentExtras = Array.isArray(cache.localEngineStatus?.extra_dirs) ? [...cache.localEngineStatus.extra_dirs] : [];
+  if (extra && !currentExtras.includes(extra)) currentExtras.push(extra);
+  const body = { extra_dirs: currentExtras };
+  if (tok) body.hf_token = tok;
+  try {
+    await api("/web/api/local-engine/dirs", { method: "PUT", body });
+    if ($("#le-extra-dir")) $("#le-extra-dir").value = "";
+    if ($("#le-hf-token")) $("#le-hf-token").value = "";
+    clearDirty(panelOf($("#le-save-dirs-btn")));
+    await refreshLocalEngine({ reloadCatalog: true });
+    toast("Folders / HF token saved.");
+  } catch (e) { toast("Save failed: " + e.message, "err"); }
+});
+
+$("#le-role")?.addEventListener("change", () => { leRoleManual = true; });
+$("#le-model-select")?.addEventListener("change", updateSelectedModelMeta);
+$("#le-catalog-reload")?.addEventListener("click", () => loadLocalCatalog({ force: true }));
+$("#le-slots-refresh")?.addEventListener("click", () => loadLocalSlots());
+$("#le-hf-btn")?.addEventListener("click", searchHfModels);
+$("#le-hf-q")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); searchHfModels(); }
+});
+
+$("#le-launch-btn")?.addEventListener("click", () => {
+  const key = $("#le-model-select")?.value || "";
+  const item = leCatalogItems[key];
+  if (!item) {
+    toast("Select a local GGUF or preset model first.", "err");
+    return;
+  }
+  const ctxVal = parseInt($("#le-ctx")?.value || "", 10);
+  const nglVal = parseInt($("#le-ngl")?.value || "", 10);
+  const aliasVal = ($("#le-alias")?.value || "").trim();
+  const backend = $("#le-backend")?.value || "auto";
+  const payload = {
+    role: $("#le-role")?.value || "main",
+    ctx_size: Number.isFinite(ctxVal) ? ctxVal : undefined,
+    gpu_layers: Number.isFinite(nglVal) ? nglVal : undefined,
+    alias: aliasVal || undefined,
+    backend: backend === "auto" ? undefined : backend,
+    replace_role: Boolean($("#le-replace-role")?.checked),
+    auto_evict_vram: Boolean($("#le-evict-vram")?.checked),
+  };
+  if (item._kind === "local") {
+    payload.path = item.path;
+    payload.use_mmproj = Boolean($("#le-mmproj")?.checked);
+    if (item.mmproj_path) payload.mmproj_path = item.mmproj_path;
+  } else {
+    payload.hf_repo = item.hf_repo;
+    payload.quant = item.quant;
+  }
+  launchLocalPayload(payload, $("#le-launch-msg"));
+});
 
 $("#eng-refresh").addEventListener("click", refreshEngine);
 $("#eng-set-reload").addEventListener("click", () => { clearDirty(panelOf($("#eng-settings"))); loadEngineSettings(); });
@@ -5997,7 +6668,7 @@ function initFallbackThemeControls() {
     const applyTheme = (theme) => {
       document.documentElement.setAttribute("data-theme", theme);
       try { localStorage.setItem("cascade-theme", theme); } catch {}
-      themeBtn.textContent = theme === "light" ? "☀ Light" : "☾ Dark";
+      themeBtn.textContent = theme === "light" ? "Light" : "Dark";
     };
     let saved = "dark";
     try { saved = localStorage.getItem("cascade-theme") || "dark"; } catch {}
@@ -6019,7 +6690,7 @@ $("#btn-refresh-all").addEventListener("click", async (e) => {
   try {
     await Promise.all([refreshOverview(), refreshBackends(), refreshModels()]);
     if (activeView === "hud") await refreshHud().catch(() => {});
-    if (activeView === "engine" && hasHostEngine()) await refreshEngine().catch(() => {});
+    if (activeView === "engine" && (hasHostEngine() || hasLocalEngine())) await refreshEngine().catch(() => {});
     if (activeView === "fleet" && hasProvisioner()) await refreshFleet().catch(() => {});
     if (activeView === "providers") await refreshProviders().catch(() => {});
     if (activeView === "access") await refreshAccess().catch(() => {});
@@ -6067,6 +6738,7 @@ $("#btn-logout").addEventListener("click", async () => {
   stopPolling();
   stopHudPolling();
   if (engineTimer) { clearInterval(engineTimer); engineTimer = null; }
+  if (localEngineTimer) { clearInterval(localEngineTimer); localEngineTimer = null; }
   consoleStarted = false;
   clearSensitiveState();
   authState.authenticated = false;
@@ -6112,6 +6784,7 @@ document.addEventListener("visibilitychange", () => {
     stopPolling();
     stopHudPolling();
     if (engineTimer) { clearInterval(engineTimer); engineTimer = null; }
+  if (localEngineTimer) { clearInterval(localEngineTimer); localEngineTimer = null; }
   } else if (consoleStarted && (authState.authenticated || !isAdminAuthConfigured()) && $("#auth-gate")?.hidden !== false) {
     startPolling();
     armEnginePolling();

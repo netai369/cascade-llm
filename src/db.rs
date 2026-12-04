@@ -80,6 +80,13 @@ impl Db {
                 updated_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_upstreams_role ON upstreams(role);
+            CREATE TABLE IF NOT EXISTS local_launches (
+                id TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                config TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_local_launches_role ON local_launches(role);
             CREATE TABLE IF NOT EXISTS usage_events (
                 id TEXT PRIMARY KEY,
                 ts_ms INTEGER NOT NULL,
@@ -237,6 +244,44 @@ impl Db {
             }
         }
         Ok(result)
+    }
+
+    pub fn save_local_launch(
+        &self,
+        id: &str,
+        role: &str,
+        config: &StoredLocalLaunch,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn();
+        let now = Self::now_secs();
+        let json = serde_json::to_string(config)
+            .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO local_launches (id, role, config, updated_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id, role, json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_local_launches(&self) -> Result<Vec<(String, StoredLocalLaunch)>, rusqlite::Error> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT id, config FROM local_launches ORDER BY updated_at DESC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, json) = row?;
+            if let Ok(cfg) = serde_json::from_str::<StoredLocalLaunch>(&json) {
+                out.push((id, cfg));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_local_launch(&self, id: &str) {
+        let conn = self.conn();
+        let _ = conn.execute("DELETE FROM local_launches WHERE id = ?1", params![id]);
     }
 }
 
@@ -611,6 +656,25 @@ mod usage_tests {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredLocalLaunch {
+    pub role: String,
+    pub source_kind: String,
+    pub source_ref: String,
+    #[serde(default)]
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub ctx_size: Option<u32>,
+    #[serde(default)]
+    pub gpu_layers: Option<i32>,
+    #[serde(default)]
+    pub backend: Option<String>,
+    #[serde(default)]
+    pub mmproj_path: Option<String>,
+    #[serde(default)]
+    pub auto_start: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

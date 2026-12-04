@@ -373,6 +373,18 @@ pub struct AppConfig {
     pub extraction_strategy: ExtractionStrategy,
     /// Upstream pool seeds from an optional cascade_config.yaml.
     pub upstream_seeds: Vec<crate::registry::UpstreamSeed>,
+    /// Standalone local `llama-server` binary override (`CASCADE_LLAMA_SERVER_BIN`).
+    pub llama_server_bin: Option<String>,
+    /// Extra directories scanned for local `.gguf` files (`CASCADE_MODELS_DIR`).
+    pub models_dirs: Vec<String>,
+    /// Optional Hugging Face token (`HF_TOKEN`) for gated GGUF models.
+    pub hf_token: Option<String>,
+    /// Directory storing downloaded `llama-server` releases (`CASCADE_LOCAL_DATA_DIR`).
+    pub local_data_dir: String,
+    /// Hugging Face Hub base URL (`CASCADE_HF_API_BASE`).
+    pub hf_api_base: String,
+    /// GitHub release endpoint for `llama.cpp` (`CASCADE_LLAMA_RELEASES_URL`).
+    pub llama_releases_url: String,
 }
 
 fn env_unset_or_empty(name: &str) -> bool {
@@ -828,6 +840,45 @@ impl AppConfig {
                 .and_then(|v| ExtractionStrategy::parse(&v))
                 .unwrap_or_default(),
             upstream_seeds: Vec::new(),
+            llama_server_bin: std::env::var("CASCADE_LLAMA_SERVER_BIN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            models_dirs: std::env::var_os("CASCADE_MODELS_DIR")
+                .map(|v| {
+                    std::env::split_paths(&v)
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            hf_token: std::env::var("HF_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            local_data_dir: std::env::var("CASCADE_LOCAL_DATA_DIR")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if std::path::Path::new("/data").is_dir() {
+                        "/data/local-engine".to_string()
+                    } else {
+                        "./.cascade-local".to_string()
+                    }
+                }),
+            hf_api_base: std::env::var("CASCADE_HF_API_BASE")
+                .ok()
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "https://huggingface.co".to_string()),
+            llama_releases_url: std::env::var("CASCADE_LLAMA_RELEASES_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest".to_string()
+                }),
         }
     }
 

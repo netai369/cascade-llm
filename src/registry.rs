@@ -592,6 +592,21 @@ impl UpstreamRegistry {
     /// Registers or updates a node. Matching happens by explicit id first,
     /// then by (role, endpoint_url) so repeated PUTs stay idempotent.
     pub fn upsert(&mut self, role: &str, req: RegisterUpstreamRequest) -> UpsertResult {
+        self.upsert_inner(role, req, false)
+    }
+
+    /// Registers a gateway-managed local child process, keeping `127.0.0.1`
+    /// intact even when `CASCADE_HOST_GATEWAY=true`.
+    pub fn upsert_local_managed(&mut self, role: &str, req: RegisterUpstreamRequest) -> UpsertResult {
+        self.upsert_inner(role, req, true)
+    }
+
+    fn upsert_inner(
+        &mut self,
+        role: &str,
+        req: RegisterUpstreamRequest,
+        keep_loopback: bool,
+    ) -> UpsertResult {
         let host_gateway = std::env::var("CASCADE_HOST_GATEWAY")
             .is_ok_and(|v| v.eq_ignore_ascii_case("true"));
 
@@ -631,13 +646,13 @@ impl UpstreamRegistry {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(|raw| {
-                let bridged = resolve_host_gateway_url(raw, host_gateway);
+                let bridged = resolve_host_gateway_url(raw, host_gateway && !keep_loopback);
                 normalize_for_provider(role, &bridged, effective_provider)
             });
         let normalized_health_url = req
             .health_url
             .as_deref()
-            .map(|u| resolve_host_gateway_url(u, host_gateway));
+            .map(|u| resolve_host_gateway_url(u, host_gateway && !keep_loopback));
 
         let pool = self.roles.entry(role.to_string()).or_default();
 
