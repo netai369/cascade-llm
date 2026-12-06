@@ -2486,6 +2486,41 @@ impl GatewayState {
                 return (node.endpoint_url.clone(), node.bearer_token.clone(), Some(node.id));
             }
         }
+
+        // Auxiliary (compression) traffic falls back to the main pool when no
+        // dedicated auxiliary node is available, so a single installed main
+        // model can serve every role.
+        if role == "auxiliary" {
+            let (has_aux_node, main_candidates) = {
+                let registry = self.registry.read().await;
+                (
+                    registry.nodes().iter().any(|n| n.role == "auxiliary"),
+                    registry.pick_candidates("main"),
+                )
+            };
+            if default_url.trim().is_empty() || (self.config.standalone && !has_aux_node) {
+                for node in main_candidates {
+                    if !self.circuit_breaker.is_open(&node.endpoint_url).await {
+                        info!(
+                            "UPSTREAM_FALLBACK: auxiliary -> main {} ({})",
+                            node.endpoint_url, node.id
+                        );
+                        return (node.endpoint_url.clone(), node.bearer_token.clone(), Some(node.id));
+                    }
+                }
+                let static_main = self.config.large_text_url.trim();
+                let standalone_empty = self.config.standalone && static_main.is_empty();
+                if !static_main.is_empty() && !standalone_empty {
+                    info!("UPSTREAM_FALLBACK: auxiliary -> static main {}", static_main);
+                    return (
+                        self.config.large_text_url.clone(),
+                        self.config.llama_api_key.clone(),
+                        None,
+                    );
+                }
+            }
+        }
+
         (default_url.to_string(), self.config.llama_api_key.clone(), None)
     }
 
@@ -4719,6 +4754,29 @@ mod p0_p1_remediation_tests {
             .await
             .unwrap();
         assert_eq!(hdrs["x-cascade-route"], "auxiliary-server");
+    }
+
+    #[tokio::test]
+    async fn auxiliary_falls_back_to_main_node_when_no_aux_node_registered() {
+        let state = test_state();
+        let main = state
+            .registry
+            .write()
+            .await
+            .upsert(
+                "main",
+                RegisterUpstreamRequest {
+                    id: Some("main-only".into()),
+                    endpoint_url: Some("http://127.0.0.1:9999/v1/chat/completions".into()),
+                    ..Default::default()
+                },
+            )
+            .node;
+
+        let (url, bearer, node) = state.resolve_upstream("auxiliary", "").await;
+        assert_eq!(url, main.endpoint_url);
+        assert_eq!(node.as_deref(), Some(main.id.as_str()));
+        assert_eq!(bearer, main.bearer_token);
     }
 
     #[tokio::test]

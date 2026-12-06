@@ -48,7 +48,7 @@ fn default_weekly_quota() -> f64 {
 }
 
 fn default_idle_timeout() -> u64 {
-    1800
+    900
 }
 
 fn default_true() -> bool {
@@ -385,6 +385,24 @@ fn instance_id(provider: &str, endpoint_url: &str) -> String {
     format!("{provider}-{:016x}", hasher.finish())
 }
 
+/// One-time ntfy topic token for the zero-touch tunnel callback.
+fn callback_topic(now: u64, slug: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    now.hash(&mut hasher);
+    slug.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// Base URL for tunnel callbacks; `CASCADE_PUBLIC_URL` overrides ntfy.sh.
+fn callback_base_url() -> String {
+    std::env::var("CASCADE_PUBLIC_URL")
+        .ok()
+        .map(|value| value.trim().trim_end_matches('/').to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "https://ntfy.sh".to_string())
+}
+
 /// Adds the time an instance has been running since its last accrual point to
 /// its own counter and returns the newly accrued seconds.
 fn accrue(instance: &mut NotebookInstance, now: u64) -> u64 {
@@ -688,11 +706,22 @@ impl NotebooksManager {
         ctx_size: Option<u32>,
         api_key: Option<String>,
         accelerator: Accelerator,
+        callback_url: Option<&str>,
     ) -> serde_json::Value {
         let acc_str = accelerator.to_string();
         let ctx = ctx_size.unwrap_or(4096);
         let model_name = model.unwrap_or_else(|| "Qwen/Qwen2.5-1.5B-Instruct-GGUF".to_string());
         let key = api_key.unwrap_or_default();
+        let callback_post = callback_url
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(|url| {
+                let url_json = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
+                format!(
+                    "        try:\n            urllib.request.urlopen(urllib.request.Request({url_json}, data=url.encode(), method=\"POST\"))\n        except Exception as exc:\n            print(f\"CASCADE_CALLBACK_FAILED: {{exc}}\", flush=True)\n"
+                )
+            })
+            .unwrap_or_default();
 
         let code = format!(
 r#"# Target Accelerator: {acc_str}
@@ -742,12 +771,14 @@ tunnel = subprocess.Popen(["/tmp/cascade-bin/cloudflared", "tunnel", "--url", "h
 for line in tunnel.stdout:
     m = re.search(r"https://[a-z0-9-]+\\.trycloudflare\\.com", line)
     if m:
-        print(f"CASCADE_TUNNEL_URL={{m.group(0)}}", flush=True)
-        break
+        url = m.group(0)
+        print(f"CASCADE_TUNNEL_URL={{url}}", flush=True)
+{callback_post}        break
 srv.wait()
 "#,
             model_json = serde_json::to_string(&model_name).unwrap_or_else(|_| "\"\"".to_string()),
             key_json = serde_json::to_string(&key).unwrap_or_else(|_| "\"\"".to_string()),
+            callback_post = callback_post,
         );
         let source_lines: Vec<String> = code.split_inclusive('\n').map(str::to_string).collect();
 
@@ -818,6 +849,15 @@ srv.wait()
         Ok(serde_json::json!({ "instance": view }))
     }
 
+    /// Refreshes the idle timer for an instance after activity on its endpoint.
+    pub async fn touch_activity(&self, id: &str) {
+        let now = now_secs();
+        let mut data = self.inner.lock().await;
+        if let Some(instance) = data.instances.iter_mut().find(|item| item.id == id) {
+            instance.last_activity_epoch_secs = now;
+        }
+    }
+
     /// Generate the ready-to-run Jupyter `.ipynb` for an existing notebook instance.
     pub async fn instance_ipynb(&self, id: &str) -> Result<serde_json::Value, NotebookError> {
         let data = self.inner.lock().await;
@@ -831,6 +871,7 @@ srv.wait()
             instance.ctx_size,
             instance.bearer_token.clone(),
             instance.accelerator.clone(),
+            None,
         ))
     }
 
@@ -1002,14 +1043,17 @@ srv.wait()
                         "Kaggle username is required to push a notebook via Kaggle MCP".to_string(),
                     ));
                 };
+                let slug = format!("{owner}/{id}");
+                let topic = callback_topic(now, &slug);
+                let callback_url = format!("{}/cascade-nb-{topic}", callback_base_url());
                 let nb_json = Self::render_llm_notebook_ipynb(
                     instance.model.clone(),
                     ctx_size,
                     instance.bearer_token.clone(),
                     accelerator.clone(),
+                    Some(callback_url.as_str()),
                 );
                 let nb_str = serde_json::to_string(&nb_json).unwrap_or_else(|_| "{}".to_string());
-                let slug = format!("{owner}/{id}");
                 let shape = match accelerator {
                     Accelerator::T4x2 => "NvidiaTeslaT4x2",
                     Accelerator::P100 => "NvidiaTeslaP100",
@@ -1053,8 +1097,17 @@ srv.wait()
                         drop(data);
                         let state_bg = Arc::clone(state);
                         let id_bg = id.clone();
+                        let callback_poll_url = format!("{callback_url}/json?poll=1");
                         tokio::spawn(async move {
-                            poll_kaggle_mcp_for_tunnel(state_bg, mcp, token, owner, id_bg).await;
+                            poll_kaggle_mcp_for_tunnel(
+                                state_bg,
+                                mcp,
+                                token,
+                                owner,
+                                id_bg,
+                                callback_poll_url,
+                            )
+                            .await;
                         });
                         return Ok(serde_json::json!({ "instance": view }));
                     }
@@ -1449,7 +1502,8 @@ async fn poll_kaggle_mcp_for_tunnel(
     _mcp_url: String,
     token: String,
     owner: String,
-    slug: String,
+    instance_id: String,
+    callback_poll_url: String,
 ) {
     let Ok(client) = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -1458,13 +1512,30 @@ async fn poll_kaggle_mcp_for_tunnel(
         return;
     };
     let output_url = format!(
-        "https://api.kaggle.com/v1/kernels/output?userName={owner}&kernelSlug={slug}"
+        "https://api.kaggle.com/v1/kernels/output?userName={owner}&kernelSlug={instance_id}"
     );
     let status_url = format!(
-        "https://api.kaggle.com/v1/kernels/status?userName={owner}&kernelSlug={slug}"
+        "https://api.kaggle.com/v1/kernels/status?userName={owner}&kernelSlug={instance_id}"
     );
     for _ in 0..72 {
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if let Ok(resp) = client
+            .get(&callback_poll_url)
+            .header(reqwest::header::USER_AGENT, "cascade-llm/0.6.0")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                if let Some(url) = extract_ntfy_tunnel(&text) {
+                    let _ = state
+                        .notebooks
+                        .attach_endpoint(&state, &instance_id, &url)
+                        .await;
+                    return;
+                }
+            }
+        }
         if let Ok(resp) = client
             .get(&output_url)
             .header(reqwest::header::USER_AGENT, "cascade-llm/0.6.0")
@@ -1484,7 +1555,10 @@ async fn poll_kaggle_mcp_for_tunnel(
                     })
                     .unwrap_or(text);
                 if let Some(url) = extract_tunnel_url(&log_text) {
-                    let _ = state.notebooks.attach_endpoint(&state, &slug, &url).await;
+                    let _ = state
+                        .notebooks
+                        .attach_endpoint(&state, &instance_id, &url)
+                        .await;
                     return;
                 }
             }
@@ -1506,7 +1580,7 @@ async fn poll_kaggle_mcp_for_tunnel(
                         .unwrap_or(st)
                         .to_string();
                     let mut data = state.notebooks.inner.lock().await;
-                    if let Some(inst) = data.instances.iter_mut().find(|i| i.id == slug) {
+                    if let Some(inst) = data.instances.iter_mut().find(|i| i.id == instance_id) {
                         inst.status = InstanceStatus::Error;
                         inst.last_error = Some(msg);
                     }
@@ -1559,6 +1633,35 @@ fn extract_tunnel_url(text: &str) -> Option<String> {
     None
 }
 
+/// Parses ntfy's newline-delimited JSON poll response for a tunnel URL.
+fn extract_ntfy_tunnel(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        let Some(message) = value.get("message").and_then(|m| m.as_str()) else {
+            continue;
+        };
+        if let Some(url) = extract_tunnel_url(message).or_else(|| find_trycloudflare_url(message)) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+fn find_trycloudflare_url(text: &str) -> Option<String> {
+    let marker = ".trycloudflare.com";
+    let mut rest = text;
+    while let Some(start) = rest.find("https://") {
+        let candidate = &rest[start..];
+        if let Some(end) = candidate.find(marker) {
+            return Some(candidate[..end + marker.len()].to_string());
+        }
+        rest = &candidate["https://".len()..];
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn push_and_poll_kaggle(
     state: Arc<GatewayState>,
@@ -1581,8 +1684,13 @@ async fn push_and_poll_kaggle(
             return;
         }
     };
-    let notebook_json =
-        NotebooksManager::render_llm_notebook_ipynb(model, ctx_size, bearer_token, accelerator.clone());
+    let notebook_json = NotebooksManager::render_llm_notebook_ipynb(
+        model,
+        ctx_size,
+        bearer_token,
+        accelerator.clone(),
+        None,
+    );
     let notebook_str = serde_json::to_string(&notebook_json).unwrap_or_else(|_| "{}".to_string());
     let raw = rest_url.trim_end_matches('/');
     let base = if raw.ends_with("/api/v1") {
@@ -1901,6 +2009,7 @@ mod tests {
             Some(2048),
             Some("sk-test-123".to_string()),
             Accelerator::T4,
+            None,
         );
 
         // Verify nbformat
@@ -1932,6 +2041,7 @@ mod tests {
             None,
             None,
             Accelerator::T4,
+            None,
         );
 
         assert_eq!(nb["nbformat"].as_u64(), Some(4));
@@ -1942,6 +2052,22 @@ mod tests {
         let source = &code_cell["source"];
         let source_str = serde_json::to_string(&source).unwrap();
         assert!(source_str.contains("model"));
+    }
+
+    #[test]
+    fn default_idle_timeout_is_900_and_callback_url_is_embedded() {
+        assert_eq!(default_idle_timeout(), 900);
+        let callback = "https://ntfy.sh/cascade-nb-test-topic";
+        let nb = NotebooksManager::render_llm_notebook_ipynb(
+            Some("test-model".to_string()),
+            Some(2048),
+            None,
+            Accelerator::T4,
+            Some(callback),
+        );
+        let source = serde_json::to_string(&nb["cells"][1]["source"]).unwrap();
+        assert!(source.contains(callback));
+        assert!(source.contains("urllib.request.Request"));
     }
 
     #[test]
@@ -2150,6 +2276,7 @@ mod tests {
             Some(4096),
             Some("sk-abc".to_string()),
             Accelerator::T4,
+            None,
         );
         let json_str = serde_json::to_string(&nb).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
@@ -2158,7 +2285,13 @@ mod tests {
 
     #[test]
     fn ipynb_with_no_params_uses_defaults() {
-        let nb = NotebooksManager::render_llm_notebook_ipynb(None, None, None, Accelerator::T4);
+        let nb = NotebooksManager::render_llm_notebook_ipynb(
+            None,
+            None,
+            None,
+            Accelerator::T4,
+            None,
+        );
         assert_eq!(nb["nbformat"].as_u64(), Some(4));
         let cells = nb["cells"].as_array().unwrap();
         assert!(!cells.is_empty());
@@ -2173,6 +2306,7 @@ mod tests {
             Some(4096),
             Some("sk-valid-key".to_string()),
             Accelerator::T4x2,
+            None,
         );
         let json_str = serde_json::to_string(&nb).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();

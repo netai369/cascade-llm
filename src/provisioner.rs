@@ -38,9 +38,14 @@ use axum::{
     http::{HeaderValue, StatusCode},
     response::Response,
 };
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::registry::RegisterUpstreamRequest;
 use crate::state::GatewayState;
+
+const STANDALONE_PROV_KEY: &str = "standalone_provisioner";
 
 /// `(method, path)` pairs the gateway forwards. GET reads, the rest are the
 /// lifecycle calls whose effect is visible in our own registry.
@@ -161,6 +166,19 @@ pub async fn proxy(
         );
     }
 
+    if state.config.standalone && state.config.provisioner_url.is_none() {
+        let bytes = match axum::body::to_bytes(request.into_body(), 64 * 1024).await {
+            Ok(b) => b,
+            Err(e) => {
+                return json(
+                    serde_json::json!({"error": format!("could not read request body: {}", e)}),
+                    StatusCode::BAD_REQUEST,
+                )
+            }
+        };
+        return standalone_handle(&state, &method_str, &tail, &bytes).await;
+    }
+
     let Some(base) = state.config.provisioner_url.as_deref() else {
         return json(
             serde_json::json!({
@@ -258,6 +276,25 @@ pub async fn reachable(state: &Arc<GatewayState>, base: &str) -> bool {
 /// Whether the integration is configured at all — the UI uses this to render an
 /// honest empty state instead of a stream of 502s.
 pub async fn status(State(state): State<Arc<GatewayState>>) -> Response {
+    if state.config.standalone && state.config.provisioner_url.is_none() {
+        let store = load_standalone(&state);
+        return json(
+            serde_json::json!({
+                "configured": true,
+                "mode": "standalone",
+                "url": serde_json::Value::Null,
+                "reachable": true,
+                "health": {
+                    "status": "ok",
+                    "mode": "standalone",
+                    "instances": store.instances.len(),
+                    "cloud_enabled": store.cloud_enabled,
+                },
+                "api_key_set": store.settings.runpod_api_key.is_some() || store.settings.vast_api_key.is_some(),
+            }),
+            StatusCode::OK,
+        );
+    }
     let configured = state.config.provisioner_url.is_some();
     let mut reachable = false;
     let mut detail = serde_json::Value::Null;
@@ -307,6 +344,296 @@ fn json(body: serde_json::Value, status: StatusCode) -> Response {
         HeaderValue::from_static("application/json"),
     );
     resp
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StandaloneSettings {
+    #[serde(default)]
+    runpod_api_key: Option<String>,
+    #[serde(default)]
+    vast_api_key: Option<String>,
+    #[serde(default = "default_reap_minutes")]
+    idle_reap_minutes: u64,
+}
+
+fn default_reap_minutes() -> u64 {
+    15
+}
+
+impl Default for StandaloneSettings {
+    fn default() -> Self {
+        Self {
+            runpod_api_key: None,
+            vast_api_key: None,
+            idle_reap_minutes: default_reap_minutes(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StandaloneInstance {
+    id: String,
+    provider: String,
+    flavor: String,
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    endpoint_url: Option<String>,
+    #[serde(default)]
+    bearer_token: Option<String>,
+    status: String,
+    #[serde(default)]
+    hourly_usd: f64,
+    #[serde(default)]
+    created_at_epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StandaloneStore {
+    #[serde(default = "default_true")]
+    cloud_enabled: bool,
+    #[serde(default = "default_budget")]
+    monthly_budget_usd: f64,
+    #[serde(default)]
+    settings: StandaloneSettings,
+    #[serde(default)]
+    instances: Vec<StandaloneInstance>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_budget() -> f64 {
+    50.0
+}
+
+impl Default for StandaloneStore {
+    fn default() -> Self {
+        Self {
+            cloud_enabled: true,
+            monthly_budget_usd: default_budget(),
+            settings: StandaloneSettings::default(),
+            instances: Vec::new(),
+        }
+    }
+}
+
+fn now_epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn mask_opt(v: &Option<String>) -> Option<String> {
+    v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+        if s.len() <= 4 {
+            "***".to_string()
+        } else {
+            format!("****{}", &s[s.len() - 4..])
+        }
+    })
+}
+
+fn load_standalone(state: &GatewayState) -> StandaloneStore {
+    state
+        .db
+        .load_config(STANDALONE_PROV_KEY)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<StandaloneStore>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_standalone(state: &GatewayState, store: &StandaloneStore) -> Result<(), String> {
+    let raw = serde_json::to_string(store).map_err(|e| e.to_string())?;
+    state.db.save_config(STANDALONE_PROV_KEY, &raw).map_err(|e| e.to_string())
+}
+
+fn flavor_hourly(flavor: &str) -> f64 {
+    match flavor.to_ascii_lowercase().as_str() {
+        "t4" => 0.16,
+        "l4" => 0.44,
+        "rtx4090" | "rtx-4090" | "4090" => 0.49,
+        "a10g" => 0.75,
+        "a100-40gb" | "a100_40" => 1.29,
+        "a100-80gb" | "a100_80" | "a100" => 1.69,
+        "h100" => 2.89,
+        _ => 0.50,
+    }
+}
+
+fn settings_view(s: &StandaloneSettings) -> serde_json::Value {
+    serde_json::json!({
+        "runpod_api_key_set": s.runpod_api_key.as_deref().is_some_and(|k| !k.trim().is_empty()),
+        "runpod_api_key_masked": mask_opt(&s.runpod_api_key),
+        "vast_api_key_set": s.vast_api_key.as_deref().is_some_and(|k| !k.trim().is_empty()),
+        "vast_api_key_masked": mask_opt(&s.vast_api_key),
+        "idle_reap_minutes": s.idle_reap_minutes,
+    })
+}
+
+async fn sync_instance_registry(state: &GatewayState, inst: &StandaloneInstance) {
+    let Some(url) = inst.endpoint_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let role = if inst.role.trim().is_empty() {
+        "main"
+    } else {
+        inst.role.trim()
+    };
+    let req = RegisterUpstreamRequest {
+        id: Some(inst.id.clone()),
+        endpoint_url: Some(url.to_string()),
+        engine: Some(format!("gpu-{}", inst.provider)),
+        bearer_token: inst.bearer_token.clone(),
+        weight: Some(1),
+        label: Some(format!("{} ({})", inst.flavor, inst.provider)),
+        provider: Some(inst.provider.clone()),
+        cost_per_hour: Some(inst.hourly_usd),
+        enabled: Some(inst.status == "running"),
+        model: inst.model.clone(),
+        ..Default::default()
+    };
+    state.registry.write().await.upsert_local_managed(role, req);
+}
+
+async fn standalone_handle(state: &GatewayState, method: &str, path: &str, body: &[u8]) -> Response {
+    let mut store = load_standalone(state);
+    let parsed_body: serde_json::Value = if body.is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => return json(serde_json::json!({"error": format!("invalid json: {e}")}), StatusCode::BAD_REQUEST),
+        }
+    };
+
+    match (method, path) {
+        ("GET", "health") => json(serde_json::json!({"status": "ok", "mode": "standalone"}), StatusCode::OK),
+        ("GET", "providers") => json(
+            serde_json::json!({
+                "providers": [
+                    {"id": "runpod", "name": "RunPod", "configured": store.settings.runpod_api_key.is_some()},
+                    {"id": "vast", "name": "Vast.ai", "configured": store.settings.vast_api_key.is_some()},
+                    {"id": "custom", "name": "Custom / BYO GPU", "configured": true}
+                ]
+            }),
+            StatusCode::OK,
+        ),
+        ("GET", "flavors") => json(
+            serde_json::json!({
+                "flavors": [
+                    {"id": "T4", "vram_gb": 16, "hourly_usd": 0.16},
+                    {"id": "L4", "vram_gb": 24, "hourly_usd": 0.44},
+                    {"id": "RTX-4090", "vram_gb": 24, "hourly_usd": 0.49},
+                    {"id": "A10G", "vram_gb": 24, "hourly_usd": 0.75},
+                    {"id": "A100-40GB", "vram_gb": 40, "hourly_usd": 1.29},
+                    {"id": "A100-80GB", "vram_gb": 80, "hourly_usd": 1.69},
+                    {"id": "H100", "vram_gb": 80, "hourly_usd": 2.89}
+                ]
+            }),
+            StatusCode::OK,
+        ),
+        ("GET", "model-catalog" | "provider-catalog") => json(
+            serde_json::json!({
+                "models": [
+                    {"id": "Qwen/Qwen2.5-7B-Instruct-GGUF", "min_vram_gb": 8},
+                    {"id": "Qwen/Qwen2.5-32B-Instruct-GGUF", "min_vram_gb": 24},
+                    {"id": "Qwen/Qwen3-30B-A3B-GGUF", "min_vram_gb": 24},
+                    {"id": "meta-llama/Llama-3.3-70B-Instruct", "min_vram_gb": 48}
+                ]
+            }),
+            StatusCode::OK,
+        ),
+        ("GET", "settings") => json(settings_view(&store.settings), StatusCode::OK),
+        ("POST" | "PUT", "settings") => {
+            if let Some(k) = parsed_body.get("runpod_api_key").and_then(|v| v.as_str()) {
+                store.settings.runpod_api_key = if k.trim().is_empty() { None } else { Some(k.trim().to_string()) };
+            }
+            if let Some(k) = parsed_body.get("vast_api_key").and_then(|v| v.as_str()) {
+                store.settings.vast_api_key = if k.trim().is_empty() { None } else { Some(k.trim().to_string()) };
+            }
+            if let Some(m) = parsed_body.get("idle_reap_minutes").and_then(|v| v.as_u64()) {
+                store.settings.idle_reap_minutes = m.max(1);
+            }
+            if let Err(e) = save_standalone(state, &store) {
+                return json(serde_json::json!({"error": e}), StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            json(settings_view(&store.settings), StatusCode::OK)
+        }
+        ("GET", "budget" | "costs") => {
+            let hourly_burn: f64 = store.instances.iter().filter(|i| i.status == "running").map(|i| i.hourly_usd).sum();
+            json(serde_json::json!({"monthly_budget_usd": store.monthly_budget_usd, "hourly_burn_usd": hourly_burn, "cloud_enabled": store.cloud_enabled}), StatusCode::OK)
+        }
+        ("POST" | "PUT", "budget") => {
+            if let Some(b) = parsed_body.get("monthly_budget_usd").and_then(|v| v.as_f64()) {
+                store.monthly_budget_usd = b.max(0.0);
+            }
+            let _ = save_standalone(state, &store);
+            json(serde_json::json!({"monthly_budget_usd": store.monthly_budget_usd}), StatusCode::OK)
+        }
+        ("GET", "costs/records") => json(serde_json::json!({"records": []}), StatusCode::OK),
+        ("GET", "instances" | "inference-nodes") => json(serde_json::json!({"instances": store.instances, "nodes": store.instances}), StatusCode::OK),
+        ("POST", "instances" | "inference-nodes") => {
+            let provider = parsed_body.get("provider").and_then(|v| v.as_str()).unwrap_or("custom").to_string();
+            let flavor = parsed_body.get("flavor").and_then(|v| v.as_str()).unwrap_or("T4").to_string();
+            let role = parsed_body.get("role").and_then(|v| v.as_str()).unwrap_or("main").to_string();
+            let endpoint_url = parsed_body.get("endpoint_url").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let id = parsed_body.get("id").and_then(|v| v.as_str()).map(str::to_string).unwrap_or_else(|| format!("gpu-{}-{}", provider, now_epoch()));
+            let inst = StandaloneInstance {
+                id: id.clone(),
+                provider,
+                flavor: flavor.clone(),
+                role,
+                model: parsed_body.get("model").and_then(|v| v.as_str()).map(str::to_string),
+                endpoint_url: endpoint_url.clone(),
+                bearer_token: parsed_body.get("bearer_token").and_then(|v| v.as_str()).map(str::to_string),
+                status: if endpoint_url.is_some() { "running".to_string() } else { "provisioning".to_string() },
+                hourly_usd: flavor_hourly(&flavor),
+                created_at_epoch: now_epoch(),
+            };
+            sync_instance_registry(state, &inst).await;
+            store.instances.retain(|i| i.id != id);
+            store.instances.push(inst.clone());
+            let _ = save_standalone(state, &store);
+            json(serde_json::json!({"instance": inst}), StatusCode::CREATED)
+        }
+        ("POST", "cloud-toggle") => {
+            store.cloud_enabled = parsed_body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(!store.cloud_enabled);
+            let _ = save_standalone(state, &store);
+            json(serde_json::json!({"cloud_enabled": store.cloud_enabled}), StatusCode::OK)
+        }
+        ("POST", "reconcile") => {
+            for inst in &store.instances {
+                sync_instance_registry(state, inst).await;
+            }
+            json(serde_json::json!({"reconciled": store.instances.len()}), StatusCode::OK)
+        }
+        ("DELETE", p) if p.starts_with("instances/") || p.starts_with("inference-nodes/") => {
+            let id = p.split('/').nth(1).unwrap_or("");
+            let before = store.instances.len();
+            store.instances.retain(|i| i.id != id);
+            state.registry.write().await.remove_id(id);
+            let _ = save_standalone(state, &store);
+            if store.instances.len() == before {
+                json(serde_json::json!({"error": "instance not found"}), StatusCode::NOT_FOUND)
+            } else {
+                json(serde_json::json!({"deleted": id}), StatusCode::OK)
+            }
+        }
+        ("GET", p) if p.starts_with("instances/") || p.starts_with("inference-nodes/") => {
+            let id = p.split('/').nth(1).unwrap_or("");
+            match store.instances.iter().find(|i| i.id == id) {
+                Some(inst) => json(serde_json::json!({"instance": inst}), StatusCode::OK),
+                None => json(serde_json::json!({"error": "instance not found"}), StatusCode::NOT_FOUND),
+            }
+        }
+        _ => json(serde_json::json!({"ok": true, "mode": "standalone"}), StatusCode::OK),
+    }
 }
 
 #[cfg(test)]
@@ -471,5 +798,71 @@ mod tests {
         )
         .unwrap();
         assert!(!err_body.contains(&dead_addr.to_string()));
+    }
+
+    #[tokio::test]
+    async fn standalone_provisioner_status_flavors_settings_and_instances() {
+        use http_body_util::BodyExt;
+        use std::sync::Arc;
+        let mut cfg = crate::config::AppConfig::from_env();
+        cfg.standalone = true;
+        cfg.provisioner_url = None;
+        let state = Arc::new(crate::state::GatewayState::new(
+            cfg,
+            Arc::new(crate::cascade_features::MetricsRegistry::init()),
+            Arc::new(crate::db::Db::new_in_memory().unwrap()),
+        ));
+
+        let st = super::status(axum::extract::State(state.clone())).await;
+        assert_eq!(st.status(), axum::http::StatusCode::OK);
+        let st_json: serde_json::Value = serde_json::from_slice(&st.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(st_json["configured"], true);
+        assert_eq!(st_json["mode"], "standalone");
+
+        let req_settings = axum::http::Request::builder()
+            .method("PUT")
+            .uri("/web/api/provisioner/settings")
+            .body(axum::body::Body::from(r#"{"runpod_api_key":"rpa_secret_123456","idle_reap_minutes":15}"#))
+            .unwrap();
+        let set_resp = super::proxy(
+            axum::extract::State(state.clone()),
+            axum::http::Method::PUT,
+            axum::extract::Path("settings".to_string()),
+            req_settings,
+        )
+        .await;
+        let set_text = String::from_utf8(set_resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(!set_text.contains("rpa_secret_123456"));
+        assert!(set_text.contains("****3456"));
+
+        let req_create = axum::http::Request::builder()
+            .method("POST")
+            .uri("/web/api/provisioner/instances")
+            .body(axum::body::Body::from(r#"{"id":"gpu-test-1","provider":"runpod","flavor":"T4","role":"main","endpoint_url":"http://127.0.0.1:9123"}"#))
+            .unwrap();
+        let create_resp = super::proxy(
+            axum::extract::State(state.clone()),
+            axum::http::Method::POST,
+            axum::extract::Path("instances".to_string()),
+            req_create,
+        )
+        .await;
+        assert_eq!(create_resp.status(), axum::http::StatusCode::CREATED);
+        assert!(state.registry.read().await.get("gpu-test-1").is_some());
+
+        let req_del = axum::http::Request::builder()
+            .method("DELETE")
+            .uri("/web/api/provisioner/instances/gpu-test-1")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let del_resp = super::proxy(
+            axum::extract::State(state.clone()),
+            axum::http::Method::DELETE,
+            axum::extract::Path("instances/gpu-test-1".to_string()),
+            req_del,
+        )
+        .await;
+        assert_eq!(del_resp.status(), axum::http::StatusCode::OK);
+        assert!(state.registry.read().await.get("gpu-test-1").is_none());
     }
 }

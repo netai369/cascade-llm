@@ -1530,7 +1530,7 @@
           </h2>
           <div id="nb-quota"><div class="state loading">Loading quota…</div></div>
           <div class="f-row" style="margin-top:.8rem;align-items:end">
-            <label class="f"><span>Idle timeout (seconds)</span><input type="number" id="nb-idle-timeout" min="60" step="60" value="1800"></label>
+            <label class="f"><span>Idle timeout (seconds)</span><input type="number" id="nb-idle-timeout" min="60" step="60" value="900"></label>
             <label class="f"><span>Auto-stop</span>
               <select id="nb-auto-stop">
                 <option value="true">Enabled</option>
@@ -1579,7 +1579,7 @@
             <label class="f"><span>Endpoint URL (optional)</span><input type="text" id="nb-endpoint-url" placeholder="optional — auto-provisioned via Kaggle API / MCP" autocomplete="off"></label>
           </div>
           <div class="f-row">
-            <label class="f"><span>Idle timeout (seconds)</span><input type="number" id="nb-launch-idle-timeout" min="60" step="60" value="1800"></label>
+            <label class="f"><span>Idle timeout (seconds)</span><input type="number" id="nb-launch-idle-timeout" min="60" step="60" value="900"></label>
             <label class="f"><span>Auto-stop</span>
               <select id="nb-launch-auto-stop">
                 <option value="true">Enabled</option>
@@ -7394,7 +7394,7 @@ async function saveNotebookQuotaControls() {
     $("#nb-launch-idle-timeout").value = String(idleTimeout);
   }
   $("#nb-launch-auto-stop").value = autoStop ? "true" : "false";
-  const settings = { idle_timeout_secs: Number.isFinite(idleTimeout) ? idleTimeout : 1800, auto_stop_enabled: autoStop };
+  const settings = { idle_timeout_secs: Number.isFinite(idleTimeout) ? idleTimeout : 900, auto_stop_enabled: autoStop };
   try { localStorage.setItem("cascade.notebook.controls", JSON.stringify(settings)); } catch { /* local only */ }
   if (btn) btn.disabled = true;
   try {
