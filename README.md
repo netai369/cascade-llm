@@ -26,12 +26,59 @@ Out of the box, Cascade gives you:
 It all ships as a **single standalone binary** with a **built-in Admin Web Console**, **Live Topology HUD**, **MD5 `.env` authentication**, and an **embedded SQLite store** — zero external runtime dependencies required.
 
 <p align="center">
+  <a href="#one-line-quick-start"><strong>One-line install</strong></a> ·
   <a href="#quick-start-standalone"><strong>Quick start</strong></a> ·
   <a href="#one-stop-local-ai-no-docker-no-cloud"><strong>Local AI in one click</strong></a> ·
   <a href="#free-gpu-notebooks-kaggle--colab-mcp"><strong>Free GPU notebooks</strong></a> ·
   <a href="docs/notebooks-mcp.md"><strong>Notebook MCP docs</strong></a> ·
   <a href="#api-overview"><strong>API</strong></a>
 </p>
+
+---
+
+## One-Line Quick Start
+
+Install Cascade LLM — **gateway + Studio + Local Engine + Services + Notebooks** — with a single command, then open **<http://localhost:3000>**. No Docker, no manual `.env` editing.
+
+### Linux, macOS & WSL2
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/netai369/cascade-llm/main/install.sh | bash
+```
+
+When piping the script, pass options after `bash -s --`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/netai369/cascade-llm/main/install.sh \
+  | bash -s -- --dir ~/cascade-llm --port 3000
+```
+
+| Option | What it does |
+|---|---|
+| `--dir <path>` | Install directory (default: `./cascade-llm`) |
+| `--port <port>` | Gateway and console port (default: `3000`) |
+| `--from-source` | Build the Rust binary locally (requires a Rust toolchain) instead of using a prebuilt release |
+| `--no-start` | Set everything up but do not start the stack (run `./start.sh` later) |
+
+### Windows (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/netai369/cascade-llm/main/install.ps1 | iex
+```
+
+To install inside **WSL2** instead of natively on Windows, pass the `-Wsl` switch:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/netai369/cascade-llm/main/install.ps1))) -Wsl
+```
+
+### What the installer sets up
+
+- **`.env` with randomly generated keys** — admin key/API key and standalone defaults, so the gateway is secured on first boot with nothing to edit by hand.
+- **`start.sh` / `stop.sh`** — start and stop the gateway and its managed local services without remembering command flags.
+- **A ready console at <http://localhost:3000>** — **Studio** (Chat, Image, Transcribe, Speech), **Local Engine** (hardware detection, `llama.cpp` and GGUF model management, slot switching), **Services** (Whisper STT, Supertonic TTS, Z-Image), and **Notebooks** (Kaggle / Colab MCP free-GPU backends).
+
+Going further — Docker Compose, building from source, and the full configuration reference — is covered in [Quick Start (Standalone)](#quick-start-standalone) below.
 
 ---
 
