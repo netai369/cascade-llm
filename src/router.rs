@@ -107,6 +107,35 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/api/services/:id/enable", post(crate::services::enable))
         .route("/web/api/services/:id/disable", post(crate::services::disable))
         .route("/api/services/:id/disable", post(crate::services::disable))
+        // Kaggle/Colab notebook hosting: credentials, launches and quota ticks.
+        .route(
+            "/web/api/notebooks/credentials",
+            put(crate::notebooks::save_credentials).post(crate::notebooks::save_credentials),
+        )
+        .route(
+            "/api/notebooks/credentials",
+            put(crate::notebooks::save_credentials).post(crate::notebooks::save_credentials),
+        )
+        .route("/web/api/notebooks/launch", post(crate::notebooks::launch))
+        .route("/api/notebooks/launch", post(crate::notebooks::launch))
+        .route(
+            "/web/api/notebooks/:id/stop",
+            post(crate::notebooks::stop),
+        )
+        .route("/api/notebooks/:id/stop", post(crate::notebooks::stop))
+        .route(
+            "/web/api/notebooks/:id/role",
+            post(crate::notebooks::set_role),
+        )
+        .route("/api/notebooks/:id/role", post(crate::notebooks::set_role))
+        .route(
+            "/web/api/notebooks/quota/tick",
+            post(crate::notebooks::quota_tick),
+        )
+        .route(
+            "/api/notebooks/quota/tick",
+            post(crate::notebooks::quota_tick),
+        )
         // Standalone local `llama.cpp` launcher mutations (admin-only).
         .route(
             "/web/api/local-engine/hardware/refresh",
@@ -256,6 +285,8 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/api/services", get(crate::services::list))
         .route("/web/api/services/:id/logs", get(crate::services::logs))
         .route("/api/services/:id/logs", get(crate::services::logs))
+        .route("/web/api/notebooks", get(crate::notebooks::status))
+        .route("/api/notebooks", get(crate::notebooks::status))
         // Standalone local engine read + Hugging Face GGUF catalog routes.
         .route("/web/api/local-engine/status", get(crate::local_runtime::status))
         .route("/api/local-engine/status", get(crate::local_runtime::status))

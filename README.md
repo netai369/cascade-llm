@@ -9,11 +9,29 @@
   <img src="https://img.shields.io/badge/License-MIT-teal" alt="MIT License">
   <img src="https://img.shields.io/badge/APIs-OpenAI%20%2B%20Anthropic-2dd4bf" alt="OpenAI and Anthropic Compatible">
   <img src="https://img.shields.io/badge/Storage-SQLite%20(Built--in)-38bdf8" alt="Built-in SQLite">
+  <img src="https://img.shields.io/badge/Studio-Chat%20%C2%B7%20Image%20%C2%B7%20Voice-8b5cf6" alt="Built-in Studio">
+  <img src="https://img.shields.io/badge/Notebooks-Kaggle%20%2B%20Colab-20beff" alt="Kaggle and Colab notebook backends">
 </p>
 
-**Cascade LLM** is a self-hosted, multi-modal AI gateway written in Rust (`axum` + `tokio`). Point your OpenAI SDKs, Anthropic clients (including Claude Code), voice pipelines, and RAG agents at **one stable endpoint** — and Cascade routes, balances, health-checks, adapts, and meters every call across local inference servers (vLLM, OpenVINO Model Server, llama.cpp, Ollama, MLX) and hosted cloud providers.
+**One Rust binary. Your entire AI stack.** Cascade LLM is a self-hosted, multi-modal AI gateway that is also a complete standalone AI workstation. Point your OpenAI SDKs, Anthropic clients (including Claude Code), voice pipelines, and RAG agents at **one stable endpoint** — then let Cascade route, balance, health-check, adapt, and meter every call across local GPUs and hosted providers.
 
-It ships as a **single standalone binary** with a **built-in Admin Web Console**, **Live Topology HUD**, **MD5 `.env` authentication**, and an **embedded SQLite store** — zero external runtime dependencies required.
+Out of the box, Cascade gives you:
+
+- **Zero-config local chat** — detects your hardware, installs a matching `llama.cpp` build, and searches/downloads GGUF models from Hugging Face. Pick a model, press start, chat.
+- **A built-in Studio** — **Chat**, **Image**, **Transcribe**, and **Speech** views in the same binary, talking to the exact same `/v1/*` endpoints your apps use.
+- **One-click voice & image** — Whisper large-v3-turbo **German** STT, Supertonic 3 TTS (de/en/fr/it), and POCKET Z-Image Turbo — installed, supervised, and routed for you.
+- **Free GPU when you need it** — turn **Kaggle** and **Google Colab** notebooks into routable backends through **MCP**, with automatic hosting, role assignment, a free-hours quota watcher, and auto-stop before you run out.
+- **Production plumbing included** — weighted round-robin or least-latency routing, health probes, circuit breakers, hot swaps, SSE normalization, SQLite usage metering, fair-share limits, and Prometheus metrics.
+
+It all ships as a **single standalone binary** with a **built-in Admin Web Console**, **Live Topology HUD**, **MD5 `.env` authentication**, and an **embedded SQLite store** — zero external runtime dependencies required.
+
+<p align="center">
+  <a href="#quick-start-standalone"><strong>Quick start</strong></a> ·
+  <a href="#one-stop-local-ai-no-docker-no-cloud"><strong>Local AI in one click</strong></a> ·
+  <a href="#free-gpu-notebooks-kaggle--colab-mcp"><strong>Free GPU notebooks</strong></a> ·
+  <a href="docs/notebooks-mcp.md"><strong>Notebook MCP docs</strong></a> ·
+  <a href="#api-overview"><strong>API</strong></a>
+</p>
 
 ---
 
@@ -22,6 +40,7 @@ It ships as a **single standalone binary** with a **built-in Admin Web Console**
 - **Developers running local or hybrid AI stacks** who want one unified endpoint for chat, Anthropic Messages, vision/OCR, embeddings, reranking, TTS/STT/diarization, realtime voice, and image/video generation.
 - **Teams mixing local GPUs and cloud APIs** who want runtime node pools, weighted round-robin or lowest-latency (EMA) selection, automatic health probing, circuit breakers, and zero-downtime hot swaps from a web UI.
 - **Cost-conscious & privacy-first deployments** that route simple prompts to fast small models, keep complex reasoning & tool calls on strong models, support strict local-only image policies (`CASCADE_IMAGE_MODE=local`), and optionally meter per-tenant usage.
+- **Hobbyists, students & researchers** who want a capable private setup without buying a GPU — run small models locally and burst to free Kaggle or Colab GPU notebooks through the built-in MCP notebook manager.
 - **Platform builders** needing per-tenant fair-share concurrency limits (`429 Retry-After`) and webhook-based usage accounting.
 
 Cascade is completely standalone out of the box and also serves as the central LLM entrypoint in [NetAI Stack SE](https://github.com/netai369).
@@ -30,12 +49,13 @@ Cascade is completely standalone out of the box and also serves as the central L
 
 ## Live Topology HUD & Admin Console
 
-Cascade includes a zero-CDN, single-page Admin Web Console served directly from the binary at **`/`** and **`/web/`** (dark & Nord light themes).
+Cascade includes a zero-CDN, single-page Admin Web Console served directly from the binary at **`/`** and **`/web/`** (dark & Nord light themes), with a full **Studio** for end users.
 
 <p align="center">
   <img src="docs/assets/cascade_hud.jpg" alt="Cascade LLM Live Topology HUD showing real-time endpoint ingress, routing strategy, active backends, and interactive request flow pulses" width="100%">
 </p>
 
+- **Studio**: Four production-ready views over the same gateway API — **Chat** (streaming responses, saved sessions, model/route selection), **Image** (prompt, size, seed, gallery), **Transcribe** (upload or microphone, Whisper German STT), and **Speech** (Supertonic TTS, voice/language pickers, in-browser WAV playback). What you try in Studio is exactly what your SDK gets.
 - **Overview**: Atomic gateway snapshot with request counts per `/v1/*` endpoint (including idle `0` rows), request origins (`x-request-origin`), fallback reasons, and a built-in **Routing self-test**.
 - **HUD Topology**: Interactive live canvas visualizing every ingress endpoint, the Cascade routing core, and downstream targets (Main LLM, Aux VLM, Embeddings/Rerank, Audio Pipeline, Doc OCR, External Providers) — with drag-and-drop nodes, zoom/pan, live traffic pulses, and an integrated **Send Ping** bar for testing chat, Anthropic Messages, TTS (plays returned WAV audio in browser), STT/diarization (via built-in `test-ping.wav`), embeddings, reranking, and model discovery.
 - **Backends**: Dynamic upstream registry across all 10 roles — add nodes directly in the UI, toggle active/inactive, adjust weights, inspect latency EMA & health status, trigger immediate health probes, and refresh upstream model IDs.
@@ -48,18 +68,23 @@ Cascade includes a zero-CDN, single-page Admin Web Console served directly from 
 
 ---
 
-## One-Stop Local Endpoints (no Docker, no stack)
+## One-Stop Local AI (no Docker, no cloud)
 
-Run the binary, open the console (**Local engine** tab) and flip a switch. Cascade downloads, runs, health-checks and routes each service — all behind the same OpenAI-compatible API:
+Run the binary, open the console (**Local engine** tab), and you have a working local AI stack. No compose file, no Python setup, no manual model plumbing.
+
+- **Chat in minutes, not weekends.** Cascade detects NVIDIA / AMD / Intel / Apple hardware, selects and manages a compatible `llama.cpp` build, and lets you pick a `.gguf` from disk or **search Hugging Face directly in the UI**. It downloads the quant, launches `llama-server`, health-checks it, and registers it as the `main` role — so `POST /v1/chat/completions` just works.
+- **Voice and image with one toggle each.** The console installs and supervises optional local services, then routes them through the normal `/v1/audio/*` and `/v1/images/generations` endpoints.
 
 | Switch | Endpoint | What runs | Footprint |
 |---|---|---|---|
-| **Chat models** | `/v1/chat/completions` | `llama.cpp` launched from the model picker or Hugging Face search (NVIDIA/AMD/Intel/Apple) | your GGUFs |
-| **Speech-to-text** | `/v1/audio/transcriptions` | Whisper large-v3-turbo German on Sherpa-ONNX (CPU, int8) | ~1.1 GB |
+| **Chat models** | `/v1/chat/completions` | `llama.cpp` launched from the model picker or Hugging Face GGUF search (NVIDIA/AMD/Intel/Apple) | your GGUFs |
+| **Speech-to-text** | `/v1/audio/transcriptions` | Whisper large-v3-turbo **German** on Sherpa-ONNX (CPU, int8) | ~1.1 GB |
 | **Text-to-speech** | `/v1/audio/speech` | Supertonic 3 on Sherpa-ONNX (de/en/fr/it, streaming) | ~350 MB |
 | **Image generation** | `/v1/images/generations` | [POCKET Z-Image Turbo](https://huggingface.co/FINAL-Bench/POCKET-Zimage-CPU) via stable-diffusion.cpp (CPU only) | ~6.4 GB, ~6.5 GB RAM |
 
 Services are off until you enable them (state survives restarts). Headless: `CASCADE_ENABLE_SERVICES=stt,tts,image` (or `all`) seeds the first boot; or `POST /web/api/services/{stt|tts|image}/enable|disable` with `x-cascade-admin-key`. Python services use a private `uv`-managed Python 3.12 inside `CASCADE_LOCAL_DATA_DIR`; nothing touches system Python.
+
+**Try the Studio.** Open `/web/` and use **Chat**, **Image**, **Transcribe**, or **Speech** without writing a client. The Studio is not a mock: it calls the same OpenAI-compatible routes your applications call, including streaming SSE, multipart audio upload, and base64 image responses.
 
 Verify a running install end-to-end (TTS → STT round trip, chat on every route, image):
 
@@ -67,7 +92,27 @@ Verify a running install end-to-end (TTS → STT round trip, chat on every route
 scripts/smoke.sh http://127.0.0.1:3000 --key "$CASCADE_ADMIN_KEY" --all
 ```
 
-> If Cascade saves you a docker-compose afternoon, a ⭐ on GitHub helps other people find it.
+## Free GPU Notebooks (Kaggle / Colab MCP)
+
+Need more GPU than your laptop has? Cascade can borrow free GPU hours from **Kaggle** and **Google Colab** and turn each notebook into a first-class backend — without manually copying tunnel URLs into config files.
+
+- **Kaggle MCP & Colab MCP** — Cascade runs configurable MCP servers as provider adapters. It launches a notebook, waits for the inference server inside it, and registers the resulting endpoint into the upstream registry.
+- **Automatic notebook hosting** — template → launch → bootstrap → tunnel → health check → registry node → heartbeat. Stopping the notebook removes the node again; crashed notebooks are detected and optionally restarted.
+- **Role assignment** — route a notebook to `main`, `auxiliary`, `ocr`, `extraction`, `rag_worker`, `embeddings`, `rerank`, `transcription`, `speech`, or `image`. Pool several free notebooks behind one role and let Cascade balance across them.
+- **Free-hours quota watcher** — tracks used and reserved GPU hours per provider/account, warns as you approach the free-tier limit, blocks new launches at the soft limit, and **auto-stops running notebooks** before the hard limit so you never wake up to a locked account.
+- **No secrets in the browser** — MCP commands and provider credentials stay server-side and are masked on every read endpoint.
+
+```bash
+# Launch a Kaggle notebook as the main chat backend.
+curl -X POST http://localhost:3000/web/api/notebooks \
+  -H "x-cascade-admin-key: $CASCADE_ADMIN_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"provider":"kaggle","role":"main","template":"llama-cpp","gpu":"T4x2","auto_stop":true}'
+```
+
+Full lifecycle, MCP configuration, quota policies, and the complete `/web/api/notebooks*` API: [`docs/notebooks-mcp.md`](docs/notebooks-mcp.md).
+
+> If Cascade saves you a docker-compose afternoon — or a GPU bill — a ⭐ on GitHub helps other people find it.
 
 ## Quick Start (Standalone)
 
@@ -164,6 +209,12 @@ When `CASCADE_STANDALONE=true`:
 - **`GET /v1/realtime`** — OpenAI-Realtime-compatible WebSocket proxy to realtime STT backends.
 - **`POST /v1/images/generations`** & **`POST /v1/video/generations`** — Image and video generation with configurable local/free fallback policy (`CASCADE_IMAGE_MODE`).
 - **`POST /v1/rag/extract`** & **`POST /extraction/v1/chat/completions`** — Dedicated RAG worker pool (`rag_worker`) and knowledge extraction endpoints.
+
+### Free GPU Notebook Backends (MCP)
+- **Kaggle & Colab adapters** — launch free GPU notebooks through configurable MCP servers, bootstrap an OpenAI-compatible inference server, discover its tunnel URL, and register it as a normal upstream node.
+- **Automatic hosting** — lifecycle states, bootstrap sentinels, heartbeat, health probes, restart-on-failure, drain-before-stop, and boot-time reconciliation after a gateway restart.
+- **Role assignment** — place a notebook in any of the 10 roles and pool multiple notebooks behind one role with weighted or least-latency selection.
+- **Quota watcher** — track used/reserved GPU hours per provider account, project burn rate, warn at 80%, block launches at 90%, and auto-stop at 95% (all configurable). See [`docs/notebooks-mcp.md`](docs/notebooks-mcp.md).
 
 ### Intelligent Routing, Multimodal Pipelines & Upstreams
 - **10 Dynamic Upstream Roles** (`main`, `auxiliary`, `ocr`, `extraction`, `rag_worker`, `embeddings`, `rerank`, `transcription`, `speech`, `image`) — registry nodes always take priority over static environment fallbacks, with automatic URL path normalization and role-aware health probing (`/health` for LLM/OCR/RAG nodes, `/v1/models` for audio/image/vector nodes).
@@ -262,11 +313,20 @@ flowchart LR
 | `POST` | `/web/api/providers/:id/test` | Live chat probe for a saved provider (admin) |
 | `GET` / `PUT` | `/web/api/settings` | Read or update live routing & audio settings (admin for writes) |
 | `PUT` | `/web/api/routing-strategy` | Set live node selection strategy (`round_robin` \| `least_latency`, admin) |
+| `GET` / `POST` | `/web/api/notebooks` | List or launch Kaggle / Colab notebook backends (admin) |
+| `GET` / `DELETE` | `/web/api/notebooks/{id}` | Inspect, stop, and remove a notebook (admin) |
+| `POST` | `/web/api/notebooks/{id}/start` · `/stop` · `/restart` · `/assign` · `/probe` | Notebook lifecycle, role assignment, and health probe (admin) |
+| `GET` | `/web/api/notebooks/{id}/logs` | Bootstrap/runtime logs with secrets redacted (admin) |
+| `GET` / `PUT` | `/web/api/notebooks/settings` | MCP provider configuration and notebook defaults (admin) |
+| `GET` / `PUT` | `/web/api/notebooks/quota` | Free-hours quota usage and limits (admin) |
+| `POST` | `/web/api/notebooks/quota/reset` | Reset a quota period after the provider resets (admin) |
+| `GET` | `/web/api/notebooks/providers` | MCP server and account status (admin) |
+| `POST` | `/web/api/notebooks/reconcile` | Reconcile registry nodes with live notebooks (admin) |
 | `GET` | `/api/v1/admin/usage` | Usage metering summary (admin) |
 | `GET` | `/web/docs/routing-settings.md`, `/web/docs/dynamic-upstreams.md`, `/web/docs/anthropic-api.md` | Built-in markdown documentation endpoints |
 | `GET` | `/web/metrics`, `/metrics` | Prometheus metrics |
 
-Further API references: [`docs/dynamic-upstreams.md`](docs/dynamic-upstreams.md), [`docs/anthropic-api.md`](docs/anthropic-api.md), [`docs/routing-settings.md`](docs/routing-settings.md).
+Further API references: [`docs/dynamic-upstreams.md`](docs/dynamic-upstreams.md), [`docs/anthropic-api.md`](docs/anthropic-api.md), [`docs/routing-settings.md`](docs/routing-settings.md), [`docs/notebooks-mcp.md`](docs/notebooks-mcp.md).
 
 ---
 
@@ -379,6 +439,22 @@ upstreams:
 | `CASCADE_LOCAL_DATA_DIR` | `/data/local-engine` or `./.cascade-local` | Storage directory for one-click downloaded `llama.cpp` runtime binaries |
 | `HF_TOKEN` | unset | Optional Hugging Face token for gated GGUF search and `llama-server -hf` downloads |
 | `RUST_LOG` | `info` | Tracing log filter |
+
+### Notebook Hosting (Kaggle / Colab MCP)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `CASCADE_NOTEBOOKS_ENABLED` | `false` | Enable the notebook manager, MCP adapters, and `/web/api/notebooks*` mutations |
+| `KAGGLE_MCP_COMMAND` / `KAGGLE_MCP_ARGS` | `kaggle-mcp` / empty | MCP server command (and JSON/space-separated args) for the Kaggle adapter |
+| `COLAB_MCP_COMMAND` / `COLAB_MCP_ARGS` | `colab-mcp` / empty | MCP server command (and args) for the Colab adapter |
+| `KAGGLE_USERNAME` / `KAGGLE_KEY` | unset | Kaggle credentials passed to the MCP server; never returned by the API |
+| `COLAB_ACCESS_TOKEN` | unset | Colab runtime/session token passed to the MCP server |
+| `CASCADE_NOTEBOOK_QUOTA_HOURS` | `30` (Kaggle) | Default free GPU-hour budget per provider period (`0` disables the watcher) |
+| `CASCADE_NOTEBOOK_QUOTA_WARN_PCT` | `80` | Warn threshold as a percentage of the free-hour budget |
+| `CASCADE_NOTEBOOK_QUOTA_STOP_NEW_PCT` | `90` | Refuse new notebook launches at/above this usage |
+| `CASCADE_NOTEBOOK_QUOTA_STOP_PCT` | `95` | Auto-stop threshold; running notebooks are drained and stopped at/above this usage |
+| `CASCADE_NOTEBOOK_QUOTA_CHECK_SECS` | `60` | Quota watcher and notebook heartbeat interval |
+| `CASCADE_NOTEBOOK_PUBLIC_URL_TEMPLATE` | unset | Optional tunnel template, e.g. `https://{port}.{host}`; otherwise the notebook prints its own public URL |
 
 ### Optional NetAI Stack Integrations
 

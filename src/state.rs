@@ -344,6 +344,8 @@ pub struct GatewayState {
     /// Standalone cross-platform `llama.cpp` launcher and hardware detector.
     pub local_runtime: Arc<crate::local_runtime::LocalRuntimeManager>,
     pub services: Arc<crate::services::ServicesManager>,
+    /// Kaggle/Colab notebook hosting, MCP/REST credentials and quota watcher.
+    pub notebooks: Arc<crate::notebooks::NotebooksManager>,
     /// Short-lived cache for Hugging Face GGUF search and file metadata.
     pub hf_cache: Cache<String, serde_json::Value>,
 }
@@ -538,6 +540,7 @@ impl GatewayState {
             admin_sessions: Arc::new(crate::auth::AdminSessionStore::new()),
             local_runtime: Arc::new(crate::local_runtime::LocalRuntimeManager::new()),
             services: Arc::new(crate::services::ServicesManager::new()),
+            notebooks: Arc::new(crate::notebooks::NotebooksManager::new()),
             hf_cache: Cache::builder()
                 .max_capacity(256)
                 .time_to_live(Duration::from_secs(300))

@@ -1,27 +1,29 @@
 #!/usr/bin/env bash
 # Live endpoint smoke test for a running Cascade LLM (standalone or stack).
 #
-#   scripts/smoke.sh [BASE_URL] [--key ADMIN_KEY] [--chat] [--speech] [--image] [--all]
+#   scripts/smoke.sh [BASE_URL] [--key ADMIN_KEY] [--chat] [--speech] [--image] [--notebooks] [--all]
 #
 # Always checks health, console, overview, local engine and services APIs.
 # Optional probes (they need the matching model/service to be running):
-#   --chat    POST /v1/chat/completions for the default, "aux" and "main" routes
-#   --speech  TTS -> STT round trip: synthesize German text, transcribe it back
-#   --image   POST /v1/images/generations (slow on CPU: ~1-3 minutes)
+#   --chat      POST /v1/chat/completions for the default, "aux" and "main" routes
+#   --speech    TTS -> STT round trip: synthesize German text, transcribe it back
+#   --image     POST /v1/images/generations (slow on CPU: ~1-3 minutes)
+#   --notebooks GET /web/api/notebooks and /api/notebooks
 # Exit code = number of failed checks. Needs only bash + curl.
 set -u
 
 BASE="http://127.0.0.1:3000"
 KEY="${CASCADE_ADMIN_KEY:-}"
-DO_CHAT=0 DO_SPEECH=0 DO_IMAGE=0
+DO_CHAT=0 DO_SPEECH=0 DO_IMAGE=0 DO_NOTEBOOKS=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --key) KEY="$2"; shift ;;
     --chat) DO_CHAT=1 ;;
     --speech) DO_SPEECH=1 ;;
     --image) DO_IMAGE=1 ;;
-    --all) DO_CHAT=1 DO_SPEECH=1 DO_IMAGE=1 ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    --notebooks) DO_NOTEBOOKS=1 ;;
+    --all) DO_CHAT=1 DO_SPEECH=1 DO_IMAGE=1 DO_NOTEBOOKS=1 ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     http*) BASE="${1%/}" ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -63,6 +65,12 @@ for id in stt tts image; do has "\"id\":\"$id\"" && ok "service '$id' listed" ||
 T=15 check "unknown service rejected" 404 -X POST "${AUTH[@]}" "$BASE/web/api/services/nope/enable"
 if [ -n "$KEY" ]; then
   T=15 check "service toggle requires admin key" 403 -X POST "$BASE/web/api/services/stt/disable"
+fi
+
+if [ "$DO_NOTEBOOKS" = 1 ]; then
+  echo "[notebooks]"
+  check "GET /web/api/notebooks" 200 "${AUTH[@]}" "$BASE/web/api/notebooks"
+  check "GET /api/notebooks" 200 "${AUTH[@]}" "$BASE/api/notebooks"
 fi
 
 if [ "$DO_CHAT" = 1 ]; then

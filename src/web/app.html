@@ -671,6 +671,7 @@
       <button class="tab" data-view="backends"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><circle cx="7" cy="7" r=".8"/><circle cx="7" cy="17" r=".8"/></svg></span><span data-i18n="cascade.nav.backends">Backends</span><span class="count" id="cnt-backends">–</span></button>
       <button class="tab" data-view="engine"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span><span data-i18n="cascade.nav.engine">Local engine</span></button>
       <button class="tab" data-view="fleet"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1.5"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/></svg></span><span data-i18n="cascade.nav.fleet">GPU fleet</span><span class="count" id="cnt-fleet">–</span></button>
+      <button class="tab" data-view="notebooks"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M8 7h8M8 11h6"/></svg></span><span>Cloud notebooks</span><span class="count" id="cnt-notebooks">–</span></button>
       <div class="grp" data-i18n="cascade.nav.supply">Supply</div>
       <button class="tab" data-view="providers"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg></span><span data-i18n="cascade.nav.providers">Providers</span><span class="count" id="cnt-providers">–</span></button>
       <button class="tab" data-view="models"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 21 7 21 17 12 22 3 17 3 7"/><path d="M3 7l9 5 9-5M12 12v10"/></svg></span><span data-i18n="cascade.nav.models">Models</span><span class="count" id="cnt-models">–</span></button>
@@ -1478,6 +1479,122 @@
           <div id="fl-rules"><div class="state loading">Loading rules…</div></div>
         </div>
 
+      </section>
+
+      <!-- ============================ CLOUD NOTEBOOKS ============================ -->
+      <section class="view" id="view-notebooks">
+        <h1>Cloud notebooks</h1>
+        <p class="sub">Run gateway-routed models on Kaggle or Google Colab notebooks with managed credentials, quota limits, and idle auto-stop.</p>
+
+        <div class="panel">
+          <h2>
+            <span>Provider credentials</span>
+            <span class="spacer"></span>
+            <button class="btn sm" id="nb-refresh">Refresh</button>
+          </h2>
+          <p class="small muted" style="margin-bottom:.8rem">Credentials are stored server-side. This UI only shows masked status and never reads secret values back.</p>
+          <div id="nb-creds-status" class="btn-row" style="margin-bottom:.8rem"></div>
+          <div class="grid2">
+            <div class="panel" style="box-shadow:none">
+              <h2>Kaggle</h2>
+              <div class="f-row">
+                <label class="f"><span>Username</span><input type="text" id="nb-kaggle-user" placeholder="kaggle username" autocomplete="off"></label>
+                <label class="f"><span>API key</span><input type="password" id="nb-kaggle-key" placeholder="(unchanged if blank)" autocomplete="off"></label>
+              </div>
+              <div class="btn-row">
+                <button class="btn sm primary" id="nb-save-kaggle">Save Kaggle credentials</button>
+                <span class="small faint" id="nb-kaggle-hint"></span>
+              </div>
+            </div>
+            <div class="panel" style="box-shadow:none">
+              <h2>Google Colab</h2>
+              <div class="f-row">
+                <label class="f"><span>Account / label</span><input type="text" id="nb-colab-account" placeholder="account label" autocomplete="off"></label>
+                <label class="f"><span>API token</span><input type="password" id="nb-colab-token" placeholder="(unchanged if blank)" autocomplete="off"></label>
+              </div>
+              <div class="btn-row">
+                <button class="btn sm primary" id="nb-save-colab">Save Colab credentials</button>
+                <span class="small faint" id="nb-colab-hint"></span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h2>
+            <span>Free hours &amp; idle auto-stop</span>
+            <span class="spacer"></span>
+            <span class="hint">quota protects free-tier usage</span>
+          </h2>
+          <div id="nb-quota"><div class="state loading">Loading quota…</div></div>
+          <div class="f-row" style="margin-top:.8rem;align-items:end">
+            <label class="f"><span>Idle timeout (seconds)</span><input type="number" id="nb-idle-timeout" min="60" step="60" value="1800"></label>
+            <label class="f"><span>Auto-stop</span>
+              <select id="nb-auto-stop">
+                <option value="true">Enabled</option>
+                <option value="false">Disabled</option>
+              </select>
+            </label>
+            <div class="btn-row" style="padding-bottom:.05rem">
+              <button class="btn" id="nb-save-quota">Save controls</button>
+              <button class="btn sm" id="nb-quota-tick">Run quota tick</button>
+            </div>
+          </div>
+          <div class="small faint" id="nb-quota-note" style="margin-top:.5rem">Auto-stop and timeout are applied to new launches; use the quota tick to enforce limits on active instances.</div>
+        </div>
+
+        <div class="panel">
+          <h2>Launch notebook model</h2>
+          <div class="f-row">
+            <label class="f"><span>Provider</span>
+              <select id="nb-provider">
+                <option value="kaggle">Kaggle</option>
+                <option value="colab">Colab</option>
+              </select>
+            </label>
+            <label class="f"><span>Role</span>
+              <select id="nb-role">
+                <option value="main">main</option>
+                <option value="auxiliary">auxiliary</option>
+                <option value="ocr">ocr</option>
+                <option value="image">image</option>
+                <option value="transcription">transcription</option>
+                <option value="speech">speech</option>
+              </select>
+            </label>
+            <label class="f"><span>Accelerator</span>
+              <select id="nb-accelerator">
+                <option value="">Default</option>
+                <option value="t4">T4</option>
+                <option value="p100">P100</option>
+                <option value="l4">L4</option>
+                <option value="a100">A100</option>
+              </select>
+            </label>
+          </div>
+          <div class="f-row">
+            <label class="f"><span>Model</span><input type="text" id="nb-model" placeholder="model name / repo" autocomplete="off"></label>
+            <label class="f"><span>Endpoint URL (optional)</span><input type="text" id="nb-endpoint-url" placeholder="https://... (if already known)" autocomplete="off"></label>
+          </div>
+          <div class="f-row">
+            <label class="f"><span>Idle timeout (seconds)</span><input type="number" id="nb-launch-idle-timeout" min="60" step="60" value="1800"></label>
+            <label class="f"><span>Auto-stop</span>
+              <select id="nb-launch-auto-stop">
+                <option value="true">Enabled</option>
+                <option value="false">Disabled</option>
+              </select>
+            </label>
+          </div>
+          <div class="btn-row">
+            <button class="btn primary" id="nb-launch">Launch notebook</button>
+            <span class="small faint" id="nb-launch-status"></span>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h2><span>Active notebook instances</span><span class="spacer"></span><span class="hint">live role switch and stop</span></h2>
+          <div id="nb-instances"><div class="state loading">Loading notebook instances…</div></div>
+        </div>
       </section>
 
       <!-- ============================ PROVIDERS ============================ -->
@@ -2424,7 +2541,7 @@ async function refreshView(name) {
   const fn = ({
     chat: refreshChat, image: refreshImageStudio, transcribe: refreshTranscribeStudio, speech: refreshSpeechStudio,
     overview: refreshOverview, hud: refreshHud, backends: refreshBackends, engine: refreshEngine,
-    fleet: refreshFleet, providers: refreshProviders, models: refreshModels,
+    fleet: refreshFleet, notebooks: refreshNotebooks, providers: refreshProviders, models: refreshModels,
     access: refreshAccess, routing: refreshSettings, diagnostics: refreshDiagnostics,
   })[name];
   if (!fn) return;
@@ -6886,6 +7003,410 @@ async function saveRouting() {
 }
 $("#st-save").addEventListener("click", saveRouting);
 
+/* =========================================================================
+ * CLOUD NOTEBOOKS (Kaggle & Colab)
+ * ========================================================================= */
+let notebooksCache = null;
+
+function nbProviderLabel(p) {
+  const v = String(p || "").toLowerCase();
+  if (v === "kaggle") return "Kaggle";
+  if (v === "colab") return "Colab";
+  return p || "Unknown";
+}
+
+function nbStatusBadge(status) {
+  const s = String(status || "").toLowerCase();
+  if (["running", "active", "ready", "serving"].includes(s)) return badge(status, "ok");
+  if (["starting", "launching", "pending", "provisioning", "queued"].includes(s)) return badge(status, "warn");
+  if (["stopped", "stopping", "terminated", "done", "exited"].includes(s)) return badge(status, "idle");
+  if (["failed", "error", "lost"].includes(s)) return badge(status, "err");
+  return badge(status || "unknown", "idle");
+}
+
+function nbQuotaBar(label, used, limit) {
+  const u = Number(used);
+  const l = Number(limit);
+  const hasNums = Number.isFinite(u) && Number.isFinite(l) && l > 0;
+  const pct = hasNums ? Math.max(0, Math.min(100, (u / l) * 100)) : 0;
+  const over = hasNums && u > l;
+  const track = el("div", {
+    style: {
+      width: "100%", height: "10px", borderRadius: "999px",
+      background: "var(--table-row-border)", overflow: "hidden",
+    },
+  }, [el("div", {
+    style: {
+      width: pct + "%", height: "100%",
+      background: over ? "var(--error)" : (pct > 85 ? "var(--running)" : "var(--accent)"),
+      transition: "width .2s ease",
+    },
+  })]);
+  const text = hasNums
+    ? `${u.toFixed(1)} / ${l.toFixed(1)} h used (${Math.max(0, l - u).toFixed(1)} h left)`
+    : "No quota data";
+  return el("div", { style: { marginBottom: ".7rem" } }, [
+    el("div", { class: "row", style: { justifyContent: "space-between", gap: ".6rem", marginBottom: ".25rem" } }, [
+      el("strong", { text: label }),
+      el("span", { class: "small muted", text: text }),
+    ]),
+    track,
+  ]);
+}
+
+function renderNotebookQuota(quota) {
+  const host = $("#nb-quota");
+  clear(host);
+  if (!quota || (typeof quota === "object" && Object.keys(quota).length === 0)) {
+    emptyState(host, "No quota information", "The gateway did not report free-hour quota data.");
+    return;
+  }
+
+  if (typeof quota.idle_timeout_secs === "number") {
+    const idle = $("#nb-idle-timeout");
+    if (idle && document.activeElement !== idle) idle.value = String(quota.idle_timeout_secs);
+    const launchIdle = $("#nb-launch-idle-timeout");
+    if (launchIdle && document.activeElement !== launchIdle) launchIdle.value = String(quota.idle_timeout_secs);
+  }
+  if (typeof quota.auto_stop_enabled === "boolean") {
+    const as = $("#nb-auto-stop");
+    if (as && document.activeElement !== as) as.value = quota.auto_stop_enabled ? "true" : "false";
+    const launchAs = $("#nb-launch-auto-stop");
+    if (launchAs && document.activeElement !== launchAs) launchAs.value = quota.auto_stop_enabled ? "true" : "false";
+  }
+
+  const providers = (quota.providers && typeof quota.providers === "object") ? quota.providers : null;
+  const entries = [];
+  if (providers) {
+    for (const [k, v] of Object.entries(providers)) {
+      const used = v?.used_hours ?? v?.used ?? v?.consumed_hours;
+      const limit = v?.limit_hours ?? v?.limit ?? v?.total_hours ?? v?.free_hours;
+      entries.push([nbProviderLabel(k), used, limit, v]);
+    }
+  } else {
+    for (const name of ["kaggle", "colab"]) {
+      const v = quota[name];
+      if (v && typeof v === "object") {
+        const used = v.used_hours ?? v.used ?? v.consumed_hours;
+        const limit = v.limit_hours ?? v.limit ?? v.total_hours ?? v.free_hours;
+        entries.push([nbProviderLabel(name), used, limit, v]);
+      } else {
+        const used = quota[name + "_used_hours"] ?? quota[name + "_used"];
+        const limit = quota[name + "_limit_hours"] ?? quota[name + "_limit"] ?? quota[name + "_free_hours"];
+        if (used !== undefined || limit !== undefined) entries.push([nbProviderLabel(name), used, limit, null]);
+      }
+    }
+  }
+
+  if (!entries.length) {
+    // Fallback: render any numeric pair-like fields
+    const known = [["Kaggle", quota.kaggle_hours_used ?? quota.used_kaggle_hours, quota.kaggle_hours_limit ?? quota.kaggle_free_hours],
+                   ["Colab", quota.colab_hours_used ?? quota.used_colab_hours, quota.colab_hours_limit ?? quota.colab_free_hours]];
+    known.forEach(([label, used, limit]) => {
+      if (used !== undefined || limit !== undefined) entries.push([label, used, limit, null]);
+    });
+  }
+
+  if (entries.length) {
+    entries.forEach(([label, used, limit]) => host.append(nbQuotaBar(label, used, limit)));
+  } else {
+    host.append(el("div", { class: "small muted", text: "Quota details unavailable." }));
+  }
+
+  const meta = [];
+  if (quota.reset_at) meta.push("Resets: " + fmtWhen(quota.reset_at));
+  if (quota.period) meta.push("Period: " + String(quota.period));
+  if (quota.note) meta.push(String(quota.note));
+  if (typeof quota.auto_stop_enabled === "boolean") meta.push("Auto-stop default: " + (quota.auto_stop_enabled ? "enabled" : "disabled"));
+  if (typeof quota.idle_timeout_secs === "number") meta.push("Idle timeout: " + quota.idle_timeout_secs + "s");
+  if (meta.length) host.append(el("div", { class: "small faint", text: meta.join(" · ") }));
+}
+
+function renderNotebookCreds(providers) {
+  const host = $("#nb-creds-status");
+  clear(host);
+  const list = Array.isArray(providers) ? providers : [];
+  const byName = {};
+  list.forEach((p) => { if (p && p.provider) byName[String(p.provider).toLowerCase()] = p; });
+
+  const renderOne = (name, key) => {
+    const p = byName[key] || {};
+    const configured = Boolean(p.configured ?? p.has_credentials ?? p.has_key ?? p.has_token ?? p.ready);
+    const pill = badge(configured ? (name + " configured") : (name + " not configured"), configured ? "ok" : "warn");
+    host.append(pill);
+    const masked = p.masked_key || p.key_masked || p.masked_token || p.token_masked || p.masked_secret;
+    if (masked) host.append(el("span", { class: "small muted mono", text: name + ": " + String(masked) }));
+    const user = p.username || p.account || p.user || p.masked_username || p.masked_account;
+    if (user) host.append(el("span", { class: "small muted", text: name + " user: " + String(user) }));
+    const hint = key === "kaggle" ? $("#nb-kaggle-hint") : $("#nb-colab-hint");
+    if (hint) hint.textContent = configured ? "Credentials configured." : "No credentials configured.";
+    if (key === "kaggle") {
+      const input = $("#nb-kaggle-user");
+      if (input && !input.value && p.username) input.value = String(p.username);
+    }
+    if (key === "colab") {
+      const input = $("#nb-colab-account");
+      if (input && !input.value && (p.account || p.username)) input.value = String(p.account || p.username);
+    }
+  };
+
+  renderOne("Kaggle", "kaggle");
+  renderOne("Colab", "colab");
+
+  if (!list.length) {
+    host.append(el("span", { class: "small faint", text: "No provider status reported." }));
+  }
+}
+
+function renderNotebookInstances(instances) {
+  const host = $("#nb-instances");
+  clear(host);
+  const list = Array.isArray(instances) ? instances : [];
+  $("#cnt-notebooks").textContent = String(list.length);
+
+  if (!list.length) {
+    emptyState(host, "No notebook instances", "Launch a Kaggle or Colab notebook to see it here.");
+    return;
+  }
+
+  const t = el("table", {}, [el("thead", {}, [el("tr", {}, [
+    el("th", { text: "Provider" }),
+    el("th", { text: "Model / endpoint" }),
+    el("th", { text: "Role" }),
+    el("th", { text: "State" }),
+    el("th", { text: "Auto-stop" }),
+    el("th", { text: "Age" }),
+    el("th", { text: "" }),
+  ])])]);
+  const tb = el("tbody");
+
+  list.forEach((inst) => {
+    const id = String(inst.id ?? inst.instance_id ?? inst.name ?? "");
+    const provider = inst.provider || inst.source || "";
+    const model = inst.model || inst.model_name || inst.model_id || "(no model)";
+    const endpoint = inst.endpoint_url || inst.url || inst.base_url || "";
+    const role = inst.role || inst.use_as || "main";
+    const status = inst.status || inst.state || "unknown";
+    const autoStop = inst.auto_stop_enabled;
+    const idleTimeout = inst.idle_timeout_secs ?? inst.idle_timeout_seconds;
+    const created = inst.created_at || inst.started_at || inst.launched_at;
+
+    const roleSel = el("select", { class: "inline-edit", attrs: { "aria-label": "Role for " + (id || "notebook") } }, [
+      ["main", "main"], ["auxiliary", "auxiliary"], ["ocr", "ocr"],
+      ["image", "image"], ["transcription", "transcription"], ["speech", "speech"],
+    ].map(([value, label]) => {
+      const opt = el("option", { text: label, attrs: { value } });
+      if (value === role) opt.selected = true;
+      return opt;
+    }));
+    roleSel.addEventListener("change", () => switchNotebookRole(id, roleSel.value, roleSel));
+
+    const stopBtn = el("button", {
+      class: "btn sm danger",
+      text: "Stop",
+      on: { click: () => stopNotebook(id, stopBtn) },
+    });
+    const isStopped = ["stopped", "stopping", "terminated", "done", "exited"].includes(String(status).toLowerCase());
+    if (isStopped || !id) stopBtn.disabled = true;
+
+    const autoStopText = (autoStop === true ? "on" : autoStop === false ? "off" : "—")
+      + (idleTimeout ? ` (${idleTimeout}s)` : "");
+
+    tb.append(el("tr", {}, [
+      el("td", {}, [badge(nbProviderLabel(provider), "info")]),
+      el("td", {}, [
+        el("div", { text: String(model) }),
+        endpoint ? el("div", { class: "small faint mono", text: String(endpoint) }) : null,
+        id ? el("div", { class: "small faint mono", text: id }) : null,
+      ]),
+      el("td", {}, [roleSel]),
+      el("td", { class: "nowrap" }, [nbStatusBadge(status), inst.accelerator ? el("div", { class: "small faint", text: String(inst.accelerator) }) : null]),
+      el("td", { class: "small muted", text: autoStopText }),
+      el("td", { class: "small muted", text: created ? fmtAge(created) : "—" }),
+      el("td", { class: "nowrap" }, [stopBtn]),
+    ]));
+  });
+
+  t.append(tb);
+  host.append(el("div", { class: "tw" }, [t]));
+}
+
+async function refreshNotebooks() {
+  const host = $("#nb-instances");
+  if (host && host.dataset.ready !== "1") loading(host, "Loading notebook instances…");
+  let d;
+  try {
+    d = await api("/web/api/notebooks");
+    notebooksCache = d;
+  } catch (e) {
+    errorState($("#nb-quota"), e);
+    errorState(host, e);
+    const creds = $("#nb-creds-status");
+    if (creds) { clear(creds).append(el("span", { class: "small muted", text: "Unable to load notebook status." })); }
+    $("#cnt-notebooks").textContent = "–";
+    return;
+  }
+  renderNotebookCreds(d.providers);
+  renderNotebookQuota(d.quota);
+  renderNotebookInstances(d.instances);
+}
+
+async function saveNotebookCreds(provider) {
+  const btn = provider === "kaggle" ? $("#nb-save-kaggle") : $("#nb-save-colab");
+  const body = { provider };
+  if (provider === "kaggle") {
+    const username = $("#nb-kaggle-user").value.trim();
+    const apiKey = $("#nb-kaggle-key").value;
+    if (username) body.username = username;
+    if (apiKey) body.api_key = apiKey;
+  } else {
+    const account = $("#nb-colab-account").value.trim();
+    const token = $("#nb-colab-token").value;
+    if (account) body.account = account;
+    if (token) body.token = token;
+  }
+  if (btn) btn.disabled = true;
+  try {
+    await api("/web/api/notebooks/credentials", { method: "PUT", body });
+    if (provider === "kaggle") $("#nb-kaggle-key").value = "";
+    if (provider === "colab") $("#nb-colab-token").value = "";
+    toast(nbProviderLabel(provider) + " credentials saved.");
+    await refreshNotebooks();
+  } catch (e) {
+    toast("Save credentials failed: " + e.message, "err", 8000);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function launchNotebook() {
+  const btn = $("#nb-launch");
+  const status = $("#nb-launch-status");
+  const model = $("#nb-model").value.trim();
+  const provider = $("#nb-provider").value;
+  if (!model) { toast("Model is required to launch a notebook.", "warn"); return; }
+  const body = {
+    provider,
+    model,
+    role: $("#nb-role").value,
+    auto_stop_enabled: $("#nb-launch-auto-stop").value === "true",
+  };
+  const accelerator = $("#nb-accelerator").value.trim();
+  if (accelerator) body.accelerator = accelerator;
+  const endpointUrl = $("#nb-endpoint-url").value.trim();
+  if (endpointUrl) body.endpoint_url = endpointUrl;
+  const idleTimeout = parseInt($("#nb-launch-idle-timeout").value, 10);
+  if (Number.isFinite(idleTimeout) && idleTimeout > 0) body.idle_timeout_secs = idleTimeout;
+
+  if (btn) btn.disabled = true;
+  if (status) status.textContent = "Launching…";
+  try {
+    await api("/web/api/notebooks/launch", { method: "POST", body, timeout: 60000 });
+    toast("Notebook launch requested.");
+    if (status) status.textContent = "Launch requested.";
+    $("#nb-model").value = "";
+    $("#nb-endpoint-url").value = "";
+    await refreshNotebooks();
+  } catch (e) {
+    if (status) status.textContent = "Launch failed: " + e.message;
+    toast("Launch failed: " + e.message, "err", 8000);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function switchNotebookRole(id, role, selectEl) {
+  if (!id) { toast("Notebook id is missing.", "err"); return; }
+  if (selectEl) selectEl.disabled = true;
+  try {
+    await api("/web/api/notebooks/" + encodeURIComponent(id) + "/role", {
+      method: "POST",
+      body: { role },
+    });
+    toast("Notebook role updated.");
+    await refreshNotebooks();
+  } catch (e) {
+    toast("Role switch failed: " + e.message, "err", 8000);
+    await refreshNotebooks().catch(() => {});
+  } finally {
+    if (selectEl) selectEl.disabled = false;
+  }
+}
+
+async function stopNotebook(id, btn) {
+  if (!id) { toast("Notebook id is missing.", "err"); return; }
+  if (!confirm("Stop notebook " + id + "?")) return;
+  if (btn) btn.disabled = true;
+  try {
+    await api("/web/api/notebooks/" + encodeURIComponent(id) + "/stop", { method: "POST", body: {} });
+    toast("Notebook stop requested.");
+    await refreshNotebooks();
+  } catch (e) {
+    toast("Stop failed: " + e.message, "err", 8000);
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function saveNotebookQuotaControls() {
+  const btn = $("#nb-save-quota");
+  const idleTimeout = parseInt($("#nb-idle-timeout").value, 10);
+  const autoStop = $("#nb-auto-stop").value === "true";
+  if (Number.isFinite(idleTimeout) && idleTimeout > 0) {
+    $("#nb-launch-idle-timeout").value = String(idleTimeout);
+  }
+  $("#nb-launch-auto-stop").value = autoStop ? "true" : "false";
+  const settings = { idle_timeout_secs: Number.isFinite(idleTimeout) ? idleTimeout : 1800, auto_stop_enabled: autoStop };
+  try { localStorage.setItem("cascade.notebook.controls", JSON.stringify(settings)); } catch { /* local only */ }
+  if (btn) btn.disabled = true;
+  try {
+    // Best-effort persistence when backend supports it; launch always uses local controls.
+    await api("/web/api/notebooks/quota", { method: "PUT", body: settings }).catch(() => null);
+    toast("Notebook auto-stop controls saved.");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function runNotebookQuotaTick() {
+  const btn = $("#nb-quota-tick");
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api("/web/api/notebooks/quota/tick", { method: "POST", body: {} });
+    const msg = r && (r.message || r.status) ? String(r.message || r.status) : "Quota tick completed.";
+    toast(msg);
+    await refreshNotebooks();
+  } catch (e) {
+    toast("Quota tick failed: " + e.message, "err", 8000);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function initNotebookControls() {
+  try {
+    const raw = localStorage.getItem("cascade.notebook.controls");
+    if (!raw) return;
+    const s = JSON.parse(raw);
+    if (s && Number.isFinite(Number(s.idle_timeout_secs))) {
+      const v = String(Number(s.idle_timeout_secs));
+      if ($("#nb-idle-timeout")) $("#nb-idle-timeout").value = v;
+      if ($("#nb-launch-idle-timeout")) $("#nb-launch-idle-timeout").value = v;
+    }
+    if (s && typeof s.auto_stop_enabled === "boolean") {
+      const v = s.auto_stop_enabled ? "true" : "false";
+      if ($("#nb-auto-stop")) $("#nb-auto-stop").value = v;
+      if ($("#nb-launch-auto-stop")) $("#nb-launch-auto-stop").value = v;
+    }
+  } catch { /* ignore */ }
+}
+
+$("#nb-refresh")?.addEventListener("click", () => refreshNotebooks().catch((e) => toast("Refresh failed: " + e.message, "err")));
+$("#nb-save-kaggle")?.addEventListener("click", () => saveNotebookCreds("kaggle"));
+$("#nb-save-colab")?.addEventListener("click", () => saveNotebookCreds("colab"));
+$("#nb-launch")?.addEventListener("click", launchNotebook);
+$("#nb-save-quota")?.addEventListener("click", saveNotebookQuotaControls);
+$("#nb-quota-tick")?.addEventListener("click", runNotebookQuotaTick);
+
 async function openDoc(name) {
   try {
     const r = await fetch(API.u("/web/docs/" + encodeURIComponent(name)), { credentials: "same-origin" });
@@ -8396,6 +8917,7 @@ function studioBind() {
 
 function studioInit() {
   studioBind();
+  initNotebookControls();
   chatLoadStore();
   chatRenderSessions();
   chatRenderLog();
@@ -8438,6 +8960,7 @@ $("#btn-refresh-all").addEventListener("click", async (e) => {
     if (activeView === "hud") await refreshHud().catch(() => {});
     if (activeView === "engine" && (hasHostEngine() || hasLocalEngine())) await refreshEngine().catch(() => {});
     if (activeView === "fleet" && hasProvisioner()) await refreshFleet().catch(() => {});
+    if (activeView === "notebooks") await refreshNotebooks().catch(() => {});
     if (activeView === "providers") await refreshProviders().catch(() => {});
     if (activeView === "access") await refreshAccess().catch(() => {});
     if (activeView === "routing") await refreshSettings().catch(() => {});

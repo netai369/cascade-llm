@@ -20,6 +20,7 @@ pub mod intent_routing;
 pub mod language;
 pub mod local_runtime;
 pub mod media;
+pub mod notebooks;
 pub mod provisioner;
 pub mod realtime;
 pub mod registry;

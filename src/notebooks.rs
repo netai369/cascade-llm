@@ -1,0 +1,1263 @@
+//! Kaggle & Colab notebook hosting: MCP/REST credentials, remote notebook
+//! instances registered into the dynamic upstream registry, and a free-hours
+//! quota watcher that accrues usage and auto-stops idle or over-quota hosts.
+//!
+//! Credentials and instance bearer tokens are persisted in SQLite via
+//! [`Db::save_config`] and are never serialized to clients unmasked.
+
+use axum::{
+    extract::{Path as AxumPath, State},
+    http::{HeaderMap, StatusCode},
+    response::Response,
+    Json,
+};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Mutex;
+use tracing::{info, warn};
+
+use crate::db::Db;
+use crate::registry::{canonical_role, RegisterUpstreamRequest};
+use crate::state::GatewayState;
+
+const CONFIG_KEY: &str = "notebooks_config";
+const INSTANCES_KEY: &str = "notebooks_instances";
+const WEEK_SECS: u64 = 7 * 24 * 60 * 60;
+const WATCH_INTERVAL_SECS: u64 = 60;
+
+/// Roles a hosted notebook may serve through the gateway.
+pub const NOTEBOOK_ROLES: &[&str] =
+    &["main", "auxiliary", "ocr", "image", "transcription", "speech"];
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn now_iso() -> String {
+    Utc::now().to_rfc3339()
+}
+
+fn default_weekly_quota() -> f64 {
+    30.0
+}
+
+fn default_idle_timeout() -> u64 {
+    1800
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn round3(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
+}
+
+fn mask_secret(secret: &str) -> String {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.chars().count() <= 8 {
+        return "***".to_string();
+    }
+    let count = trimmed.chars().count();
+    let tail: String = trimmed.chars().skip(count - 4).collect();
+    format!("****{tail}")
+}
+
+fn clean_optional(value: String) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// MCP/REST credentials for one notebook provider (Kaggle or Colab).
+///
+/// The secret fields are persisted verbatim but only exposed through
+/// [`provider_view`], which masks them and reports `has_*` booleans.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProviderCredentials {
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default, alias = "token")]
+    pub api_key: Option<String>,
+    #[serde(default, alias = "key")]
+    pub api_secret: Option<String>,
+    #[serde(default, alias = "mcp")]
+    pub mcp_url: Option<String>,
+    #[serde(default, alias = "rest")]
+    pub rest_url: Option<String>,
+}
+
+/// Persisted quota and provider settings (`notebooks_config`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotebooksConfig {
+    #[serde(default = "default_weekly_quota")]
+    pub weekly_quota_hours: f64,
+    #[serde(default)]
+    pub used_hours: f64,
+    #[serde(default = "default_idle_timeout")]
+    pub idle_timeout_secs: u64,
+    #[serde(default = "default_true")]
+    pub auto_stop_enabled: bool,
+    #[serde(default)]
+    pub auto_start_enabled: bool,
+    #[serde(default)]
+    pub week_start_epoch_secs: u64,
+    #[serde(default)]
+    pub last_tick_epoch_secs: Option<u64>,
+    #[serde(default)]
+    pub kaggle: ProviderCredentials,
+    #[serde(default)]
+    pub colab: ProviderCredentials,
+}
+
+impl Default for NotebooksConfig {
+    fn default() -> Self {
+        Self {
+            weekly_quota_hours: default_weekly_quota(),
+            used_hours: 0.0,
+            idle_timeout_secs: default_idle_timeout(),
+            auto_stop_enabled: true,
+            auto_start_enabled: false,
+            week_start_epoch_secs: 0,
+            last_tick_epoch_secs: None,
+            kaggle: ProviderCredentials::default(),
+            colab: ProviderCredentials::default(),
+        }
+    }
+}
+
+impl NotebooksConfig {
+    fn remaining_hours(&self) -> f64 {
+        (self.weekly_quota_hours - self.used_hours).max(0.0)
+    }
+
+    fn quota_exhausted(&self) -> bool {
+        self.weekly_quota_hours > 0.0 && self.used_hours >= self.weekly_quota_hours
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceStatus {
+    Running,
+    #[default]
+    Stopped,
+    Error,
+}
+
+/// One launched remote notebook (`notebooks_instances`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotebookInstance {
+    pub id: String,
+    pub provider: String,
+    pub role: String,
+    pub endpoint_url: String,
+    #[serde(default)]
+    pub bearer_token: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub status: InstanceStatus,
+    #[serde(default)]
+    pub auto_start: bool,
+    /// Operator intent: true until an explicit `stop` clears it.
+    #[serde(default)]
+    pub desired_running: bool,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub stopped_at: Option<String>,
+    #[serde(default)]
+    pub last_activity_epoch_secs: u64,
+    #[serde(default)]
+    pub active_seconds: u64,
+    #[serde(default)]
+    pub running_since_epoch_secs: Option<u64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Inner {
+    config: NotebooksConfig,
+    instances: Vec<NotebookInstance>,
+}
+
+/// Runtime manager for hosted notebooks. All state is persisted through
+/// [`Db::save_config`] so launches survive a gateway restart.
+#[derive(Debug)]
+pub struct NotebooksManager {
+    inner: Mutex<Inner>,
+    watcher_started: AtomicBool,
+}
+
+impl Default for NotebooksManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug)]
+pub enum NotebookError {
+    BadRequest(String),
+    NotFound(String),
+    Internal(String),
+}
+
+impl NotebookError {
+    fn into_response(self) -> Response {
+        let (status, message) = match self {
+            NotebookError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
+            NotebookError::NotFound(m) => (StatusCode::NOT_FOUND, m),
+            NotebookError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
+        };
+        json_resp(serde_json::json!({ "error": message }), status)
+    }
+}
+
+fn json_resp(body: serde_json::Value, status: StatusCode) -> Response {
+    crate::access::json_response(body, status)
+}
+
+fn forbidden() -> Response {
+    json_resp(serde_json::json!({ "error": "forbidden" }), StatusCode::FORBIDDEN)
+}
+
+fn load_config(db: &Db) -> NotebooksConfig {
+    db.load_config(CONFIG_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn load_instances(db: &Db) -> Vec<NotebookInstance> {
+    db.load_config(INSTANCES_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn normalize_provider(raw: &str) -> Result<String, NotebookError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "kaggle" | "kaggle-notebook" => Ok("kaggle".to_string()),
+        "colab" | "google-colab" | "colaboratory" => Ok("colab".to_string()),
+        other => Err(NotebookError::BadRequest(format!(
+            "unknown notebook provider '{other}' (expected kaggle or colab)"
+        ))),
+    }
+}
+
+fn notebook_role(raw: &str) -> Result<String, NotebookError> {
+    let role = canonical_role(raw).ok_or_else(|| {
+        NotebookError::BadRequest(format!("unknown role '{raw}'"))
+    })?;
+    if !NOTEBOOK_ROLES.contains(&role) {
+        return Err(NotebookError::BadRequest(format!(
+            "role '{role}' cannot be hosted by a notebook; use one of {}",
+            NOTEBOOK_ROLES.join(", ")
+        )));
+    }
+    Ok(role.to_string())
+}
+
+fn validate_http_url(raw: &str, field: &str) -> Result<String, NotebookError> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| NotebookError::BadRequest(format!("invalid {field}: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(NotebookError::BadRequest(format!(
+            "{field} must be an http(s) URL"
+        )));
+    }
+    if parsed.host_str().is_none() {
+        return Err(NotebookError::BadRequest(format!(
+            "{field} must include a host"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_optional_url(raw: &str, field: &str) -> Result<Option<String>, NotebookError> {
+    match clean_optional(raw.to_string()) {
+        None => Ok(None),
+        Some(url) => validate_http_url(&url, field).map(Some),
+    }
+}
+
+/// Re-points an already-normalized endpoint at the path a new role serves, e.g.
+/// `…/v1/chat/completions` → `…/v1/images/generations` when the role changes.
+fn rebase_endpoint(url: &str, role: &str) -> String {
+    const PATHS: &[&str] = &[
+        "/chat/completions",
+        "/images/generations",
+        "/embeddings",
+        "/rerank",
+        "/audio/transcriptions",
+        "/audio/speech",
+        "/messages",
+    ];
+    let trimmed = url.trim().trim_end_matches('/');
+    for path in PATHS {
+        if let Some(base) = trimmed.strip_suffix(path) {
+            return crate::registry::normalize_endpoint_url(role, base);
+        }
+    }
+    crate::registry::normalize_endpoint_url(role, trimmed)
+}
+
+fn instance_id(provider: &str, endpoint_url: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    provider.hash(&mut hasher);
+    endpoint_url.hash(&mut hasher);
+    format!("{provider}-{:016x}", hasher.finish())
+}
+
+/// Adds the time an instance has been running since its last accrual point to
+/// its own counter and returns the newly accrued seconds.
+fn accrue(instance: &mut NotebookInstance, now: u64) -> u64 {
+    let Some(since) = instance.running_since_epoch_secs else {
+        return 0;
+    };
+    let secs = now.saturating_sub(since);
+    instance.active_seconds = instance.active_seconds.saturating_add(secs);
+    instance.running_since_epoch_secs = Some(now);
+    secs
+}
+
+fn registry_request(instance: &NotebookInstance) -> RegisterUpstreamRequest {
+    RegisterUpstreamRequest {
+        id: Some(instance.id.clone()),
+        endpoint_url: Some(instance.endpoint_url.clone()),
+        engine: Some(format!("notebook-{}", instance.provider)),
+        bearer_token: instance
+            .bearer_token
+            .clone()
+            .filter(|token| !token.trim().is_empty()),
+        weight: Some(1),
+        label: Some(
+            instance
+                .label
+                .clone()
+                .unwrap_or_else(|| format!("{} notebook", instance.provider)),
+        ),
+        provider: Some(instance.provider.clone()),
+        cost_per_hour: Some(0.0),
+        enabled: Some(true),
+        model: instance.model.clone(),
+        ..Default::default()
+    }
+}
+
+async fn register_instance(state: &GatewayState, instance: &mut NotebookInstance) {
+    let role = instance.role.clone();
+    let request = registry_request(instance);
+    let result = state
+        .registry
+        .write()
+        .await
+        .upsert_local_managed(&role, request);
+    instance.endpoint_url = result.node.endpoint_url;
+}
+
+fn provider_view(credentials: &ProviderCredentials) -> serde_json::Value {
+    let api_key = credentials
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let api_secret = credentials
+        .api_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    serde_json::json!({
+        "username": credentials.username,
+        "mcp_url": credentials.mcp_url,
+        "rest_url": credentials.rest_url,
+        "has_api_key": api_key.is_some(),
+        "api_key_masked": api_key.map(mask_secret),
+        "has_api_secret": api_secret.is_some(),
+        "api_secret_masked": api_secret.map(mask_secret),
+        "configured": api_key.is_some() || api_secret.is_some(),
+    })
+}
+
+fn instance_view(instance: &NotebookInstance) -> serde_json::Value {
+    let token = instance
+        .bearer_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    serde_json::json!({
+        "id": instance.id,
+        "provider": instance.provider,
+        "role": instance.role,
+        "endpoint_url": instance.endpoint_url,
+        "model": instance.model,
+        "label": instance.label,
+        "status": instance.status,
+        "auto_start": instance.auto_start,
+        "desired_running": instance.desired_running,
+        "has_token": token.is_some(),
+        "token_masked": token.map(mask_secret),
+        "active_seconds": instance.active_seconds,
+        "last_activity_epoch_secs": instance.last_activity_epoch_secs,
+        "created_at": instance.created_at,
+        "started_at": instance.started_at,
+        "stopped_at": instance.stopped_at,
+        "last_error": instance.last_error,
+    })
+}
+
+fn quota_view(config: &NotebooksConfig) -> serde_json::Value {
+    serde_json::json!({
+        "weekly_quota_hours": config.weekly_quota_hours,
+        "used_hours": round3(config.used_hours),
+        "remaining_hours": round3(config.remaining_hours()),
+        "unlimited": config.weekly_quota_hours <= 0.0,
+        "idle_timeout_secs": config.idle_timeout_secs,
+        "auto_stop_enabled": config.auto_stop_enabled,
+        "auto_start_enabled": config.auto_start_enabled,
+        "week_start_epoch_secs": config.week_start_epoch_secs,
+        "last_tick_epoch_secs": config.last_tick_epoch_secs,
+    })
+}
+
+fn snapshot(data: &Inner) -> serde_json::Value {
+    serde_json::json!({
+        "providers": {
+            "kaggle": provider_view(&data.config.kaggle),
+            "colab": provider_view(&data.config.colab),
+        },
+        "quota": quota_view(&data.config),
+        "instances": data.instances.iter().map(instance_view).collect::<Vec<_>>(),
+        "available_roles": NOTEBOOK_ROLES,
+    })
+}
+
+fn merge_credentials(
+    target: &mut ProviderCredentials,
+    patch: ProviderCredentials,
+) -> Result<(), NotebookError> {
+    if let Some(value) = patch.username {
+        target.username = clean_optional(value);
+    }
+    if let Some(value) = patch.api_key {
+        target.api_key = clean_optional(value);
+    }
+    if let Some(value) = patch.api_secret {
+        target.api_secret = clean_optional(value);
+    }
+    if let Some(value) = patch.mcp_url {
+        target.mcp_url = validate_optional_url(&value, "mcp_url")?;
+    }
+    if let Some(value) = patch.rest_url {
+        target.rest_url = validate_optional_url(&value, "rest_url")?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CredentialsBody {
+    #[serde(default)]
+    pub kaggle: Option<ProviderCredentials>,
+    #[serde(default)]
+    pub colab: Option<ProviderCredentials>,
+    #[serde(default)]
+    pub weekly_quota_hours: Option<f64>,
+    #[serde(default)]
+    pub idle_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub auto_stop_enabled: Option<bool>,
+    #[serde(default)]
+    pub auto_start_enabled: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct LaunchRequest {
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default, alias = "url")]
+    pub endpoint_url: String,
+    #[serde(default)]
+    pub bearer_token: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub auto_start: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RoleBody {
+    pub role: String,
+}
+
+#[derive(Debug, Default)]
+struct TickReport {
+    stopped: Vec<String>,
+    started: Vec<String>,
+    week_reset: bool,
+}
+
+impl NotebooksManager {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(Inner::default()),
+            watcher_started: AtomicBool::new(false),
+        }
+    }
+
+    fn persist(&self, state: &GatewayState, data: &Inner) -> Result<(), String> {
+        let config = serde_json::to_string(&data.config)
+            .map_err(|e| format!("serialize notebooks_config: {e}"))?;
+        let instances = serde_json::to_string(&data.instances)
+            .map_err(|e| format!("serialize notebooks_instances: {e}"))?;
+        state
+            .db
+            .save_config(CONFIG_KEY, &config)
+            .map_err(|e| format!("save notebooks_config: {e}"))?;
+        state
+            .db
+            .save_config(INSTANCES_KEY, &instances)
+            .map_err(|e| format!("save notebooks_instances: {e}"))?;
+        Ok(())
+    }
+
+    /// Loads persisted credentials/instances and re-registers any instance that
+    /// was running when the gateway last stopped.
+    pub async fn restore_from_db(&self, state: &GatewayState) -> Result<(), String> {
+        let mut config = load_config(&state.db);
+        let mut instances = load_instances(&state.db);
+        let now = now_secs();
+        if config.week_start_epoch_secs == 0 {
+            config.week_start_epoch_secs = now;
+        }
+        config.last_tick_epoch_secs = Some(now);
+        for instance in instances.iter_mut() {
+            if instance.status == InstanceStatus::Running {
+                register_instance(state, instance).await;
+                instance.running_since_epoch_secs = Some(now);
+                instance.last_activity_epoch_secs = now;
+            }
+        }
+        let data = Inner { config, instances };
+        self.persist(state, &data)?;
+        *self.inner.lock().await = data;
+        Ok(())
+    }
+
+    pub async fn snapshot(&self) -> serde_json::Value {
+        let guard = self.inner.lock().await;
+        snapshot(&guard)
+    }
+
+    pub async fn apply_credentials(
+        &self,
+        state: &GatewayState,
+        body: CredentialsBody,
+    ) -> Result<serde_json::Value, NotebookError> {
+        let mut data = self.inner.lock().await;
+        if let Some(patch) = body.kaggle {
+            merge_credentials(&mut data.config.kaggle, patch)?;
+        }
+        if let Some(patch) = body.colab {
+            merge_credentials(&mut data.config.colab, patch)?;
+        }
+        if let Some(quota) = body.weekly_quota_hours {
+            if !quota.is_finite() || quota < 0.0 {
+                return Err(NotebookError::BadRequest(
+                    "weekly_quota_hours must be a non-negative number".to_string(),
+                ));
+            }
+            data.config.weekly_quota_hours = quota;
+        }
+        if let Some(idle) = body.idle_timeout_secs {
+            data.config.idle_timeout_secs = idle;
+        }
+        if let Some(enabled) = body.auto_stop_enabled {
+            data.config.auto_stop_enabled = enabled;
+        }
+        if let Some(enabled) = body.auto_start_enabled {
+            data.config.auto_start_enabled = enabled;
+        }
+        self.persist(state, &data)
+            .map_err(NotebookError::Internal)?;
+        Ok(snapshot(&data))
+    }
+
+    pub async fn launch(
+        &self,
+        state: &GatewayState,
+        request: LaunchRequest,
+    ) -> Result<serde_json::Value, NotebookError> {
+        let provider = normalize_provider(request.provider.as_deref().unwrap_or("kaggle"))?;
+        let role = notebook_role(&request.role)?;
+        let endpoint_url = validate_http_url(&request.endpoint_url, "endpoint_url")?;
+        let now = now_secs();
+        let id = request
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| instance_id(&provider, &endpoint_url));
+        let auto_start = request.auto_start.unwrap_or(false);
+
+        let mut data = self.inner.lock().await;
+        let existing = data.instances.iter().position(|item| item.id == id);
+        let mut accrued = 0u64;
+        let mut instance = if let Some(position) = existing {
+            let mut instance = data.instances.remove(position);
+            accrued = accrue(&mut instance, now);
+            instance.provider = provider;
+            instance.role = role;
+            instance.endpoint_url = endpoint_url;
+            if let Some(token) = request.bearer_token {
+                instance.bearer_token = clean_optional(token);
+            }
+            if let Some(model) = request.model {
+                instance.model = clean_optional(model);
+            }
+            if let Some(label) = request.label {
+                instance.label = clean_optional(label);
+            }
+            instance.auto_start = auto_start;
+            instance
+        } else {
+            NotebookInstance {
+                id: id.clone(),
+                provider,
+                role,
+                endpoint_url,
+                bearer_token: request.bearer_token.and_then(clean_optional),
+                model: request.model.and_then(clean_optional),
+                label: request.label.and_then(clean_optional),
+                status: InstanceStatus::Stopped,
+                auto_start,
+                desired_running: false,
+                created_at: now_iso(),
+                started_at: None,
+                stopped_at: None,
+                last_activity_epoch_secs: now,
+                active_seconds: 0,
+                running_since_epoch_secs: None,
+                last_error: None,
+            }
+        };
+        instance.desired_running = true;
+        instance.status = InstanceStatus::Running;
+        instance.started_at = Some(now_iso());
+        instance.stopped_at = None;
+        instance.last_activity_epoch_secs = now;
+        instance.running_since_epoch_secs = Some(now);
+        instance.last_error = None;
+
+        register_instance(state, &mut instance).await;
+
+        data.config.used_hours += accrued as f64 / 3600.0;
+        let view = instance_view(&instance);
+        data.instances.retain(|item| item.id != instance.id);
+        data.instances.push(instance);
+        self.persist(state, &data)
+            .map_err(NotebookError::Internal)?;
+        Ok(serde_json::json!({ "instance": view }))
+    }
+
+    pub async fn stop(
+        &self,
+        state: &GatewayState,
+        id: &str,
+    ) -> Result<serde_json::Value, NotebookError> {
+        let now = now_secs();
+        let mut data = self.inner.lock().await;
+        let Some(instance) = data.instances.iter_mut().find(|item| item.id == id) else {
+            return Err(NotebookError::NotFound(format!(
+                "notebook instance '{id}' not found"
+            )));
+        };
+        let accrued = accrue(instance, now);
+        instance.status = InstanceStatus::Stopped;
+        instance.desired_running = false;
+        instance.running_since_epoch_secs = None;
+        instance.stopped_at = Some(now_iso());
+        let view = instance_view(instance);
+        data.config.used_hours += accrued as f64 / 3600.0;
+        let snapshot = data.clone();
+        drop(data);
+        state.registry.write().await.remove_id(id);
+        self.persist(state, &snapshot)
+            .map_err(NotebookError::Internal)?;
+        Ok(serde_json::json!({ "instance": view }))
+    }
+
+    pub async fn set_role(
+        &self,
+        state: &GatewayState,
+        id: &str,
+        role: &str,
+    ) -> Result<serde_json::Value, NotebookError> {
+        let role = notebook_role(role)?;
+        let mut data = self.inner.lock().await;
+        let Some(instance) = data.instances.iter_mut().find(|item| item.id == id) else {
+            return Err(NotebookError::NotFound(format!(
+                "notebook instance '{id}' not found"
+            )));
+        };
+        instance.role = role;
+        instance.endpoint_url = rebase_endpoint(&instance.endpoint_url, &instance.role);
+        if instance.status == InstanceStatus::Running {
+            register_instance(state, instance).await;
+        }
+        let view = instance_view(instance);
+        self.persist(state, &data)
+            .map_err(NotebookError::Internal)?;
+        Ok(serde_json::json!({ "instance": view }))
+    }
+
+    /// One quota-watcher pass: accrue running time, apply the weekly rollover,
+    /// auto-stop idle/over-quota instances and auto-start desired instances.
+    pub async fn quota_tick(&self, state: &GatewayState) -> serde_json::Value {
+        let now = now_secs();
+        let mut data = self.inner.lock().await;
+        let mut report = TickReport::default();
+
+        if data.config.week_start_epoch_secs == 0 {
+            data.config.week_start_epoch_secs = now;
+        } else if now.saturating_sub(data.config.week_start_epoch_secs) >= WEEK_SECS {
+            data.config.used_hours = 0.0;
+            data.config.week_start_epoch_secs = now;
+            report.week_reset = true;
+        }
+        data.config.last_tick_epoch_secs = Some(now);
+
+        let mut accrued = 0u64;
+        for instance in data
+            .instances
+            .iter_mut()
+            .filter(|item| item.status == InstanceStatus::Running)
+        {
+            accrued = accrued.saturating_add(accrue(instance, now));
+        }
+        data.config.used_hours += accrued as f64 / 3600.0;
+
+        let quota_exhausted = data.config.quota_exhausted();
+        let idle_timeout = data.config.idle_timeout_secs;
+        let auto_stop = data.config.auto_stop_enabled;
+        for instance in data
+            .instances
+            .iter_mut()
+            .filter(|item| item.status == InstanceStatus::Running)
+        {
+            let idle = idle_timeout > 0
+                && now.saturating_sub(instance.last_activity_epoch_secs) >= idle_timeout;
+            if quota_exhausted || (auto_stop && idle) {
+                instance.status = InstanceStatus::Stopped;
+                instance.running_since_epoch_secs = None;
+                instance.stopped_at = Some(now_iso());
+                report.stopped.push(instance.id.clone());
+            }
+        }
+
+        if !quota_exhausted && data.config.auto_start_enabled {
+            for instance in data
+                .instances
+                .iter_mut()
+                .filter(|item| {
+                    item.status == InstanceStatus::Stopped
+                        && item.auto_start
+                        && item.desired_running
+                })
+            {
+                instance.status = InstanceStatus::Running;
+                instance.running_since_epoch_secs = Some(now);
+                instance.last_activity_epoch_secs = now;
+                instance.stopped_at = None;
+                instance.started_at = Some(now_iso());
+                report.started.push(instance.id.clone());
+            }
+        }
+
+        for id in &report.stopped {
+            state.registry.write().await.remove_id(id);
+        }
+        for instance in data
+            .instances
+            .iter_mut()
+            .filter(|item| report.started.contains(&item.id))
+        {
+            register_instance(state, instance).await;
+        }
+
+        let mut body = snapshot(&data);
+        if let Some(object) = body.as_object_mut() {
+            object.insert("stopped".to_string(), serde_json::json!(report.stopped));
+            object.insert("started".to_string(), serde_json::json!(report.started));
+            object.insert("week_reset".to_string(), serde_json::json!(report.week_reset));
+        }
+        let persist_error = self.persist(state, &data).err();
+        drop(data);
+        if let Some(error) = &persist_error {
+            warn!("NOTEBOOK_PERSIST_FAILED: {error}");
+            if let Some(object) = body.as_object_mut() {
+                object.insert("error".to_string(), serde_json::json!(error));
+            }
+        }
+        body
+    }
+
+    /// Stops every running notebook instance and removes its registry node.
+    pub async fn shutdown_all(&self, state: &GatewayState) {
+        let now = now_secs();
+        let mut data = self.inner.lock().await;
+        let mut ids = Vec::new();
+        let mut accrued = 0u64;
+        for instance in data.instances.iter_mut() {
+            if instance.status != InstanceStatus::Running {
+                continue;
+            }
+            accrued = accrued.saturating_add(accrue(instance, now));
+            instance.status = InstanceStatus::Stopped;
+            instance.running_since_epoch_secs = None;
+            instance.stopped_at = Some(now_iso());
+            ids.push(instance.id.clone());
+        }
+        data.config.used_hours += accrued as f64 / 3600.0;
+        data.config.last_tick_epoch_secs = Some(now);
+        if let Err(error) = self.persist(state, &data) {
+            warn!("NOTEBOOK_PERSIST_FAILED: {error}");
+        }
+        drop(data);
+        let mut registry = state.registry.write().await;
+        for id in ids {
+            registry.remove_id(&id);
+        }
+    }
+}
+
+/// Restores persisted notebooks, then starts the free-hours watcher.
+pub async fn restore(state: &Arc<GatewayState>) {
+    if let Err(error) = state.notebooks.restore_from_db(state).await {
+        warn!("Cannot restore notebook instances: {error}");
+    }
+    spawn_watcher(state);
+}
+
+fn spawn_watcher(state: &Arc<GatewayState>) {
+    if state
+        .notebooks
+        .watcher_started
+        .swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(WATCH_INTERVAL_SECS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let report = state.notebooks.quota_tick(&state).await;
+            let stopped = report
+                .get("stopped")
+                .and_then(|value| value.as_array())
+                .map(|items| items.len())
+                .unwrap_or(0);
+            if stopped > 0 {
+                info!("NOTEBOOK_QUOTA_STOP: {stopped} instance(s) stopped");
+            }
+        }
+    });
+}
+
+/* =========================================================================
+ * HTTP handlers
+ * ========================================================================= */
+
+pub async fn status(State(state): State<Arc<GatewayState>>) -> Response {
+    json_resp(state.notebooks.snapshot().await, StatusCode::OK)
+}
+
+pub async fn save_credentials(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Json(body): Json<CredentialsBody>,
+) -> Response {
+    if crate::handlers::admin_forbidden(&state, &headers) {
+        return forbidden();
+    }
+    match state.notebooks.apply_credentials(&state, body).await {
+        Ok(view) => json_resp(view, StatusCode::OK),
+        Err(error) => error.into_response(),
+    }
+}
+
+pub async fn launch(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Json(body): Json<LaunchRequest>,
+) -> Response {
+    if crate::handlers::admin_forbidden(&state, &headers) {
+        return forbidden();
+    }
+    match state.notebooks.launch(&state, body).await {
+        Ok(view) => json_resp(view, StatusCode::CREATED),
+        Err(error) => error.into_response(),
+    }
+}
+
+pub async fn stop(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if crate::handlers::admin_forbidden(&state, &headers) {
+        return forbidden();
+    }
+    match state.notebooks.stop(&state, &id).await {
+        Ok(view) => json_resp(view, StatusCode::OK),
+        Err(error) => error.into_response(),
+    }
+}
+
+pub async fn set_role(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<RoleBody>,
+) -> Response {
+    if crate::handlers::admin_forbidden(&state, &headers) {
+        return forbidden();
+    }
+    match state.notebooks.set_role(&state, &id, &body.role).await {
+        Ok(view) => json_resp(view, StatusCode::OK),
+        Err(error) => error.into_response(),
+    }
+}
+
+pub async fn quota_tick(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+) -> Response {
+    if crate::handlers::admin_forbidden(&state, &headers) {
+        return forbidden();
+    }
+    json_resp(state.notebooks.quota_tick(&state).await, StatusCode::OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cascade_features::MetricsRegistry;
+    use crate::config::AppConfig;
+
+    fn test_state() -> Arc<GatewayState> {
+        Arc::new(GatewayState::new(
+            AppConfig::from_env(),
+            Arc::new(MetricsRegistry::init()),
+            Arc::new(Db::new_in_memory().unwrap()),
+        ))
+    }
+
+    fn launch_request(role: &str, endpoint_url: &str) -> LaunchRequest {
+        LaunchRequest {
+            provider: Some("kaggle".to_string()),
+            role: role.to_string(),
+            endpoint_url: endpoint_url.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn secrets_are_masked() {
+        assert_eq!(mask_secret("short"), "***");
+        assert_eq!(mask_secret(""), "");
+        assert_eq!(mask_secret("super-secret-token"), "****oken");
+        assert!(!mask_secret("super-secret-token").contains("super-secret"));
+    }
+
+    #[tokio::test]
+    async fn credentials_stay_masked_and_survive_restore() {
+        let state = test_state();
+        let manager = NotebooksManager::new();
+        manager
+            .apply_credentials(
+                &state,
+                CredentialsBody {
+                    kaggle: Some(ProviderCredentials {
+                        username: Some("alice".to_string()),
+                        api_key: Some("kaggle-secret-key".to_string()),
+                        ..Default::default()
+                    }),
+                    colab: Some(ProviderCredentials {
+                        api_secret: Some("colab-secret-token".to_string()),
+                        mcp_url: Some("https://mcp.example.com".to_string()),
+                        ..Default::default()
+                    }),
+                    weekly_quota_hours: Some(12.5),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let view = manager.snapshot().await;
+        let serialized = view.to_string();
+        assert!(!serialized.contains("kaggle-secret-key"));
+        assert!(!serialized.contains("colab-secret-token"));
+        assert!(view["providers"]["kaggle"]["has_api_key"].as_bool().unwrap());
+        assert!(view["providers"]["colab"]["has_api_secret"].as_bool().unwrap());
+        assert_eq!(view["quota"]["weekly_quota_hours"].as_f64().unwrap(), 12.5);
+
+        let restored = NotebooksManager::new();
+        restored.restore_from_db(&state).await.unwrap();
+        let view = restored.snapshot().await;
+        assert!(view["providers"]["kaggle"]["has_api_key"].as_bool().unwrap());
+        assert!(view["providers"]["colab"]["has_api_secret"].as_bool().unwrap());
+        assert_eq!(view["quota"]["weekly_quota_hours"].as_f64().unwrap(), 12.5);
+    }
+
+    #[tokio::test]
+    async fn launch_registers_node_and_stop_deregisters() {
+        let state = test_state();
+        let manager = NotebooksManager::new();
+        let mut request = launch_request("auxiliary", "http://127.0.0.1:9000");
+        request.bearer_token = Some("notebook-secret-token".to_string());
+        let view = manager.launch(&state, request).await.unwrap();
+        let id = view["instance"]["id"].as_str().unwrap().to_string();
+        assert!(view["instance"]["has_token"].as_bool().unwrap());
+        assert!(!view.to_string().contains("notebook-secret-token"));
+
+        {
+            let registry = state.registry.read().await;
+            let node = registry.get(&id).expect("node must be registered");
+            assert_eq!(node.role, "auxiliary");
+            assert_eq!(
+                node.endpoint_url,
+                "http://127.0.0.1:9000/v1/chat/completions"
+            );
+        }
+
+        manager.stop(&state, &id).await.unwrap();
+        assert!(state.registry.read().await.get(&id).is_none());
+        let view = manager.snapshot().await;
+        assert_eq!(view["instances"][0]["status"], "stopped");
+        assert!(!view["instances"][0]["desired_running"].as_bool().unwrap());
+    }
+
+    #[tokio::test]
+    async fn role_change_moves_registry_node() {
+        let state = test_state();
+        let manager = NotebooksManager::new();
+        let view = manager
+            .launch(&state, launch_request("main", "http://10.0.0.5:8080"))
+            .await
+            .unwrap();
+        let id = view["instance"]["id"].as_str().unwrap().to_string();
+        manager.set_role(&state, &id, "ocr").await.unwrap();
+
+        let registry = state.registry.read().await;
+        assert_eq!(registry.get(&id).unwrap().role, "ocr");
+        assert_eq!(registry.nodes().len(), 1);
+        drop(registry);
+
+        manager.set_role(&state, &id, "image").await.unwrap();
+        let registry = state.registry.read().await;
+        let node = registry.get(&id).unwrap();
+        assert_eq!(node.role, "image");
+        assert_eq!(node.endpoint_url, "http://10.0.0.5:8080/v1/images/generations");
+    }
+
+    #[tokio::test]
+    async fn quota_tick_accrues_hours_and_stops_at_limit() {
+        let state = test_state();
+        let manager = NotebooksManager::new();
+        manager
+            .apply_credentials(
+                &state,
+                CredentialsBody {
+                    weekly_quota_hours: Some(0.01),
+                    idle_timeout_secs: Some(1_000_000),
+                    auto_stop_enabled: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let view = manager
+            .launch(&state, launch_request("main", "http://127.0.0.1:7000"))
+            .await
+            .unwrap();
+        let id = view["instance"]["id"].as_str().unwrap().to_string();
+
+        let now = now_secs();
+        {
+            let mut data = manager.inner.lock().await;
+            let instance = data
+                .instances
+                .iter_mut()
+                .find(|item| item.id == id)
+                .unwrap();
+            instance.running_since_epoch_secs = Some(now.saturating_sub(120));
+            instance.last_activity_epoch_secs = now;
+        }
+
+        let report = manager.quota_tick(&state).await;
+        assert!(report["quota"]["used_hours"].as_f64().unwrap() >= 0.03);
+        assert_eq!(report["stopped"][0], id.as_str());
+        assert!(state.registry.read().await.get(&id).is_none());
+        assert_eq!(manager.snapshot().await["instances"][0]["status"], "stopped");
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_stops_instance_when_enabled() {
+        let state = test_state();
+        let manager = NotebooksManager::new();
+        manager
+            .apply_credentials(
+                &state,
+                CredentialsBody {
+                    weekly_quota_hours: Some(100.0),
+                    idle_timeout_secs: Some(60),
+                    auto_stop_enabled: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let view = manager
+            .launch(&state, launch_request("image", "http://127.0.0.1:7100"))
+            .await
+            .unwrap();
+        let id = view["instance"]["id"].as_str().unwrap().to_string();
+
+        let now = now_secs();
+        {
+            let mut data = manager.inner.lock().await;
+            let instance = data
+                .instances
+                .iter_mut()
+                .find(|item| item.id == id)
+                .unwrap();
+            instance.last_activity_epoch_secs = now.saturating_sub(120);
+            instance.running_since_epoch_secs = Some(now);
+        }
+
+        let report = manager.quota_tick(&state).await;
+        assert_eq!(report["stopped"][0], id.as_str());
+        assert!(state.registry.read().await.get(&id).is_none());
+    }
+
+    #[tokio::test]
+    async fn auto_start_restarts_desired_instances() {
+        let state = test_state();
+        let manager = NotebooksManager::new();
+        manager
+            .apply_credentials(
+                &state,
+                CredentialsBody {
+                    weekly_quota_hours: Some(100.0),
+                    auto_stop_enabled: Some(false),
+                    auto_start_enabled: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut request = launch_request("main", "http://127.0.0.1:7200");
+        request.auto_start = Some(true);
+        let view = manager.launch(&state, request).await.unwrap();
+        let id = view["instance"]["id"].as_str().unwrap().to_string();
+
+        {
+            let mut data = manager.inner.lock().await;
+            let instance = data
+                .instances
+                .iter_mut()
+                .find(|item| item.id == id)
+                .unwrap();
+            instance.status = InstanceStatus::Stopped;
+            instance.running_since_epoch_secs = None;
+            instance.desired_running = true;
+        }
+
+        let report = manager.quota_tick(&state).await;
+        assert_eq!(report["started"][0], id.as_str());
+        assert!(state.registry.read().await.get(&id).is_some());
+    }
+
+    #[tokio::test]
+    async fn weekly_rollover_resets_used_hours() {
+        let state = test_state();
+        let manager = NotebooksManager::new();
+        let now = now_secs();
+        {
+            let mut data = manager.inner.lock().await;
+            data.config.used_hours = 9.0;
+            data.config.week_start_epoch_secs = now.saturating_sub(WEEK_SECS + 60);
+        }
+
+        let report = manager.quota_tick(&state).await;
+        assert!(report["week_reset"].as_bool().unwrap());
+        assert_eq!(report["quota"]["used_hours"].as_f64().unwrap(), 0.0);
+    }
+
+    #[tokio::test]
+    async fn launch_rejects_unknown_provider_and_unhostable_role() {
+        let state = test_state();
+        let manager = NotebooksManager::new();
+
+        let mut request = launch_request("main", "http://127.0.0.1:7300");
+        request.provider = Some("aws".to_string());
+        assert!(matches!(
+            manager.launch(&state, request).await.unwrap_err(),
+            NotebookError::BadRequest(_)
+        ));
+
+        let request = launch_request("embeddings", "http://127.0.0.1:7300");
+        assert!(matches!(
+            manager.launch(&state, request).await.unwrap_err(),
+            NotebookError::BadRequest(_)
+        ));
+
+        let request = launch_request("main", "ftp://127.0.0.1:7300");
+        assert!(matches!(
+            manager.launch(&state, request).await.unwrap_err(),
+            NotebookError::BadRequest(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn stop_unknown_instance_is_not_found() {
+        let state = test_state();
+        let manager = NotebooksManager::new();
+        assert!(matches!(
+            manager.stop(&state, "missing").await.unwrap_err(),
+            NotebookError::NotFound(_)
+        ));
+    }
+}
