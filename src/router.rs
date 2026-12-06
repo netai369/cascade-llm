@@ -118,6 +118,23 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         )
         .route("/web/api/notebooks/launch", post(crate::notebooks::launch))
         .route("/api/notebooks/launch", post(crate::notebooks::launch))
+        // Notebook IPynb download and endpoint update routes
+        .route(
+            "/web/api/notebooks/:id/ipynb",
+            get(crate::notebooks::ipynb),
+        )
+        .route(
+            "/api/notebooks/:id/ipynb",
+            get(crate::notebooks::ipynb),
+        )
+        .route(
+            "/web/api/notebooks/:id/endpoint",
+            post(crate::notebooks::set_endpoint),
+        )
+        .route(
+            "/api/notebooks/:id/endpoint",
+            post(crate::notebooks::set_endpoint),
+        )
         .route(
             "/web/api/notebooks/:id/stop",
             post(crate::notebooks::stop),

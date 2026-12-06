@@ -1501,6 +1501,7 @@
                 <label class="f"><span>Username</span><input type="text" id="nb-kaggle-user" placeholder="kaggle username" autocomplete="off"></label>
                 <label class="f"><span>API key</span><input type="password" id="nb-kaggle-key" placeholder="(unchanged if blank)" autocomplete="off"></label>
               </div>
+              <label class="f"><span>MCP URL (optional)</span><input type="text" id="nb-kaggle-mcp" placeholder="https://www.kaggle.com/mcp" autocomplete="off"></label>
               <div class="btn-row">
                 <button class="btn sm primary" id="nb-save-kaggle">Save Kaggle credentials</button>
                 <span class="small faint" id="nb-kaggle-hint"></span>
@@ -1512,6 +1513,7 @@
                 <label class="f"><span>Account / label</span><input type="text" id="nb-colab-account" placeholder="account label" autocomplete="off"></label>
                 <label class="f"><span>API token</span><input type="password" id="nb-colab-token" placeholder="(unchanged if blank)" autocomplete="off"></label>
               </div>
+              <label class="f"><span>MCP URL (optional)</span><input type="text" id="nb-colab-mcp" placeholder="http://127.0.0.1:.../mcp" autocomplete="off"></label>
               <div class="btn-row">
                 <button class="btn sm primary" id="nb-save-colab">Save Colab credentials</button>
                 <span class="small faint" id="nb-colab-hint"></span>
@@ -1564,17 +1566,17 @@
             </label>
             <label class="f"><span>Accelerator</span>
               <select id="nb-accelerator">
-                <option value="">Default</option>
-                <option value="t4">T4</option>
-                <option value="p100">P100</option>
-                <option value="l4">L4</option>
-                <option value="a100">A100</option>
+                <option value="T4">T4 (16GB)</option>
+                <option value="T4x2">T4x2 (Dual 32GB)</option>
+                <option value="P100">P100</option>
+                <option value="L4">L4</option>
+                <option value="A100">A100</option>
               </select>
             </label>
           </div>
           <div class="f-row">
-            <label class="f"><span>Model</span><input type="text" id="nb-model" placeholder="model name / repo" autocomplete="off"></label>
-            <label class="f"><span>Endpoint URL (optional)</span><input type="text" id="nb-endpoint-url" placeholder="https://... (if already known)" autocomplete="off"></label>
+            <label class="f"><span>Model</span><input type="text" id="nb-model" placeholder="Qwen/Qwen2.5-7B-Instruct-GGUF" autocomplete="off"></label>
+            <label class="f"><span>Endpoint URL (optional)</span><input type="text" id="nb-endpoint-url" placeholder="optional — auto-provisioned via Kaggle API / MCP" autocomplete="off"></label>
           </div>
           <div class="f-row">
             <label class="f"><span>Idle timeout (seconds)</span><input type="number" id="nb-launch-idle-timeout" min="60" step="60" value="1800"></label>
@@ -7201,6 +7203,16 @@ function renderNotebookInstances(instances) {
     }));
     roleSel.addEventListener("change", () => switchNotebookRole(id, roleSel.value, roleSel));
 
+    const ipynbBtn = el("button", {
+      class: "btn sm",
+      text: ".ipynb",
+      on: { click: () => { if (id) window.open(gw("/web/api/notebooks/" + encodeURIComponent(id) + "/ipynb"), "_blank"); } },
+    });
+    const attachBtn = el("button", {
+      class: "btn sm",
+      text: "Attach URL",
+      on: { click: () => attachNotebookEndpoint(id, attachBtn) },
+    });
     const stopBtn = el("button", {
       class: "btn sm danger",
       text: "Stop",
@@ -7223,7 +7235,7 @@ function renderNotebookInstances(instances) {
       el("td", { class: "nowrap" }, [nbStatusBadge(status), inst.accelerator ? el("div", { class: "small faint", text: String(inst.accelerator) }) : null]),
       el("td", { class: "small muted", text: autoStopText }),
       el("td", { class: "small muted", text: created ? fmtAge(created) : "—" }),
-      el("td", { class: "nowrap" }, [stopBtn]),
+      el("td", { class: "nowrap" }, [el("div", { class: "btn-row" }, [ipynbBtn, attachBtn, stopBtn])]),
     ]));
   });
 
@@ -7257,13 +7269,21 @@ async function saveNotebookCreds(provider) {
   if (provider === "kaggle") {
     const username = $("#nb-kaggle-user").value.trim();
     const apiKey = $("#nb-kaggle-key").value;
-    if (username) body.username = username;
-    if (apiKey) body.api_key = apiKey;
+    const mcpUrl = $("#nb-kaggle-mcp").value.trim();
+    const kg = {};
+    if (username) kg.username = username;
+    if (apiKey) kg.api_key = apiKey;
+    if (mcpUrl) kg.mcp_url = mcpUrl;
+    body.kaggle = kg;
   } else {
     const account = $("#nb-colab-account").value.trim();
     const token = $("#nb-colab-token").value;
-    if (account) body.account = account;
-    if (token) body.token = token;
+    const mcpUrl = $("#nb-colab-mcp").value.trim();
+    const cb = {};
+    if (account) cb.username = account;
+    if (token) cb.api_key = token;
+    if (mcpUrl) cb.mcp_url = mcpUrl;
+    body.colab = cb;
   }
   if (btn) btn.disabled = true;
   try {
@@ -7330,6 +7350,25 @@ async function switchNotebookRole(id, role, selectEl) {
     await refreshNotebooks().catch(() => {});
   } finally {
     if (selectEl) selectEl.disabled = false;
+  }
+}
+
+async function attachNotebookEndpoint(id, btn) {
+  if (!id) { toast("Notebook id is missing.", "err"); return; }
+  const url = prompt("Enter the live notebook tunnel URL (e.g. https://xxxx.trycloudflare.com):");
+  if (!url || !url.trim()) return;
+  if (btn) btn.disabled = true;
+  try {
+    await api("/web/api/notebooks/" + encodeURIComponent(id) + "/endpoint", {
+      method: "POST",
+      body: { endpoint_url: url.trim() },
+    });
+    toast("Notebook endpoint attached.");
+    await refreshNotebooks();
+  } catch (e) {
+    toast("Attach endpoint failed: " + e.message, "err", 8000);
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
