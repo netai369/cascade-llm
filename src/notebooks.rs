@@ -691,8 +691,65 @@ impl NotebooksManager {
     ) -> serde_json::Value {
         let acc_str = accelerator.to_string();
         let ctx = ctx_size.unwrap_or(4096);
-        let model_name = model.unwrap_or_else(|| "llama-2-7b".to_string());
-        let key = api_key.unwrap_or_else(|| "sk-default".to_string());
+        let model_name = model.unwrap_or_else(|| "Qwen/Qwen2.5-1.5B-Instruct-GGUF".to_string());
+        let key = api_key.unwrap_or_default();
+
+        let code = format!(
+r#"# Target Accelerator: {acc_str}
+import json, os, re, shutil, subprocess, tarfile, time, urllib.request
+
+os.makedirs("/tmp/cascade-bin", exist_ok=True)
+env = os.environ.copy()
+env["PATH"] = "/tmp/cascade-bin:" + env.get("PATH", "")
+
+print(subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,no-header"], capture_output=True, text=True).stdout, flush=True)
+
+if not shutil.which("cloudflared", path=env["PATH"]):
+    urllib.request.urlretrieve("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64", "/tmp/cascade-bin/cloudflared")
+    os.chmod("/tmp/cascade-bin/cloudflared", 0o755)
+
+if not shutil.which("llama-server", path=env["PATH"]):
+    releases = json.loads(urllib.request.urlopen("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10").read())
+    asset_url = next((a["browser_download_url"] for r in releases for a in r.get("assets", []) if "ubuntu-x64" in a["name"] and a["name"].endswith((".tar.gz", ".tgz"))), None)
+    if asset_url:
+        urllib.request.urlretrieve(asset_url, "/tmp/llama.tar.gz")
+        with tarfile.open("/tmp/llama.tar.gz") as tf:
+            tf.extractall("/tmp/llama-ext")
+        for root, _, files in os.walk("/tmp/llama-ext"):
+            for f in files:
+                p = os.path.join(root, f)
+                if f == "llama-server" or f.endswith(".so") or ".so." in f:
+                    dst = os.path.join("/tmp/cascade-bin", f)
+                    shutil.copy2(p, dst)
+                    os.chmod(dst, 0o755)
+        env["LD_LIBRARY_PATH"] = "/tmp/cascade-bin:" + env.get("LD_LIBRARY_PATH", "")
+
+model = {model_json}
+cmd = ["/tmp/cascade-bin/llama-server", "-hf", model, "--host", "0.0.0.0", "--port", "8000", "-ngl", "99", "--ctx-size", "{ctx}"]
+api_key = {key_json}
+if api_key:
+    cmd += ["--api-key", api_key]
+
+srv = subprocess.Popen(cmd, env=env)
+for _ in range(120):
+    try:
+        if urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=2).status == 200:
+            break
+    except Exception:
+        time.sleep(2)
+
+tunnel = subprocess.Popen(["/tmp/cascade-bin/cloudflared", "tunnel", "--url", "http://127.0.0.1:8000"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+for line in tunnel.stdout:
+    m = re.search(r"https://[a-z0-9-]+\\.trycloudflare\\.com", line)
+    if m:
+        print(f"CASCADE_TUNNEL_URL={{m.group(0)}}", flush=True)
+        break
+srv.wait()
+"#,
+            model_json = serde_json::to_string(&model_name).unwrap_or_else(|_| "\"\"".to_string()),
+            key_json = serde_json::to_string(&key).unwrap_or_else(|_| "\"\"".to_string()),
+        );
+        let source_lines: Vec<String> = code.split_inclusive('\n').map(str::to_string).collect();
 
         serde_json::json!({
             "nbformat": 4,
@@ -705,7 +762,7 @@ impl NotebooksManager {
                 },
                 "language_info": {
                     "name": "python",
-                    "version": "3.8"
+                    "version": "3.10"
                 }
             },
             "cells": [
@@ -713,9 +770,9 @@ impl NotebooksManager {
                     "cell_type": "markdown",
                     "metadata": {},
                     "source": [
-                        "# LLM Notebook",
-                        "",
-                        "Check GPU availability and run llama-server with cloudflared tunnel."
+                        "# Cascade LLM Notebook Host\n",
+                        "\n",
+                        "Checks GPU availability and runs `llama-server` + `cloudflared` tunnel."
                     ]
                 },
                 {
@@ -723,54 +780,7 @@ impl NotebooksManager {
                     "execution_count": serde_json::Value::Null,
                     "metadata": {},
                     "outputs": [],
-                    "source": [
-                        format!("# Target Accelerator: {acc_str}\n"),
-                        "# Check nvidia-smi\n",
-                        "import subprocess\n",
-                        "result = subprocess.run(\n",
-                        "    ['nvidia-smi', '--query-gpu=name', '--format=csv,no-header'],\n",
-                        "    capture_output=True, text=True\n",
-                        ")\n",
-                        "print(result.stdout)\n",
-                        "",
-                        "# Download and run llama-server\n",
-                        "model = '",
-                        model_name,
-                        "'\n",
-                        "# Start llama-server with the configured parameters\n",
-                        "subprocess.run(\n",
-                        "    ['llama-server',\n",
-                        "     '-hf', '/tmp/",
-                        model_name,
-                        ".gguf',\n",
-                        "     '--host', '0.0.0.0',\n",
-                        "     '--port', '8000',\n",
-                        "     '-ngl', '99',\n",
-                        "     '--ctx-size', '",
-                        ctx.to_string(),
-                        "',\n",
-                        "     '--api-key', '",
-                        key,
-                        "'],\n",
-                        "    stdout=subprocess.DEVNULL,\n",
-                        "    stderr=subprocess.DEVNULL\n",
-                        ")\n",
-                        "",
-                        "# Start cloudflared quick tunnel and print CASCADE_TUNNEL_URL\n",
-                        "import re\n",
-                        "tunnel = subprocess.Popen(\n",
-                        "    ['cloudflared', 'tunnel', '--url', 'http://127.0.0.1:8000'],\n",
-                        "    stdout=subprocess.PIPE,\n",
-                        "    stderr=subprocess.STDOUT,\n",
-                        "    text=True,\n",
-                        ")\n",
-                        "for line in tunnel.stdout:\n",
-                        "    m = re.search(r'https://[a-z0-9-]+\\.trycloudflare\\.com', line)\n",
-                        "    if m:\n",
-                        "        print(f'CASCADE_TUNNEL_URL={m.group(0)}', flush=True)\n",
-                        "        break\n",
-                        "tunnel.wait()\n"
-                    ]
+                    "source": source_lines
                 }
             ]
         })
