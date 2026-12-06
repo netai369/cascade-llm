@@ -1432,24 +1432,70 @@ async fn fetch_kaggle_mcp_quota(mcp_url: &str, token: &str) -> Result<(f64, f64)
 
 async fn poll_kaggle_mcp_for_tunnel(
     state: Arc<GatewayState>,
-    mcp_url: String,
+    _mcp_url: String,
     token: String,
     owner: String,
     slug: String,
 ) {
-    for _ in 0..36 {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        if let Ok(resp) = mcp_call(
-            &mcp_url,
-            Some(&token),
-            "download_notebook_output",
-            serde_json::json!({ "request": { "ownerSlug": owner, "kernelSlug": slug } }),
-        )
-        .await
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+    else {
+        return;
+    };
+    let output_url = format!(
+        "https://api.kaggle.com/v1/kernels/output?userName={owner}&kernelSlug={slug}"
+    );
+    let status_url = format!(
+        "https://api.kaggle.com/v1/kernels/status?userName={owner}&kernelSlug={slug}"
+    );
+    for _ in 0..72 {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        if let Ok(resp) = client
+            .get(&output_url)
+            .header(reqwest::header::USER_AGENT, "cascade-llm/0.6.0")
+            .bearer_auth(&token)
+            .send()
+            .await
         {
-            if let Some(text) = resp.pointer("/result/content/0/text").and_then(|v| v.as_str()) {
-                if let Some(url) = extract_tunnel_url(text) {
+            if resp.status().is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                let log_text = serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("log")
+                            .or_else(|| v.get("logNullable"))
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or(text);
+                if let Some(url) = extract_tunnel_url(&log_text) {
                     let _ = state.notebooks.attach_endpoint(&state, &slug, &url).await;
+                    return;
+                }
+            }
+        }
+        if let Ok(resp) = client
+            .get(&status_url)
+            .header(reqwest::header::USER_AGENT, "cascade-llm/0.6.0")
+            .bearer_auth(&token)
+            .send()
+            .await
+        {
+            if let Ok(v) = resp.json::<serde_json::Value>().await {
+                let st = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
+                if st.eq_ignore_ascii_case("error") || st.eq_ignore_ascii_case("cancelled") {
+                    let msg = v
+                        .get("failureMessage")
+                        .and_then(|s| s.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(st)
+                        .to_string();
+                    let mut data = state.notebooks.inner.lock().await;
+                    if let Some(inst) = data.instances.iter_mut().find(|i| i.id == slug) {
+                        inst.status = InstanceStatus::Error;
+                        inst.last_error = Some(msg);
+                    }
                     return;
                 }
             }
