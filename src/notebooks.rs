@@ -945,7 +945,20 @@ impl NotebooksManager {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(str::to_string)
+            .or_else(|| {
+                if provider == "kaggle"
+                    && creds
+                        .api_key
+                        .as_deref()
+                        .or(creds.api_secret.as_deref())
+                        .is_some_and(|k| k.trim().starts_with("KGAT_"))
+                {
+                    Some("https://www.kaggle.com/mcp".to_string())
+                } else {
+                    None
+                }
+            });
         let kaggle_user = creds
             .username
             .as_deref()
@@ -968,9 +981,74 @@ impl NotebooksManager {
             .to_string();
 
         if let Some(mcp) = mcp_url {
+            if mcp.contains("kaggle.com/mcp") {
+                let Some(token) = kaggle_key.clone() else {
+                    return Err(NotebookError::BadRequest(
+                        "Kaggle KGAT_ token is required for https://www.kaggle.com/mcp".to_string(),
+                    ));
+                };
+                let Some(owner) = kaggle_user.clone() else {
+                    return Err(NotebookError::BadRequest(
+                        "Kaggle username is required to push a notebook via Kaggle MCP".to_string(),
+                    ));
+                };
+                let nb_json = Self::render_llm_notebook_ipynb(
+                    instance.model.clone(),
+                    ctx_size,
+                    instance.bearer_token.clone(),
+                    accelerator.clone(),
+                );
+                let nb_str = serde_json::to_string(&nb_json).unwrap_or_else(|_| "{}".to_string());
+                let slug = format!("{owner}/{id}");
+                let shape = match accelerator {
+                    Accelerator::T4x2 => "NvidiaTeslaT4x2",
+                    Accelerator::P100 => "NvidiaTeslaP100",
+                    _ => "NvidiaTeslaT4",
+                };
+                let save_args = serde_json::json!({
+                    "request": {
+                        "slugNullable": slug,
+                        "newTitleNullable": id,
+                        "textNullable": nb_str,
+                        "languageNullable": "python",
+                        "kernelTypeNullable": "notebook",
+                        "isPrivateNullable": true,
+                        "enableGpuNullable": true,
+                        "enableInternetNullable": true,
+                        "kernelExecutionTypeNullable": "SaveAndRunAll",
+                        "machineShapeNullable": shape
+                    }
+                });
+                match mcp_call(&mcp, Some(&token), "save_notebook", save_args).await {
+                    Ok(_) => {
+                        instance.status = InstanceStatus::AwaitingTunnel;
+                        let view = instance_view(&instance);
+                        data.instances.push(instance);
+                        self.persist(state, &data)
+                            .map_err(NotebookError::Internal)?;
+                        drop(data);
+                        let state_bg = Arc::clone(state);
+                        let id_bg = id.clone();
+                        tokio::spawn(async move {
+                            poll_kaggle_mcp_for_tunnel(state_bg, mcp, token, owner, id_bg).await;
+                        });
+                        return Ok(serde_json::json!({ "instance": view }));
+                    }
+                    Err(err) => {
+                        instance.status = InstanceStatus::Error;
+                        instance.last_error = Some(err);
+                        let view = instance_view(&instance);
+                        data.instances.push(instance);
+                        self.persist(state, &data)
+                            .map_err(NotebookError::Internal)?;
+                        return Ok(serde_json::json!({ "instance": view }));
+                    }
+                }
+            }
+
             let mcp_endpoint = mcp_launch_notebook(
                 &mcp,
-                creds.api_key.as_deref(),
+                kaggle_key.as_deref(),
                 &provider,
                 instance.model.as_deref(),
                 &accelerator,
@@ -1089,7 +1167,43 @@ impl NotebooksManager {
     /// auto-stop idle/over-quota instances and auto-start desired instances.
     pub async fn quota_tick(&self, state: &GatewayState) -> serde_json::Value {
         let now = now_secs();
+        let (kaggle_mcp, kaggle_tok) = {
+            let guard = self.inner.lock().await;
+            let creds = &guard.config.kaggle;
+            let tok = creds
+                .api_key
+                .as_deref()
+                .or(creds.api_secret.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let mcp = creds
+                .mcp_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    if tok.as_deref().is_some_and(|k| k.starts_with("KGAT_")) {
+                        Some("https://www.kaggle.com/mcp".to_string())
+                    } else {
+                        None
+                    }
+                });
+            (mcp, tok)
+        };
+        let remote_quota = match (kaggle_mcp, kaggle_tok) {
+            (Some(mcp), Some(tok)) if mcp.contains("kaggle.com/mcp") => {
+                fetch_kaggle_mcp_quota(&mcp, &tok).await.ok()
+            }
+            _ => None,
+        };
+
         let mut data = self.inner.lock().await;
+        if let Some((total_h, used_h)) = remote_quota {
+            data.config.weekly_quota_hours = total_h;
+            data.config.used_hours = used_h;
+        }
         let mut report = TickReport::default();
 
         if data.config.week_start_epoch_secs == 0 {
@@ -1205,13 +1319,30 @@ impl NotebooksManager {
     }
 }
 
-async fn mcp_launch_notebook(
+fn parse_mcp_sse_or_json(raw: &str) -> Result<serde_json::Value, String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        return serde_json::from_str(trimmed).map_err(|e| format!("mcp invalid json response: {e}"));
+    }
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if let Some(data) = line.strip_prefix("data:") {
+            let data = data.trim();
+            if data.starts_with('{') {
+                return serde_json::from_str(data)
+                    .map_err(|e| format!("mcp invalid sse json response: {e}"));
+            }
+        }
+    }
+    Err("mcp response did not contain JSON".to_string())
+}
+
+async fn mcp_call(
     mcp_url: &str,
     token: Option<&str>,
-    provider: &str,
-    model: Option<&str>,
-    accelerator: &Accelerator,
-) -> Result<Option<String>, String> {
+    tool_name: &str,
+    arguments: serde_json::Value,
+) -> Result<serde_json::Value, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
@@ -1221,34 +1352,121 @@ async fn mcp_launch_notebook(
         "id": 1,
         "method": "tools/call",
         "params": {
-            "name": "launch_notebook",
-            "arguments": {
-                "provider": provider,
-                "model": model,
-                "accelerator": accelerator.to_string(),
-                "enable_gpu": true,
-                "enable_internet": true
-            }
+            "name": tool_name,
+            "arguments": arguments
         }
     });
-    let mut req = client.post(mcp_url).json(&payload);
+    let mut req = client
+        .post(mcp_url)
+        .header(reqwest::header::USER_AGENT, "cascade-llm/0.6.0")
+        .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+        .json(&payload);
     if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
         req = req.bearer_auth(tok);
     }
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("mcp launch request failed: {e}"))?;
+        .map_err(|e| format!("mcp request failed: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("mcp returned HTTP {}", resp.status()));
     }
-    let body: serde_json::Value = resp
-        .json()
+    let text = resp
+        .text()
         .await
-        .map_err(|e| format!("mcp invalid json response: {e}"))?;
+        .map_err(|e| format!("mcp read body error: {e}"))?;
+    let body = parse_mcp_sse_or_json(&text)?;
     if let Some(err) = body.get("error") {
         return Err(format!("mcp error: {err}"));
     }
+    if body.pointer("/result/isError").and_then(|v| v.as_bool()) == Some(true) {
+        let msg = body
+            .pointer("/result/content/0/text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("mcp tool returned error");
+        return Err(msg.to_string());
+    }
+    Ok(body)
+}
+
+fn parse_seconds_str(s: &str) -> Option<f64> {
+    s.trim().strip_suffix('s').unwrap_or(s.trim()).parse::<f64>().ok()
+}
+
+async fn fetch_kaggle_mcp_quota(mcp_url: &str, token: &str) -> Result<(f64, f64), String> {
+    let body = mcp_call(
+        mcp_url,
+        Some(token),
+        "get_accelerator_quota",
+        serde_json::json!({ "request": {} }),
+    )
+    .await?;
+    let text = body
+        .pointer("/result/content/0/text")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing quota text in mcp response".to_string())?;
+    let quota: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("invalid quota json: {e}"))?;
+    let used_s = quota
+        .pointer("/gpu_quota/time_used")
+        .and_then(|v| v.as_str())
+        .and_then(parse_seconds_str)
+        .unwrap_or(0.0);
+    let total_s = quota
+        .pointer("/gpu_quota/total_time_allowed")
+        .and_then(|v| v.as_str())
+        .and_then(parse_seconds_str)
+        .unwrap_or(108000.0);
+    Ok((total_s / 3600.0, used_s / 3600.0))
+}
+
+async fn poll_kaggle_mcp_for_tunnel(
+    state: Arc<GatewayState>,
+    mcp_url: String,
+    token: String,
+    owner: String,
+    slug: String,
+) {
+    for _ in 0..36 {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if let Ok(resp) = mcp_call(
+            &mcp_url,
+            Some(&token),
+            "download_notebook_output",
+            serde_json::json!({ "request": { "ownerSlug": owner, "kernelSlug": slug } }),
+        )
+        .await
+        {
+            if let Some(text) = resp.pointer("/result/content/0/text").and_then(|v| v.as_str()) {
+                if let Some(url) = extract_tunnel_url(text) {
+                    let _ = state.notebooks.attach_endpoint(&state, &slug, &url).await;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn mcp_launch_notebook(
+    mcp_url: &str,
+    token: Option<&str>,
+    provider: &str,
+    model: Option<&str>,
+    accelerator: &Accelerator,
+) -> Result<Option<String>, String> {
+    let body = mcp_call(
+        mcp_url,
+        token,
+        "launch_notebook",
+        serde_json::json!({
+            "provider": provider,
+            "model": model,
+            "accelerator": accelerator.to_string(),
+            "enable_gpu": true,
+            "enable_internet": true
+        }),
+    )
+    .await?;
     let url = body
         .pointer("/result/endpoint_url")
         .or_else(|| body.pointer("/result/structuredContent/endpoint_url"))
