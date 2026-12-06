@@ -2458,6 +2458,35 @@ impl GatewayState {
             }
         }
 
+        if role == "auxiliary" && !tried_any_node {
+            let main_candidates = self.registry.read().await.pick_candidates("main");
+            for node in main_candidates {
+                if self.circuit_breaker.is_open(&node.endpoint_url).await {
+                    continue;
+                }
+                let mut node_payload = payload.clone();
+                let node_id_opt = Some(node.id.clone());
+                self.apply_node_model(&mut node_payload, &node_id_opt).await;
+                if let Ok(res) = self
+                    .private_proxy_with_opts(
+                        &node_payload,
+                        &node.endpoint_url,
+                        node.bearer_token.as_deref(),
+                        backend,
+                        is_streaming,
+                        headers,
+                        Some(&node.id),
+                        monitor_fallback,
+                        metric_override,
+                    )
+                    .await
+                {
+                    info!("UPSTREAM_FALLBACK: auxiliary -> main node {}", node.id);
+                    return Ok(res);
+                }
+            }
+        }
+
         let mut static_payload = payload.clone();
         if retarget_aux {
             self.retarget_aux_model(&mut static_payload).await;
