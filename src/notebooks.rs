@@ -1021,12 +1021,26 @@ srv.wait()
                         "newTitleNullable": id,
                         "textNullable": nb_str,
                         "languageNullable": "python",
+                        "language": "python",
+                        "hasLanguage": true,
                         "kernelTypeNullable": "notebook",
+                        "kernelType": "notebook",
+                        "hasKernelType": true,
                         "isPrivateNullable": true,
+                        "isPrivate": true,
+                        "hasIsPrivate": true,
                         "enableGpuNullable": true,
+                        "enableGpu": true,
+                        "hasEnableGpu": true,
                         "enableInternetNullable": true,
+                        "enableInternet": true,
+                        "hasEnableInternet": true,
                         "kernelExecutionTypeNullable": "SaveAndRunAll",
-                        "machineShapeNullable": shape
+                        "kernelExecutionType": "SaveAndRunAll",
+                        "hasKernelExecutionType": true,
+                        "machineShapeNullable": shape,
+                        "machineShape": shape,
+                        "hasMachineShape": true
                     }
                 });
                 match mcp_call(&mcp, Some(&token), "save_notebook", save_args).await {
