@@ -833,12 +833,106 @@
               <label class="f"><span>Language</span>
                 <select id="stt-lang">
                   <option value="">Auto-detect</option>
-                  <option value="de">German</option>
-                  <option value="en">English</option>
-                  <option value="fr">French</option>
-                  <option value="es">Spanish</option>
-                  <option value="it">Italian</option>
-                  <option value="nl">Dutch</option>
+                  <option value="de">German (de)</option>
+                  <option value="en">English (en)</option>
+                  <option value="fr">French (fr)</option>
+                  <option value="es">Spanish (es)</option>
+                  <option value="it">Italian (it)</option>
+                  <option value="nl">Dutch (nl)</option>
+                  <option value="af">Afrikaans (af)</option>
+                  <option value="sq">Albanian (sq)</option>
+                  <option value="am">Amharic (am)</option>
+                  <option value="ar">Arabic (ar)</option>
+                  <option value="hy">Armenian (hy)</option>
+                  <option value="as">Assamese (as)</option>
+                  <option value="az">Azerbaijani (az)</option>
+                  <option value="ba">Bashkir (ba)</option>
+                  <option value="eu">Basque (eu)</option>
+                  <option value="be">Belarusian (be)</option>
+                  <option value="bn">Bengali (bn)</option>
+                  <option value="bs">Bosnian (bs)</option>
+                  <option value="br">Breton (br)</option>
+                  <option value="bg">Bulgarian (bg)</option>
+                  <option value="yue">Cantonese (yue)</option>
+                  <option value="ca">Catalan (ca)</option>
+                  <option value="zh">Chinese (zh)</option>
+                  <option value="hr">Croatian (hr)</option>
+                  <option value="cs">Czech (cs)</option>
+                  <option value="da">Danish (da)</option>
+                  <option value="et">Estonian (et)</option>
+                  <option value="fo">Faroese (fo)</option>
+                  <option value="fi">Finnish (fi)</option>
+                  <option value="gl">Galician (gl)</option>
+                  <option value="ka">Georgian (ka)</option>
+                  <option value="el">Greek (el)</option>
+                  <option value="gu">Gujarati (gu)</option>
+                  <option value="ht">Haitian Creole (ht)</option>
+                  <option value="ha">Hausa (ha)</option>
+                  <option value="haw">Hawaiian (haw)</option>
+                  <option value="he">Hebrew (he)</option>
+                  <option value="hi">Hindi (hi)</option>
+                  <option value="hu">Hungarian (hu)</option>
+                  <option value="is">Icelandic (is)</option>
+                  <option value="id">Indonesian (id)</option>
+                  <option value="ja">Japanese (ja)</option>
+                  <option value="jw">Javanese (jw)</option>
+                  <option value="kn">Kannada (kn)</option>
+                  <option value="kk">Kazakh (kk)</option>
+                  <option value="km">Khmer (km)</option>
+                  <option value="ko">Korean (ko)</option>
+                  <option value="lo">Lao (lo)</option>
+                  <option value="la">Latin (la)</option>
+                  <option value="lv">Latvian (lv)</option>
+                  <option value="ln">Lingala (ln)</option>
+                  <option value="lt">Lithuanian (lt)</option>
+                  <option value="lb">Luxembourgish (lb)</option>
+                  <option value="mk">Macedonian (mk)</option>
+                  <option value="mg">Malagasy (mg)</option>
+                  <option value="ms">Malay (ms)</option>
+                  <option value="ml">Malayalam (ml)</option>
+                  <option value="mt">Maltese (mt)</option>
+                  <option value="mi">Maori (mi)</option>
+                  <option value="mr">Marathi (mr)</option>
+                  <option value="mn">Mongolian (mn)</option>
+                  <option value="my">Myanmar (my)</option>
+                  <option value="ne">Nepali (ne)</option>
+                  <option value="no">Norwegian (no)</option>
+                  <option value="nn">Nynorsk (nn)</option>
+                  <option value="oc">Occitan (oc)</option>
+                  <option value="ps">Pashto (ps)</option>
+                  <option value="fa">Persian (fa)</option>
+                  <option value="pl">Polish (pl)</option>
+                  <option value="pt">Portuguese (pt)</option>
+                  <option value="pa">Punjabi (pa)</option>
+                  <option value="ro">Romanian (ro)</option>
+                  <option value="ru">Russian (ru)</option>
+                  <option value="sa">Sanskrit (sa)</option>
+                  <option value="sr">Serbian (sr)</option>
+                  <option value="sn">Shona (sn)</option>
+                  <option value="sd">Sindhi (sd)</option>
+                  <option value="si">Sinhala (si)</option>
+                  <option value="sk">Slovak (sk)</option>
+                  <option value="sl">Slovenian (sl)</option>
+                  <option value="so">Somali (so)</option>
+                  <option value="su">Sundanese (su)</option>
+                  <option value="sw">Swahili (sw)</option>
+                  <option value="sv">Swedish (sv)</option>
+                  <option value="tl">Tagalog (tl)</option>
+                  <option value="tg">Tajik (tg)</option>
+                  <option value="ta">Tamil (ta)</option>
+                  <option value="tt">Tatar (tt)</option>
+                  <option value="te">Telugu (te)</option>
+                  <option value="th">Thai (th)</option>
+                  <option value="bo">Tibetan (bo)</option>
+                  <option value="tr">Turkish (tr)</option>
+                  <option value="tk">Turkmen (tk)</option>
+                  <option value="uk">Ukrainian (uk)</option>
+                  <option value="ur">Urdu (ur)</option>
+                  <option value="uz">Uzbek (uz)</option>
+                  <option value="vi">Vietnamese (vi)</option>
+                  <option value="cy">Welsh (cy)</option>
+                  <option value="yi">Yiddish (yi)</option>
+                  <option value="yo">Yoruba (yo)</option>
                 </select>
               </label>
               <label class="f"><span>Output</span>
@@ -880,13 +974,106 @@
               <textarea id="tts-text" rows="5" placeholder="Type or paste the text to speak…"></textarea>
             </label>
             <div class="f-row">
-              <label class="f"><span>Voice</span><input id="tts-voice" list="voice-options" value="F2" autocomplete="off"></label>
+              <label class="f"><span>Voice</span>
+                <select id="tts-voice">
+                  <optgroup label="Supertonic (Female)">
+                    <option value="F1">F1</option>
+                    <option value="F2" selected>F2</option>
+                    <option value="F3">F3</option>
+                    <option value="F4">F4</option>
+                    <option value="F5">F5</option>
+                  </optgroup>
+                  <optgroup label="Supertonic (Male)">
+                    <option value="M1">M1</option>
+                    <option value="M2">M2</option>
+                    <option value="M3">M3</option>
+                    <option value="M4">M4</option>
+                    <option value="M5">M5</option>
+                  </optgroup>
+                  <optgroup label="OpenAI aliases">
+                    <option value="alloy">alloy</option>
+                    <option value="ash">ash</option>
+                    <option value="ballad">ballad</option>
+                    <option value="cedar">cedar</option>
+                    <option value="coral">coral</option>
+                    <option value="echo">echo</option>
+                    <option value="fable">fable</option>
+                    <option value="marin">marin</option>
+                    <option value="nova">nova</option>
+                    <option value="onyx">onyx</option>
+                    <option value="sage">sage</option>
+                    <option value="shimmer">shimmer</option>
+                    <option value="verse">verse</option>
+                  </optgroup>
+                  <optgroup label="German">
+                    <option value="sandra">sandra</option>
+                    <option value="hannah">hannah</option>
+                    <option value="ingrid">ingrid</option>
+                    <option value="leonie">leonie</option>
+                    <option value="hokuspokus">hokuspokus</option>
+                    <option value="juergen">juergen</option>
+                    <option value="markus">markus</option>
+                    <option value="otto">otto</option>
+                    <option value="christian">christian</option>
+                    <option value="leon">leon</option>
+                  </optgroup>
+                  <optgroup label="English">
+                    <option value="alba">alba</option>
+                    <option value="anna">anna</option>
+                    <option value="cosette">cosette</option>
+                    <option value="mary">mary</option>
+                    <option value="sarah">sarah</option>
+                    <option value="frank">frank</option>
+                    <option value="jean">jean</option>
+                  </optgroup>
+                  <optgroup label="French">
+                    <option value="estelle">estelle</option>
+                    <option value="lea">lea</option>
+                    <option value="beatris">beatris</option>
+                    <option value="orus">orus</option>
+                    <option value="achird">achird</option>
+                  </optgroup>
+                  <optgroup label="Italian">
+                    <option value="despina">despina</option>
+                    <option value="erinome">erinome</option>
+                    <option value="giovanni">giovanni</option>
+                    <option value="gennaro">gennaro</option>
+                  </optgroup>
+                </select>
+              </label>
               <label class="f"><span>Language</span>
                 <select id="tts-lang">
-                  <option value="de">German</option>
-                  <option value="en">English</option>
-                  <option value="fr">French</option>
-                  <option value="it">Italian</option>
+                  <option value="de" selected>German (de)</option>
+                  <option value="en">English (en)</option>
+                  <option value="fr">French (fr)</option>
+                  <option value="it">Italian (it)</option>
+                  <option value="ar">Arabic (ar)</option>
+                  <option value="bg">Bulgarian (bg)</option>
+                  <option value="hr">Croatian (hr)</option>
+                  <option value="cs">Czech (cs)</option>
+                  <option value="da">Danish (da)</option>
+                  <option value="nl">Dutch (nl)</option>
+                  <option value="et">Estonian (et)</option>
+                  <option value="fi">Finnish (fi)</option>
+                  <option value="el">Greek (el)</option>
+                  <option value="hi">Hindi (hi)</option>
+                  <option value="hu">Hungarian (hu)</option>
+                  <option value="id">Indonesian (id)</option>
+                  <option value="ja">Japanese (ja)</option>
+                  <option value="ko">Korean (ko)</option>
+                  <option value="lv">Latvian (lv)</option>
+                  <option value="lt">Lithuanian (lt)</option>
+                  <option value="pl">Polish (pl)</option>
+                  <option value="pt">Portuguese (pt)</option>
+                  <option value="ro">Romanian (ro)</option>
+                  <option value="ru">Russian (ru)</option>
+                  <option value="sk">Slovak (sk)</option>
+                  <option value="sl">Slovenian (sl)</option>
+                  <option value="es">Spanish (es)</option>
+                  <option value="sv">Swedish (sv)</option>
+                  <option value="tr">Turkish (tr)</option>
+                  <option value="uk">Ukrainian (uk)</option>
+                  <option value="vi">Vietnamese (vi)</option>
                 </select>
               </label>
               <label class="f"><span>Format</span>
@@ -912,16 +1099,6 @@
 
       <datalist id="chat-model-list"></datalist>
       <datalist id="model-options"></datalist>
-      <datalist id="voice-options">
-        <option value="F1"></option><option value="F2"></option><option value="F3"></option><option value="F4"></option><option value="F5"></option>
-        <option value="M1"></option><option value="M2"></option><option value="M3"></option><option value="M4"></option><option value="M5"></option>
-        <option value="alloy"></option><option value="echo"></option><option value="fable"></option><option value="onyx"></option>
-        <option value="nova"></option><option value="shimmer"></option><option value="ash"></option><option value="ballad"></option>
-        <option value="coral"></option><option value="marin"></option><option value="cedar"></option><option value="sage"></option>
-        <option value="verse"></option><option value="sandra"></option><option value="hannah"></option><option value="ingrid"></option>
-        <option value="leonie"></option><option value="anna"></option><option value="cosette"></option><option value="estelle"></option>
-        <option value="juergen"></option><option value="markus"></option><option value="otto"></option><option value="leon"></option>
-      </datalist>
 
       <!-- ============================ OVERVIEW ============================ -->
       <section class="view active" id="view-overview">
@@ -2464,7 +2641,7 @@ window.addEventListener("netai-lang-changed", () => {
 /* =========================================================================
  * NAVIGATION
  * ========================================================================= */
-const VIEWS = ["chat", "image", "transcribe", "speech", "overview", "hud", "backends", "engine", "fleet", "providers", "models", "access", "routing", "diagnostics"];
+const VIEWS = ["chat", "image", "transcribe", "speech", "overview", "hud", "backends", "engine", "fleet", "providers", "models", "access", "routing", "diagnostics", "notebooks"];
 let activeView = "overview";
 
 function showView(name) {
@@ -3450,7 +3627,7 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
     } else if (ep.id === "extract") {
       targetUrl = "/web/extraction/v1/chat/completions";
       const model = hudResolveModel("extraction", ["ocr", "chat"], "default", { preferAdvertised: true });
-      fetchBody = JSON.stringify({ model, messages: [{ role: "user", content: prompt }], max_tokens: 24, temperature: 0 });
+      fetchBody = JSON.stringify({ model, messages: [{ role: "user", content: prompt }], max_tokens: 256, temperature: 0 });
       routeLabelFallback = "Extraction Pool (/extraction/v1)";
     } else if (ep.id === "models") {
       targetUrl = "/v1/models";
@@ -3461,7 +3638,7 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
       const model = targetId === "aux"
         ? hudResolveModel("auxiliary", ["chat"], "default")
         : hudResolveModel("main", ["chat"], "default", { preferAdvertised: true });
-      fetchBody = JSON.stringify({ model, messages: [{ role: "user", content: prompt }], max_tokens: 24, temperature: 0 });
+      fetchBody = JSON.stringify({ model, messages: [{ role: "user", content: prompt }], max_tokens: 256, temperature: 0 });
     }
 
     resp = await fetch(gw(targetUrl), {
@@ -3512,8 +3689,13 @@ async function executeRealHudRequest(endpointId, targetId, customPrompt) {
 
     if (resp.ok) {
       let answer = "";
-      if (json?.choices?.[0]?.message?.content) {
-        answer = json.choices[0].message.content.trim();
+      const msg = json?.choices?.[0]?.message;
+      const content = (msg?.content && String(msg.content).trim()) || "";
+      const reasoning = (msg?.reasoning_content && String(msg.reasoning_content).trim()) || (msg?.reasoning && String(msg.reasoning).trim()) || "";
+      if (content) {
+        answer = content;
+      } else if (reasoning) {
+        answer = reasoning;
       } else if (Array.isArray(json?.content)) {
         answer = json.content
           .map((b) => (b && typeof b.text === "string" ? b.text : (b && b.type === "tool_use" ? `[tool_use: ${b.name || "tool"}]` : "")))
@@ -6742,6 +6924,7 @@ $("#pe-test").addEventListener("click", async (e) => {
   const btn = e.currentTarget; btn.disabled = true; btn.textContent = "Testing…";
   try {
     const body = providerPayload();
+    if (editingProvider && body.api_key == null) delete body.api_key;
     const id = editingProvider ? editingProvider.id : "draft-" + Date.now();
     const d = await api("/web/api/providers/" + encodeURIComponent(id) + "/test", { method: "POST", body, timeout: 60000 });
     toast("Reachable — answered: " + JSON.stringify((d.answer || "").slice(0, 100)), "ok", 6000);

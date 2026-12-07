@@ -28,7 +28,11 @@ SAMPLE_RATE = 24000          # wire contract (PocketTTS-compatible)
 FRAME_SAMPLES = 480          # 20 ms @ 24 kHz, same alignment contract
 MODEL_SAMPLE_RATE = 44100    # Supertonic 3 native rate
 
-LANGUAGES = ("de", "en", "fr", "it")
+LANGUAGES = (
+    "ar", "bg", "cs", "da", "de", "el", "en", "es", "et", "fi",
+    "fr", "hi", "hr", "hu", "id", "it", "ja", "ko", "lt", "lv",
+    "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "tr", "uk", "vi",
+)
 
 
 def _resample(x: np.ndarray, src: int, dst: int) -> np.ndarray:

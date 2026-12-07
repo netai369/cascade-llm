@@ -1413,6 +1413,25 @@ fn is_http_url(s: &str) -> bool {
     t.starts_with("http://") || t.starts_with("https://")
 }
 
+fn normalize_api_key_input(raw: &str) -> Result<Option<String>, &'static str> {
+    let mut t = raw.trim().to_string();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    if t.len() >= 7 && t[..7].eq_ignore_ascii_case("bearer ") {
+        t = t[7..].trim().to_string();
+    } else if t.len() >= 6 && t[..6].eq_ignore_ascii_case("bearer") && t.as_bytes().get(6) == Some(&b' ') {
+        t = t[6..].trim().to_string();
+    }
+    if t.is_empty() {
+        return Ok(None);
+    }
+    if t.starts_with("***") || t.starts_with("****") {
+        return Err("Please enter the full API key, not the masked placeholder");
+    }
+    Ok(Some(t))
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> &str {
     match s.char_indices().nth(max_chars) {
         Some((idx, _)) => &s[..idx],
@@ -1890,11 +1909,18 @@ pub async fn add_provider(
         );
     }
     provider.base_url = normalize_provider_base_url(&provider.base_url);
-    provider.api_key = provider
-        .api_key
-        .take()
-        .map(|k| k.trim().to_string())
-        .filter(|k| !k.is_empty());
+    provider.api_key = match provider.api_key.take() {
+        Some(k) => match normalize_api_key_input(&k) {
+            Ok(v) => v,
+            Err(msg) => {
+                return json_response(
+                    serde_json::json!({"error": msg}),
+                    StatusCode::BAD_REQUEST,
+                );
+            }
+        },
+        None => None,
+    };
     provider.models = provider
         .models
         .into_iter()
@@ -2216,12 +2242,16 @@ pub async fn test_provider(
             // A posted override wins over the stored value without mutating DB —
             // that is how a user verifies edited fields/keys before committing.
             if let Some(k) = &body.api_key {
-                let trimmed = k.trim();
-                p.api_key = if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                };
+                match normalize_api_key_input(k) {
+                    Ok(Some(v)) => p.api_key = Some(v),
+                    Ok(None) => p.api_key = None,
+                    Err(msg) => {
+                        return json_response(
+                            serde_json::json!({"error": msg}),
+                            StatusCode::BAD_REQUEST,
+                        );
+                    }
+                }
             }
             if let Some(ref u) = body.base_url {
                 let trimmed = u.trim();
@@ -2257,16 +2287,24 @@ pub async fn test_provider(
                     StatusCode::BAD_REQUEST,
                 );
             }
+            let api_key = match body.api_key.as_deref() {
+                Some(k) => match normalize_api_key_input(k) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return json_response(
+                            serde_json::json!({"error": msg}),
+                            StatusCode::BAD_REQUEST,
+                        );
+                    }
+                },
+                None => None,
+            };
             ProviderConfig {
                 id: id.clone(),
                 name: id.clone(),
                 provider_type: body.provider_type.unwrap_or(ProviderType::Custom),
                 base_url: normalize_provider_base_url(raw_url),
-                api_key: body
-                    .api_key
-                    .clone()
-                    .map(|k| k.trim().to_string())
-                    .filter(|k| !k.is_empty()),
+                api_key,
                 models: body
                     .models
                     .into_iter()
@@ -2347,10 +2385,17 @@ pub async fn update_provider(
         }
         provider.base_url = normalize_provider_base_url(&v);
     }
-    match update.api_key {
-        Some(ref k) if k.trim().is_empty() => provider.api_key = None,
-        Some(k) => provider.api_key = Some(k.trim().to_string()),
-        None => {}
+    if let Some(ref k) = update.api_key {
+        match normalize_api_key_input(k) {
+            Ok(Some(v)) => provider.api_key = Some(v),
+            Ok(None) => provider.api_key = None,
+            Err(msg) => {
+                return json_response(
+                    serde_json::json!({"error": msg}),
+                    StatusCode::BAD_REQUEST,
+                );
+            }
+        }
     }
     if let Some(v) = update.models {
         let cleaned: Vec<String> = v

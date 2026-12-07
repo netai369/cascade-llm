@@ -27,6 +27,14 @@ const CONFIG_KEY: &str = "notebooks_config";
 const INSTANCES_KEY: &str = "notebooks_instances";
 const WEEK_SECS: u64 = 7 * 24 * 60 * 60;
 const WATCH_INTERVAL_SECS: u64 = 60;
+const COLAB_MCP_URL: &str = "https://colaboratory.googleapis.com/mcp";
+const COLAB_MCP_MARKER: &str = "colaboratory.googleapis.com/mcp";
+const COLAB_NTFY_POLL_INTERVAL_SECS: u64 = 5;
+const COLAB_NTFY_POLL_ATTEMPTS: usize = 720;
+const COLAB_CREATE_RUNTIME_TIMEOUT_SECS: u64 = 600;
+const COLAB_CREATE_SESSION_TIMEOUT_SECS: u64 = 180;
+const COLAB_EXECUTE_CODE_TIMEOUT_SECS: u64 = 3600;
+const KAGGLE_MCP_URL: &str = "https://www.kaggle.com/mcp";
 
 /// Roles a hosted notebook may serve through the gateway.
 pub const NOTEBOOK_ROLES: &[&str] =
@@ -78,6 +86,34 @@ fn clean_optional(value: String) -> Option<String> {
         None
     } else {
         Some(trimmed.to_string())
+    }
+}
+
+fn oauth_token(credentials: &ProviderCredentials) -> Option<String> {
+    credentials
+        .api_key
+        .as_deref()
+        .or(credentials.api_secret.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn resolve_mcp_url(provider: &str, credentials: &ProviderCredentials) -> Option<String> {
+    if let Some(url) = credentials
+        .mcp_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(url.to_string());
+    }
+    match provider {
+        "kaggle" => oauth_token(credentials)
+            .filter(|token| token.starts_with("KGAT_"))
+            .map(|_| KAGGLE_MCP_URL.to_string()),
+        "colab" => oauth_token(credentials).map(|_| COLAB_MCP_URL.to_string()),
+        _ => None,
     }
 }
 
@@ -214,6 +250,8 @@ pub struct NotebookInstance {
     pub role: String,
     #[serde(default)]
     pub endpoint_url: Option<String>,
+    #[serde(default)]
+    pub remote_runtime: Option<String>,
     #[serde(default)]
     pub bearer_token: Option<String>,
     #[serde(default)]
@@ -403,6 +441,87 @@ fn callback_base_url() -> String {
         .unwrap_or_else(|| "https://ntfy.sh".to_string())
 }
 
+fn uuid_v4() -> String {
+    use std::io::Read;
+    use std::sync::atomic::AtomicU64;
+
+    let mut bytes = [0u8; 16];
+    let from_urandom = std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok();
+    if !from_urandom {
+        use std::hash::{Hash, Hasher};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (nanos, seq, "cascade-colab").hash(&mut hasher);
+        bytes[..8].copy_from_slice(&hasher.finish().to_be_bytes());
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (seq, nanos, "cascade-colab-runtime").hash(&mut hasher);
+        bytes[8..].copy_from_slice(&hasher.finish().to_be_bytes());
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+fn colab_runtime_spec(accelerator: &Accelerator) -> (String, &'static str, &'static str) {
+    match accelerator {
+        Accelerator::T4 | Accelerator::T4x2 => ("T4".to_string(), "SHAPE_STANDARD", "VARIANT_GPU"),
+        Accelerator::V100 => ("V100".to_string(), "SHAPE_STANDARD", "VARIANT_GPU"),
+        Accelerator::P100 => ("P100".to_string(), "SHAPE_STANDARD", "VARIANT_GPU"),
+        Accelerator::L4 => ("L4".to_string(), "SHAPE_STANDARD", "VARIANT_GPU"),
+        Accelerator::A100 => ("A100".to_string(), "SHAPE_HIGHMEM", "VARIANT_GPU"),
+        Accelerator::Other(name) => {
+            let variant = if name.eq_ignore_ascii_case("cpu")
+                || name.eq_ignore_ascii_case("none")
+                || name.eq_ignore_ascii_case("variant_cpu")
+            {
+                "VARIANT_CPU"
+            } else {
+                "VARIANT_GPU"
+            };
+            (name.clone(), "SHAPE_STANDARD", variant)
+        }
+    }
+}
+
+fn colab_create_runtime_args(accelerator: &Accelerator) -> serde_json::Value {
+    let (accelerator_name, shape, variant) = colab_runtime_spec(accelerator);
+    serde_json::json!({
+        "requestId": uuid_v4(),
+        "runtime": {
+            "runtimeSpec": {
+                "variant": variant,
+                "accelerator": accelerator_name,
+                "shape": shape
+            }
+        }
+    })
+}
+
 /// Adds the time an instance has been running since its last accrual point to
 /// its own counter and returns the newly accrued seconds.
 fn accrue(instance: &mut NotebookInstance, now: u64) -> u64 {
@@ -493,6 +612,7 @@ fn instance_view(instance: &NotebookInstance) -> serde_json::Value {
         "provider": instance.provider,
         "role": instance.role,
         "endpoint_url": instance.endpoint_url,
+        "remote_runtime": instance.remote_runtime,
         "model": instance.model,
         "label": instance.label,
         "status": instance.status,
@@ -697,17 +817,13 @@ impl NotebooksManager {
         Ok(snapshot(&data))
     }
 
-    /// Generates a valid nbformat 4 Jupyter notebook `.ipynb` JSON value.
-    /// The notebook checks `nvidia-smi`, downloads/runs `llama-server` with the
-    /// given model/ctx_size/api_key/accelerator, starts a cloudflared quick tunnel
-    /// on `http://127.0.0.1:8000`, and prints `CASCADE_TUNNEL_URL=<https://...trycloudflare.com>`.
-    fn render_llm_notebook_ipynb(
+    fn llm_notebook_python_script(
         model: Option<String>,
         ctx_size: Option<u32>,
         api_key: Option<String>,
         accelerator: Accelerator,
         callback_url: Option<&str>,
-    ) -> serde_json::Value {
+    ) -> String {
         let acc_str = accelerator.to_string();
         let ctx = ctx_size.unwrap_or(4096);
         let model_name = model.unwrap_or_else(|| "Qwen/Qwen2.5-1.5B-Instruct-GGUF".to_string());
@@ -769,7 +885,7 @@ for _ in range(120):
 
 tunnel = subprocess.Popen(["/tmp/cascade-bin/cloudflared", "tunnel", "--url", "http://127.0.0.1:8000"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 for line in tunnel.stdout:
-    m = re.search(r"https://[a-z0-9-]+\\.trycloudflare\\.com", line)
+    m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
     if m:
         url = m.group(0)
         print(f"CASCADE_TUNNEL_URL={{url}}", flush=True)
@@ -779,6 +895,27 @@ srv.wait()
             model_json = serde_json::to_string(&model_name).unwrap_or_else(|_| "\"\"".to_string()),
             key_json = serde_json::to_string(&key).unwrap_or_else(|_| "\"\"".to_string()),
             callback_post = callback_post,
+        );
+        code
+    }
+
+    /// Generates a valid nbformat 4 Jupyter notebook `.ipynb` JSON value.
+    /// The notebook checks `nvidia-smi`, downloads/runs `llama-server` with the
+    /// given model/ctx_size/api_key/accelerator, starts a cloudflared quick tunnel
+    /// on `http://127.0.0.1:8000`, and prints `CASCADE_TUNNEL_URL=<https://...trycloudflare.com>`.
+    fn render_llm_notebook_ipynb(
+        model: Option<String>,
+        ctx_size: Option<u32>,
+        api_key: Option<String>,
+        accelerator: Accelerator,
+        callback_url: Option<&str>,
+    ) -> serde_json::Value {
+        let code = Self::llm_notebook_python_script(
+            model,
+            ctx_size,
+            api_key,
+            accelerator,
+            callback_url,
         );
         let source_lines: Vec<String> = code.split_inclusive('\n').map(str::to_string).collect();
 
@@ -942,6 +1079,7 @@ srv.wait()
             instance.ctx_size = ctx_size;
             if let Some(ref url) = explicit_url {
                 instance.endpoint_url = Some(url.clone());
+                instance.remote_runtime = None;
             }
             instance
         } else {
@@ -950,6 +1088,7 @@ srv.wait()
                 provider: provider.clone(),
                 role,
                 endpoint_url: explicit_url.clone(),
+                remote_runtime: None,
                 bearer_token: request.bearer_token.and_then(clean_optional),
                 model: request.model.and_then(clean_optional),
                 label: request.label.and_then(clean_optional),
@@ -991,25 +1130,7 @@ srv.wait()
         }
 
         // No explicit endpoint_url: check MCP or Kaggle REST auto-provisioning.
-        let mcp_url = creds
-            .mcp_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                if provider == "kaggle"
-                    && creds
-                        .api_key
-                        .as_deref()
-                        .or(creds.api_secret.as_deref())
-                        .is_some_and(|k| k.trim().starts_with("KGAT_"))
-                {
-                    Some("https://www.kaggle.com/mcp".to_string())
-                } else {
-                    None
-                }
-            });
+        let mcp_url = resolve_mcp_url(&provider, &creds);
         let kaggle_user = creds
             .username
             .as_deref()
@@ -1123,6 +1244,121 @@ srv.wait()
                 }
             }
 
+            if mcp.contains(COLAB_MCP_MARKER) {
+                let Some(token) = oauth_token(&creds) else {
+                    return Err(NotebookError::BadRequest(format!(
+                        "Google Colab OAuth token is required for {COLAB_MCP_URL}"
+                    )));
+                };
+                let topic = callback_topic(now, &id);
+                let callback_url = format!("{}/cascade-nb-{topic}", callback_base_url());
+                let script = Self::llm_notebook_python_script(
+                    instance.model.clone(),
+                    ctx_size,
+                    instance.bearer_token.clone(),
+                    accelerator.clone(),
+                    Some(callback_url.as_str()),
+                );
+                if let Some(old_runtime) = instance.remote_runtime.take() {
+                    let old_creds = creds.clone();
+                    tokio::spawn(async move {
+                        delete_colab_runtime(&old_creds, &old_runtime).await;
+                    });
+                }
+
+                let runtime_name = match colab_call_with_retry(
+                    &mcp,
+                    &token,
+                    "create_runtime",
+                    colab_create_runtime_args(&accelerator),
+                    Duration::from_secs(COLAB_CREATE_RUNTIME_TIMEOUT_SECS),
+                )
+                .await
+                {
+                    Ok(body) => match mcp_result_name(&body) {
+                        Some(name) => name,
+                        None => {
+                            instance.status = InstanceStatus::Error;
+                            instance.last_error = Some(
+                                "Colab create_runtime did not return a runtime name".to_string(),
+                            );
+                            let view = instance_view(&instance);
+                            data.instances.push(instance);
+                            self.persist(state, &data)
+                                .map_err(NotebookError::Internal)?;
+                            return Ok(serde_json::json!({ "instance": view }));
+                        }
+                    },
+                    Err(err) => {
+                        instance.status = InstanceStatus::Error;
+                        instance.last_error = Some(format!("colab create_runtime: {err}"));
+                        let view = instance_view(&instance);
+                        data.instances.push(instance);
+                        self.persist(state, &data)
+                            .map_err(NotebookError::Internal)?;
+                        return Ok(serde_json::json!({ "instance": view }));
+                    }
+                };
+                instance.remote_runtime = Some(runtime_name.clone());
+
+                let session_name = match colab_call_with_retry(
+                    &mcp,
+                    &token,
+                    "create_session",
+                    serde_json::json!({ "parent": runtime_name }),
+                    Duration::from_secs(COLAB_CREATE_SESSION_TIMEOUT_SECS),
+                )
+                .await
+                {
+                    Ok(body) => mcp_result_name(&body),
+                    Err(err) => {
+                        if delete_colab_runtime(&creds, &runtime_name).await {
+                            instance.remote_runtime = None;
+                        }
+                        instance.status = InstanceStatus::Error;
+                        instance.last_error = Some(format!("colab create_session: {err}"));
+                        let view = instance_view(&instance);
+                        data.instances.push(instance);
+                        self.persist(state, &data)
+                            .map_err(NotebookError::Internal)?;
+                        return Ok(serde_json::json!({ "instance": view }));
+                    }
+                };
+
+                let mut execute_args = match session_name {
+                    Some(session) => serde_json::json!({ "session": session }),
+                    None => serde_json::json!({ "runtime": runtime_name }),
+                };
+                if let Some(object) = execute_args.as_object_mut() {
+                    object.insert("code".to_string(), serde_json::json!(script));
+                }
+
+                let state_exec = Arc::clone(state);
+                let id_exec = id.clone();
+                let mcp_exec = mcp.clone();
+                let token_exec = token.clone();
+                tokio::spawn(async move {
+                    execute_colab_code(state_exec, id_exec, mcp_exec, token_exec, execute_args)
+                        .await;
+                });
+
+                let state_poll = Arc::clone(state);
+                let id_poll = id.clone();
+                let callback_poll_url = format!("{callback_url}/json?poll=1");
+                tokio::spawn(async move {
+                    poll_colab_mcp_for_tunnel(state_poll, id_poll, callback_poll_url).await;
+                });
+
+                instance.status = InstanceStatus::AwaitingTunnel;
+                instance.last_error = None;
+                instance.desired_running = true;
+                let view = instance_view(&instance);
+                data.instances.push(instance);
+                self.persist(state, &data)
+                    .map_err(NotebookError::Internal)?;
+                return Ok(serde_json::json!({ "instance": view }));
+            }
+
             let mcp_endpoint = mcp_launch_notebook(
                 &mcp,
                 kaggle_key.as_deref(),
@@ -1194,6 +1430,7 @@ srv.wait()
     ) -> Result<serde_json::Value, NotebookError> {
         let now = now_secs();
         let mut data = self.inner.lock().await;
+        let colab_creds = data.config.colab.clone();
         let Some(instance) = data.instances.iter_mut().find(|item| item.id == id) else {
             return Err(NotebookError::NotFound(format!(
                 "notebook instance '{id}' not found"
@@ -1204,13 +1441,25 @@ srv.wait()
         instance.desired_running = false;
         instance.running_since_epoch_secs = None;
         instance.stopped_at = Some(now_iso());
-        let view = instance_view(instance);
+        let remote_runtime = instance.remote_runtime.take();
+        let mut view = instance_view(instance);
         data.config.used_hours += accrued as f64 / 3600.0;
         let snapshot = data.clone();
         drop(data);
         state.registry.write().await.remove_id(id);
         self.persist(state, &snapshot)
             .map_err(NotebookError::Internal)?;
+        if let Some(runtime) = remote_runtime {
+            if !delete_colab_runtime(&colab_creds, &runtime).await {
+                let mut data = self.inner.lock().await;
+                if let Some(instance) = data.instances.iter_mut().find(|item| item.id == id) {
+                    instance.remote_runtime = Some(runtime);
+                    view = instance_view(instance);
+                }
+                self.persist(state, &data)
+                    .map_err(NotebookError::Internal)?;
+            }
+        }
         Ok(serde_json::json!({ "instance": view }))
     }
 
@@ -1262,7 +1511,7 @@ srv.wait()
                 .map(str::to_string)
                 .or_else(|| {
                     if tok.as_deref().is_some_and(|k| k.starts_with("KGAT_")) {
-                        Some("https://www.kaggle.com/mcp".to_string())
+                        Some(KAGGLE_MCP_URL.to_string())
                     } else {
                         None
                     }
@@ -1420,8 +1669,25 @@ async fn mcp_call(
     tool_name: &str,
     arguments: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    mcp_call_with_timeout(
+        mcp_url,
+        token,
+        tool_name,
+        arguments,
+        Duration::from_secs(30),
+    )
+    .await
+}
+
+async fn mcp_call_with_timeout(
+    mcp_url: &str,
+    token: Option<&str>,
+    tool_name: &str,
+    arguments: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .timeout(timeout)
         .build()
         .map_err(|e| format!("mcp http client error: {e}"))?;
     let payload = serde_json::json!({
@@ -1464,6 +1730,166 @@ async fn mcp_call(
         return Err(msg.to_string());
     }
     Ok(body)
+}
+
+fn mcp_result_value(body: &serde_json::Value) -> Option<serde_json::Value> {
+    if let Some(value) = body
+        .pointer("/result/structuredContent")
+        .filter(|value| value.is_object())
+    {
+        return Some(value.clone());
+    }
+    if let Some(text) = body
+        .pointer("/result/content/0/text")
+        .and_then(|value| value.as_str())
+    {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim()) {
+            if value.is_object() {
+                return Some(value);
+            }
+        }
+    }
+    body.get("result")
+        .filter(|value| value.get("name").is_some())
+        .cloned()
+}
+
+fn mcp_result_name(body: &serde_json::Value) -> Option<String> {
+    let value = mcp_result_value(body)?;
+    ["/name", "/runtime/name", "/session/name"]
+        .iter()
+        .find_map(|pointer| value.pointer(pointer).and_then(|name| name.as_str()))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+fn is_colab_retryable(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("deadline_exceeded")
+        || lower.contains("deadline exceeded")
+}
+
+/// Colab's `create_runtime` keeps provisioning after a `DEADLINE_EXCEEDED`, and
+/// repeating the identical request waits for that runtime instead of creating a
+/// new one. Both it and `create_session` are idempotent, so retry once.
+async fn colab_call_with_retry(
+    mcp_url: &str,
+    token: &str,
+    tool_name: &str,
+    arguments: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    match mcp_call_with_timeout(mcp_url, Some(token), tool_name, arguments.clone(), timeout).await {
+        Ok(body) => Ok(body),
+        Err(err) if is_colab_retryable(&err) => {
+            warn!(tool = tool_name, "colab {tool_name} timed out, retrying: {err}");
+            mcp_call_with_timeout(mcp_url, Some(token), tool_name, arguments, timeout).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn delete_colab_runtime(credentials: &ProviderCredentials, runtime_name: &str) -> bool {
+    let Some(token) = oauth_token(credentials) else {
+        warn!(runtime = %runtime_name, "colab delete_runtime skipped: no OAuth token");
+        return false;
+    };
+    let mcp = resolve_mcp_url("colab", credentials).unwrap_or_else(|| COLAB_MCP_URL.to_string());
+    match mcp_call(
+        &mcp,
+        Some(&token),
+        "delete_runtime",
+        serde_json::json!({ "name": runtime_name, "allowMissing": true }),
+    )
+    .await
+    {
+        Ok(_) => true,
+        Err(err) => {
+            warn!(runtime = %runtime_name, "colab delete_runtime failed: {err}");
+            false
+        }
+    }
+}
+
+async fn execute_colab_code(
+    state: Arc<GatewayState>,
+    instance_id: String,
+    mcp_url: String,
+    token: String,
+    arguments: serde_json::Value,
+) {
+    let result = mcp_call_with_timeout(
+        &mcp_url,
+        Some(&token),
+        "execute_code",
+        arguments,
+        Duration::from_secs(COLAB_EXECUTE_CODE_TIMEOUT_SECS),
+    )
+    .await;
+    let Err(err) = result else {
+        return;
+    };
+    warn!(id = %instance_id, "colab execute_code failed: {err}");
+    let mut data = state.notebooks.inner.lock().await;
+    let mut changed = false;
+    if let Some(instance) = data.instances.iter_mut().find(|item| item.id == instance_id) {
+        if instance.status == InstanceStatus::AwaitingTunnel && instance.endpoint_url.is_none() {
+            instance.status = InstanceStatus::Error;
+            instance.last_error = Some(format!("colab execute_code: {err}"));
+            changed = true;
+        }
+    }
+    if changed {
+        if let Err(persist_error) = state.notebooks.persist(&state, &data) {
+            warn!(id = %instance_id, "NOTEBOOK_PERSIST_FAILED: {persist_error}");
+        }
+    }
+}
+
+async fn poll_colab_mcp_for_tunnel(
+    state: Arc<GatewayState>,
+    instance_id: String,
+    callback_poll_url: String,
+) {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+    else {
+        return;
+    };
+    for _ in 0..COLAB_NTFY_POLL_ATTEMPTS {
+        tokio::time::sleep(Duration::from_secs(COLAB_NTFY_POLL_INTERVAL_SECS)).await;
+        {
+            let data = state.notebooks.inner.lock().await;
+            let Some(instance) = data.instances.iter().find(|item| item.id == instance_id) else {
+                return;
+            };
+            if instance.status != InstanceStatus::AwaitingTunnel {
+                return;
+            }
+        }
+        if let Ok(resp) = client
+            .get(&callback_poll_url)
+            .header(reqwest::header::USER_AGENT, "cascade-llm/0.6.0")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                if let Some(url) = extract_ntfy_tunnel(&text) {
+                    let _ = state
+                        .notebooks
+                        .attach_endpoint(&state, &instance_id, &url)
+                        .await;
+                    return;
+                }
+            }
+        }
+    }
+    warn!(id = %instance_id, "colab tunnel discovery timed out");
 }
 
 fn parse_seconds_str(s: &str) -> Option<f64> {
@@ -2068,6 +2494,13 @@ mod tests {
         let source = serde_json::to_string(&nb["cells"][1]["source"]).unwrap();
         assert!(source.contains(callback));
         assert!(source.contains("urllib.request.Request"));
+        let joined = nb["cells"][1]["source"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<String>();
+        assert!(joined.contains(r"https://[a-z0-9-]+\.trycloudflare\.com"));
     }
 
     #[test]
@@ -2358,5 +2791,317 @@ mod tests {
         let view = manager.launch(&state, request).await.unwrap();
         assert_eq!(view["instance"]["status"], "running");
         assert_eq!(view["instance"]["endpoint_url"], "http://127.0.0.1:9911");
+    }
+
+    #[test]
+    fn colab_mcp_url_defaults_when_oauth_token_is_configured() {
+        let creds = ProviderCredentials {
+            api_key: Some("ya29.colab-oauth-key".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_mcp_url("colab", &creds).as_deref(),
+            Some(COLAB_MCP_URL)
+        );
+
+        let creds = ProviderCredentials {
+            api_secret: Some("ya29.colab-oauth-secret".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_mcp_url("colab", &creds).as_deref(),
+            Some(COLAB_MCP_URL)
+        );
+
+        assert_eq!(resolve_mcp_url("colab", &ProviderCredentials::default()), None);
+
+        let creds = ProviderCredentials {
+            mcp_url: Some("http://localhost:9999/custom-mcp".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_mcp_url("colab", &creds).as_deref(),
+            Some("http://localhost:9999/custom-mcp")
+        );
+    }
+
+    #[test]
+    fn colab_retryable_errors_are_detected() {
+        assert!(is_colab_retryable("mcp request failed: operation timed out"));
+        assert!(is_colab_retryable("create_runtime: DEADLINE_EXCEEDED"));
+        assert!(is_colab_retryable("Deadline exceeded while waiting"));
+        assert!(!is_colab_retryable("FAILED_PRECONDITION: no capacity"));
+        assert!(!is_colab_retryable("mcp returned HTTP 401"));
+    }
+
+    #[test]
+    fn colab_runtime_args_map_accelerators_and_request_id() {
+        let args = colab_create_runtime_args(&Accelerator::T4x2);
+        let request_id = args["requestId"].as_str().unwrap();
+        assert_eq!(request_id.len(), 36);
+        assert_eq!(request_id.chars().nth(14), Some('4'));
+        assert_eq!(
+            args["runtime"]["runtimeSpec"]["accelerator"].as_str(),
+            Some("T4")
+        );
+        assert_eq!(
+            args["runtime"]["runtimeSpec"]["variant"].as_str(),
+            Some("VARIANT_GPU")
+        );
+
+        let args = colab_create_runtime_args(&Accelerator::A100);
+        assert_eq!(
+            args["runtime"]["runtimeSpec"]["accelerator"].as_str(),
+            Some("A100")
+        );
+        assert_eq!(
+            args["runtime"]["runtimeSpec"]["shape"].as_str(),
+            Some("SHAPE_HIGHMEM")
+        );
+    }
+
+    #[test]
+    fn ipynb_and_colab_execute_code_share_the_same_python_script() {
+        let args = (
+            Some("test-model".to_string()),
+            Some(2048),
+            Some("sk-test".to_string()),
+            Accelerator::T4x2,
+        );
+        let callback = "https://ntfy.sh/cascade-nb-shared-script";
+        let script = NotebooksManager::llm_notebook_python_script(
+            args.0.clone(),
+            args.1,
+            args.2.clone(),
+            args.3.clone(),
+            Some(callback),
+        );
+        let nb = NotebooksManager::render_llm_notebook_ipynb(
+            args.0,
+            args.1,
+            args.2,
+            args.3,
+            Some(callback),
+        );
+        let joined: String = nb["cells"][1]["source"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|value| value.as_str())
+            .collect();
+        assert_eq!(joined, script);
+        assert!(script.contains("CASCADE_TUNNEL_URL"));
+        assert!(script.contains("cloudflared"));
+    }
+
+    #[tokio::test]
+    async fn colab_mcp_launch_requires_oauth_token() {
+        let state = test_state();
+        let manager = Arc::clone(&state.notebooks);
+        manager
+            .apply_credentials(
+                &state,
+                CredentialsBody {
+                    colab: Some(ProviderCredentials {
+                        mcp_url: Some(COLAB_MCP_URL.to_string()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let request = LaunchRequest {
+            provider: Some("colab".to_string()),
+            role: "main".to_string(),
+            endpoint_url: None,
+            ..Default::default()
+        };
+        assert!(matches!(
+            manager.launch(&state, request).await.unwrap_err(),
+            NotebookError::BadRequest(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn colab_mcp_launch_executes_code_and_stop_deletes_runtime() {
+        let state = test_state();
+        let manager = Arc::clone(&state.notebooks);
+        let calls = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let mcp_calls = Arc::clone(&calls);
+        let ntfy_calls = Arc::clone(&calls);
+        let app = axum::Router::new()
+            .route(
+                "/colaboratory.googleapis.com/mcp",
+                axum::routing::post(
+                    move |axum::Json(payload): axum::Json<serde_json::Value>| {
+                        let calls = Arc::clone(&mcp_calls);
+                        async move {
+                            let tool = payload
+                                .pointer("/params/name")
+                                .and_then(|value| value.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            let arguments = payload
+                                .pointer("/params/arguments")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!({}));
+                            calls.lock().await.push(serde_json::json!({
+                                "tool": tool,
+                                "arguments": arguments
+                            }));
+                            let structured = match tool.as_str() {
+                                "create_runtime" => serde_json::json!({
+                                    "name": "runtimes/mock-runtime",
+                                    "runtimeSpec": {
+                                        "variant": "VARIANT_GPU",
+                                        "accelerator": "T4",
+                                        "shape": "SHAPE_STANDARD"
+                                    }
+                                }),
+                                "create_session" => serde_json::json!({
+                                    "name": "runtimes/mock-runtime/sessions/mock-session"
+                                }),
+                                "execute_code" => serde_json::json!({
+                                    "session": "runtimes/mock-runtime/sessions/mock-session",
+                                    "stdout": ""
+                                }),
+                                _ => serde_json::json!({}),
+                            };
+                            let id = payload.get("id").cloned().unwrap_or(serde_json::json!(1));
+                            axum::Json(serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{
+                                        "type": "text",
+                                        "text": structured.to_string()
+                                    }],
+                                    "structuredContent": structured,
+                                    "isError": false
+                                }
+                            }))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/:topic/json",
+                axum::routing::get(move || {
+                    let calls = Arc::clone(&ntfy_calls);
+                    async move {
+                        let executed = calls
+                            .lock()
+                            .await
+                            .iter()
+                            .any(|call| call["tool"] == "execute_code");
+                        if executed {
+                            axum::Json(serde_json::json!({
+                                "id": "1",
+                                "message": "CASCADE_TUNNEL_URL=https://mock-cascade.trycloudflare.com"
+                            }))
+                        } else {
+                            axum::Json(serde_json::json!({}))
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let previous_public_url = std::env::var("CASCADE_PUBLIC_URL").ok();
+        std::env::set_var("CASCADE_PUBLIC_URL", format!("http://{addr}"));
+
+        manager
+            .apply_credentials(
+                &state,
+                CredentialsBody {
+                    colab: Some(ProviderCredentials {
+                        api_key: Some("ya29.colab-oauth-token".to_string()),
+                        mcp_url: Some(format!(
+                            "http://{addr}/colaboratory.googleapis.com/mcp"
+                        )),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let request = LaunchRequest {
+            provider: Some("colab".to_string()),
+            role: "main".to_string(),
+            accelerator: Some(Accelerator::T4),
+            ctx_size: Some(4096),
+            endpoint_url: None,
+            ..Default::default()
+        };
+        let view = manager.launch(&state, request).await.unwrap();
+        assert_eq!(view["instance"]["status"], "awaiting_tunnel");
+        assert_eq!(view["instance"]["remote_runtime"], "runtimes/mock-runtime");
+        let id = view["instance"]["id"].as_str().unwrap().to_string();
+
+        let mut endpoint_url = None;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let snapshot = manager.snapshot().await;
+            if let Some(url) = snapshot["instances"][0]["endpoint_url"].as_str() {
+                endpoint_url = Some(url.to_string());
+                break;
+            }
+        }
+        assert_eq!(
+            endpoint_url.as_deref(),
+            Some("https://mock-cascade.trycloudflare.com")
+        );
+
+        let recorded = calls.lock().await.clone();
+        let tools: Vec<&str> = recorded
+            .iter()
+            .filter_map(|call| call["tool"].as_str())
+            .collect();
+        assert_eq!(&tools[..3], ["create_runtime", "create_session", "execute_code"]);
+        let request_id = recorded[0]["arguments"]["requestId"].as_str().unwrap();
+        assert_eq!(request_id.len(), 36);
+        assert_eq!(
+            recorded[0]["arguments"]["runtime"]["runtimeSpec"]["accelerator"].as_str(),
+            Some("T4")
+        );
+        assert_eq!(
+            recorded[1]["arguments"]["parent"].as_str(),
+            Some("runtimes/mock-runtime")
+        );
+        assert_eq!(
+            recorded[2]["arguments"]["session"].as_str(),
+            Some("runtimes/mock-runtime/sessions/mock-session")
+        );
+        let code = recorded[2]["arguments"]["code"].as_str().unwrap();
+        assert!(code.contains("CASCADE_TUNNEL_URL"));
+        assert!(code.contains("cloudflared"));
+        assert!(code.contains(&format!("http://{addr}/cascade-nb-")));
+
+        manager.stop(&state, &id).await.unwrap();
+        let recorded = calls.lock().await.clone();
+        let delete = recorded
+            .iter()
+            .find(|call| call["tool"] == "delete_runtime")
+            .expect("delete_runtime must be called on stop");
+        assert_eq!(
+            delete["arguments"]["name"].as_str(),
+            Some("runtimes/mock-runtime")
+        );
+        assert_eq!(delete["arguments"]["allowMissing"].as_bool(), Some(true));
+        let snapshot = manager.snapshot().await;
+        assert_eq!(snapshot["instances"][0]["status"], "stopped");
+        assert!(snapshot["instances"][0]["remote_runtime"].is_null());
+
+        if let Some(value) = previous_public_url {
+            std::env::set_var("CASCADE_PUBLIC_URL", value);
+        } else {
+            std::env::remove_var("CASCADE_PUBLIC_URL");
+        }
     }
 }

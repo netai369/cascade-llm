@@ -345,52 +345,46 @@ If the notebook was launched with a `bearer_token`, direct tunnel calls need
 
 ## Live Verification Results
 
-> **Status:** Blocked in Kaggle's batch GPU queue (`"status": "queued"`, `"Maximum batch GPU session count of 2 reached"`). Live `"tell me a story about a bear"` inference from Kaggle has not completed yet.
+> **Colab T4 (hosted MCP) verified end-to-end on `2026-12-07`.** Kaggle batch GPU runs (`nb-kaggle-1796568702`, `nb-kaggle-1796578317`, `nb-kaggle-1796637099`) were previously queued on Kaggle's batch GPU queue.
 
-| Field | Observed |
+| Field | Observed (Colab T4 MCP) |
 |---|---|
-| Date | `2026-12-06` |
-| Kaggle owner / kernels | `edgarbueltemeyer/nb-kaggle-1796568702` (`150048893`), `edgarbueltemeyer/nb-kaggle-1796578317` (`150077874`) |
-| Accelerator | `T4` (`NvidiaTeslaT4`) |
+| Date | `2026-12-07` |
+| Instance / Runtime | `nb-colab-1796673677` (`runtimes/r-2831f64e-189b-42c2-8fc2-1037ec6c2e93`) |
+| Provider / MCP | `colab` (`https://colaboratory.googleapis.com/mcp`) |
+| Accelerator | `T4` |
 | Model / `ctx_size` | `Qwen/Qwen2.5-1.5B-Instruct-GGUF` / `4096` |
-| Kaggle MCP `get_accelerator_quota` | `108000s` GPU (`30.0 h/wk`), `72000s` TPU (`20.0 h/wk`) |
-| Interactive session probe (`create_notebook_session`) | Allocated `kernelSessionId: 379042870` (`gpu_quota.time_used: 9.575587200s`), cancelled via `cancel_notebook_session` |
-| Batch commit status (`kernels/status` + `kernels/output`) | `"queued"` (`log: ""`) — both batch slots occupied; `CASCADE_TUNNEL_URL=` not yet emitted |
-| Registry role / Cascade instance status | `auxiliary` / `awaiting_tunnel` |
-
-Once `nb-kaggle-1796578317` dequeues on Kaggle (or after cancelling old queued batch runs in Kaggle's Web UI and re-launching), Cascade's background poller auto-attaches `CASCADE_TUNNEL_URL` and you can run:
-
-```bash
-curl -sS -X POST http://192.168.0.192:3000/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model":"Qwen/Qwen2.5-1.5B-Instruct-GGUF","messages":[{"role":"user","content":"tell me a story about a bear"}],"force_role":"auxiliary"}'
-```
-| First-token latency | `__ ms` |
-| Total latency | `__ ms` for `__` tokens |
-| `x-cascade-route` / `x-cascade-node` | `________` / `________` |
-| Model response | `________` |
+| Registry role / status | `auxiliary` / `running` → `stopped` (`active_seconds: 115`, `delete_runtime` verified) |
+| `x-cascade-route` / `x-cascade-node` | `auxiliary-server` / `nb-colab-1796673677` |
+| Tokens | `36` prompt + `384` completion (`420` total) |
 
 ### Observed tunnel URL
 
 ```text
-https://<random>.trycloudflare.com
+https://watts-steering-shipped-kingdom.trycloudflare.com
 ```
 
 ### Latency
 
 | Measurement | Value |
 |---|---|
-| Tunnel discovery (save → sentinel) | `__ s` |
-| Health probe (`/health`) | `__ ms` |
-| Chat completion, first token | `__ ms` |
-| Chat completion, total | `__ ms` |
+| Tunnel discovery (launch → `ntfy.sh` attach) | `32.8 s` (`20:01:17Z` → `20:01:49Z`) |
+| Chat completion, prompt eval (`36` tokens) | `1318 ms` (`27.31 tok/s`) |
+| Chat completion, generation (`384` tokens) | `54162 ms` (`7.07 tok/s`) |
+| Chat completion, total end-to-end | `55767 ms` |
 
 ### Model response
 
 Prompt: `tell me a story about a bear`
 
 ```text
-<paste the model response here>
+Once upon a time, there was a bear named Billy. Billy was a large and majestic creature, known for his incredible strength and size. He lived in a forest deep in the mountains, where he spent his days catching fish and berries for his meals.
+One day, Billy received a letter from a group of explorers who had recently discovered a hidden cave system in the mountains. The explorers were in need of a guide to help them navigate the treacherous terrain and find their way to their camp. Billy, being a natural leader and a skilled guide, was eager to help them.
+The explorers were grateful for Billy's assistance and invited him to join their expedition. Billy eagerly accepted and set out with them, led by their experienced leader, Tom.
+As they journeyed through the mountains, Billy showed the explorers how to navigate the terrain and how to safely cross the dangerous rapids. They were all amazed by Billy's knowledge and his ability to lead them through the unknown.
+After several days of traveling, the explorers reached their camp. They were all overjoyed to have found a guide who could help them explore the hidden cave system. They thanked Billy and Tom for their help and wished them all the best in their future adventures.
+Billy was overjoyed by the success of the expedition, and he was also happy that he was able to help the explorers find their way to their camp. He spent the rest of the day exploring the caves with them, showing them the hidden wonders of the underground world.
+The explorers returned to their camp, excited to tell their friends and family all about the amazing adventures they had been on. They all congratulated Billy on a job well done and invited him to join them in future expeditions. Billy eagerly accepted the invitation and was grateful for the opportunity to continue helping those who wished to explore the mountains and the hidden world of the caves.
 ```
 
 ---
