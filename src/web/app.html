@@ -878,7 +878,7 @@
       </section>
 
       <section class="view" id="view-transcribe">
-        <h1>Transcribe</h1>
+        <h1>Transcribe <span class="badge idle" id="stt-active-backend" style="vertical-align:middle;margin-left:.4rem"></span></h1>
         <p class="sub">Speech-to-text through the gateway's transcription role. Upload a clip or record from the microphone.</p>
         <div class="studio-split">
           <div class="panel studio-controls">
@@ -999,6 +999,7 @@
                   <option value="yi">Yiddish (yi)</option>
                   <option value="yo">Yoruba (yo)</option>
                 </select>
+                <input type="text" id="tts-voice-custom" placeholder="e.g. warm female narrator" style="display:none;margin-top:.35rem">
               </label>
               <label class="f"><span>Output</span>
                 <select id="stt-format">
@@ -1008,6 +1009,7 @@
                   <option value="srt">SRT</option>
                   <option value="vtt">VTT</option>
                 </select>
+                <input type="text" id="tts-voice-custom" placeholder="e.g. warm female narrator" style="display:none;margin-top:.35rem">
               </label>
             </div>
             <label class="f"><span>Model</span><input id="stt-model" list="model-options" placeholder="(transcription default)" autocomplete="off"></label>
@@ -1030,7 +1032,7 @@
       </section>
 
       <section class="view" id="view-speech">
-        <h1>Speech</h1>
+        <h1>Speech <span class="badge idle" id="tts-active-backend" style="vertical-align:middle;margin-left:.4rem"></span></h1>
         <p class="sub">Text-to-speech through the gateway's speech role. Audio is generated on demand and kept in this tab only.</p>
         <div class="studio-split">
           <div class="panel studio-controls">
@@ -1039,6 +1041,14 @@
               <textarea id="tts-text" rows="5" placeholder="Type or paste the text to speak…"></textarea>
             </label>
             <div class="f-row">
+              <label class="f"><span>Voice profile</span>
+                <select id="tts-profile">
+                  <option value="auto" selected>Auto (active speech backend)</option>
+                  <option value="lfm3-omni">LFM3-Omni (MLX Omni TTS)</option>
+                  <option value="supertonic">Supertonic 3</option>
+                  <option value="openai">OpenAI / Generic</option>
+                </select>
+              </label>
               <label class="f"><span>Voice</span>
                 <select id="tts-voice">
                   <optgroup label="Supertonic (Female)">
@@ -1105,6 +1115,7 @@
                     <option value="gennaro">gennaro</option>
                   </optgroup>
                 </select>
+                <input type="text" id="tts-voice-custom" placeholder="e.g. warm female narrator" style="display:none;margin-top:.35rem">
               </label>
               <label class="f"><span>Language</span>
                 <select id="tts-lang">
@@ -1140,12 +1151,14 @@
                   <option value="uk">Ukrainian (uk)</option>
                   <option value="vi">Vietnamese (vi)</option>
                 </select>
+                <input type="text" id="tts-voice-custom" placeholder="e.g. warm female narrator" style="display:none;margin-top:.35rem">
               </label>
               <label class="f"><span>Format</span>
                 <select id="tts-format">
                   <option value="wav">WAV</option>
                   <option value="mp3">MP3</option>
                 </select>
+                <input type="text" id="tts-voice-custom" placeholder="e.g. warm female narrator" style="display:none;margin-top:.35rem">
               </label>
               <label class="f"><span>Speed</span><input id="tts-speed" type="number" min="0.5" max="2" step="0.05" value="1"></label>
             </div>
@@ -1345,6 +1358,7 @@
                   <option value="extraction">extraction — Knowledge Extraction</option>
                   <option value="rag_worker">rag_worker — Heavy RAG Worker</option>
                 </select>
+                <input type="text" id="tts-voice-custom" placeholder="e.g. warm female narrator" style="display:none;margin-top:.35rem">
               </label>
               <label class="f"><span>Endpoint URL</span>
                 <input type="text" id="bk-add-url" placeholder="http://localhost:8080/v1 (MLX) or http://localhost:11434/v1">
@@ -1368,6 +1382,7 @@
                   <option value="">Standard (OpenAI-compatible)</option>
                   <option value="pollinations">Pollinations</option>
                 </select>
+                <input type="text" id="tts-voice-custom" placeholder="e.g. warm female narrator" style="display:none;margin-top:.35rem">
               </label>
             </div>
             <div class="btn-row">
@@ -1446,6 +1461,7 @@
                   <option value="sycl">SYCL (Intel)</option>
                   <option value="cpu">CPU only</option>
                 </select>
+                <input type="text" id="tts-voice-custom" placeholder="e.g. warm female narrator" style="display:none;margin-top:.35rem">
               </label>
               <div class="btn-row" style="padding-bottom:.05rem">
                 <button class="btn primary" id="le-install-btn">Install / update llama.cpp</button>
@@ -9755,7 +9771,11 @@ function sttClear() {
 }
 
 async function refreshTranscribeStudio() {
-  await studioLoadModels().catch(() => {});
+  await Promise.all([
+    studioLoadModels().catch(() => {}),
+    fetchUpstreams().catch(() => null),
+  ]);
+  syncSpeechProfileUI();
 }
 
 /* =========================================================================
@@ -9859,15 +9879,118 @@ function ttsFillText() {
   box.focus();
 }
 
+let ttsSupertonicGroups = null;
+
+function activeAudioNode(role) {
+  const nodes = Array.isArray(cache.upstreams?.nodes) ? cache.upstreams.nodes : [];
+  return nodes.find((n) => n.role === role && n.active && n.healthy)
+    || nodes.find((n) => n.role === role && n.active)
+    || null;
+}
+
+function resolveTtsProfile() {
+  const chosen = studioText("#tts-profile") || "auto";
+  if (chosen !== "auto") return chosen;
+  const node = activeAudioNode("speech");
+  const hint = [node?.model, node?.label, node?.engine].map((v) => String(v || "").toLowerCase()).join(" ");
+  if (hint.includes("omni") || hint.includes("lfm3") || hint.includes("vmlx")) return "lfm3-omni";
+  if (hint.includes("supertonic") || hint.includes("cascade-service-tts")) return "supertonic";
+  return node ? "openai" : "supertonic";
+}
+
+function syncSpeechProfileUI() {
+  const voiceSel = $("#tts-voice");
+  const customInp = $("#tts-voice-custom");
+  const badgeEl = $("#tts-active-backend");
+  const node = activeAudioNode("speech");
+  const profile = resolveTtsProfile();
+
+  if (badgeEl) {
+    if (node) {
+      badgeEl.textContent = node.label || node.model || profile;
+      badgeEl.className = node.healthy ? "badge ok" : "badge warn";
+    } else {
+      badgeEl.textContent = profile === "lfm3-omni" ? "LFM3-Omni" : "Supertonic (default)";
+      badgeEl.className = "badge idle";
+    }
+  }
+
+  const sttBadge = $("#stt-active-backend");
+  if (sttBadge) {
+    const sttNode = activeAudioNode("transcription");
+    if (sttNode) {
+      sttBadge.textContent = sttNode.label || sttNode.model || "transcription";
+      sttBadge.className = sttNode.healthy ? "badge ok" : "badge warn";
+    } else {
+      sttBadge.textContent = "";
+      sttBadge.className = "badge idle";
+    }
+  }
+
+  if (!voiceSel) return;
+  if (!ttsSupertonicGroups) {
+    ttsSupertonicGroups = Array.from(voiceSel.children).map((elNode) => elNode.cloneNode(true));
+  }
+  const prevVoice = voiceSel.value;
+  if (profile === "lfm3-omni") {
+    const omniGroups = [
+      ["LFM3-Omni Voices", [
+        ["US female", "US female"],
+        ["US male", "US male"],
+        ["UK female", "UK female"],
+        ["UK male", "UK male"],
+        ["German female", "German female"],
+        ["German male", "German male"],
+        ["French female", "French female"],
+        ["French male", "French male"],
+        ["Neutral", "Neutral"],
+        ["__custom__", "Custom style prompt…"],
+      ]],
+    ];
+    voiceSel.replaceChildren(...omniGroups.map(([grpLabel, opts]) =>
+      el("optgroup", { attrs: { label: grpLabel } }, opts.map(([val, lbl]) =>
+        el("option", { text: lbl, attrs: { value: val } })
+      ))
+    ));
+    const hasPrev = Array.from(voiceSel.options).some((o) => o.value === prevVoice);
+    voiceSel.value = hasPrev ? prevVoice : "German female";
+  } else if (profile === "openai") {
+    const openaiOpts = ["alloy", "ash", "ballad", "cedar", "coral", "echo", "fable", "marin", "nova", "onyx", "sage", "shimmer", "verse"];
+    voiceSel.replaceChildren(
+      el("optgroup", { attrs: { label: "OpenAI Voices" } }, [
+        ...openaiOpts.map((v) => el("option", { text: v, attrs: { value: v } })),
+        el("option", { text: "Custom voice…", attrs: { value: "__custom__" } }),
+      ])
+    );
+    const hasPrev = Array.from(voiceSel.options).some((o) => o.value === prevVoice);
+    voiceSel.value = hasPrev ? prevVoice : "alloy";
+  } else {
+    voiceSel.replaceChildren(...ttsSupertonicGroups.map((n) => n.cloneNode(true)));
+    const hasPrev = Array.from(voiceSel.options).some((o) => o.value === prevVoice);
+    voiceSel.value = hasPrev ? prevVoice : "F2";
+  }
+  if (customInp) {
+    customInp.style.display = voiceSel.value === "__custom__" ? "" : "none";
+  }
+}
+
 async function ttsSpeak() {
   if (speechBusy) return;
   const text = studioText("#tts-text").trim();
   if (!text) { toast("Enter some text to speak.", "warn"); return; }
-  const voice = studioText("#tts-voice").trim() || "F2";
+  const profile = resolveTtsProfile();
+  const rawVoice = studioText("#tts-voice").trim();
+  const voice = rawVoice === "__custom__"
+    ? (studioText("#tts-voice-custom").trim() || "Neutral")
+    : (rawVoice || (profile === "lfm3-omni" ? "German female" : "F2"));
   const lang = studioText("#tts-lang") || "de";
   const format = studioText("#tts-format") || "wav";
   const speed = Math.max(0.5, Math.min(2, studioNum("#tts-speed", 1)));
-  const body = { input: text, model: `supertonic-3-${lang}`, voice, lang, response_format: format, speed };
+  const activeNode = activeAudioNode("speech");
+  const model = profile === "supertonic"
+    ? `supertonic-3-${lang}`
+    : (activeNode?.model || (profile === "lfm3-omni" ? "LiquidAI/LFM3-Omni-2B-MLX-4bit" : "tts-1"));
+  const body = { input: text, model, voice, lang, response_format: format, speed };
 
   speechBusy = true;
   speechAbort = new AbortController();
@@ -9918,6 +10041,8 @@ async function ttsSpeak() {
 }
 
 async function refreshSpeechStudio() {
+  await fetchUpstreams().catch(() => null);
+  syncSpeechProfileUI();
   ttsRender();
 }
 
@@ -10020,6 +10145,11 @@ function studioBind() {
   $("#stt-download")?.addEventListener("click", sttDownload);
   $("#stt-clear")?.addEventListener("click", sttClear);
 
+  $("#tts-profile")?.addEventListener("change", syncSpeechProfileUI);
+  $("#tts-voice")?.addEventListener("change", () => {
+    const customInp = $("#tts-voice-custom");
+    if (customInp) customInp.style.display = $("#tts-voice")?.value === "__custom__" ? "" : "none";
+  });
   $("#tts-run")?.addEventListener("click", ttsSpeak);
   $("#tts-stop")?.addEventListener("click", () => { if (speechAbort) speechAbort.abort(); });
   $("#tts-fill")?.addEventListener("click", ttsFillText);
