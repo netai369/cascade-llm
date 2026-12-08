@@ -5367,7 +5367,33 @@ function isMacOsHardware(hw) {
   return Boolean(hw && hw.os === "macos");
 }
 
-function renderMacMlxNote(isMac, isAppleSilicon) {
+function isMlxNode(n) {
+  if (!n) return false;
+  const eng = String(n.engine || "").toLowerCase();
+  if (eng === "vmlx" || eng === "mlx" || eng.includes("mlx")) return true;
+  const text = [n.label, n.model, n.id, n.provider].map((v) => String(v || "").toLowerCase()).join(" ");
+  return /\b(v?mlx)\b/.test(text) || text.includes("mlx-") || text.includes("-mlx");
+}
+
+function isLocalMacLlmNode(n) {
+  if (!n || (n.role !== "main" && n.role !== "auxiliary")) return false;
+  const url = String(n.endpoint_url || "").toLowerCase();
+  const isLocalHost = url.includes("localhost") || url.includes("127.0.0.1") || url.includes("host.docker.internal");
+  if (!isLocalHost) return false;
+  const eng = String(n.engine || "").toLowerCase();
+  const label = String(n.label || "").toLowerCase();
+  return !eng.includes("llama") && !eng.includes("ollama") && !eng.includes("vllm")
+    && !label.includes("llama.cpp") && !label.includes("ollama") && !label.includes("vllm");
+}
+
+function findRegisteredMacMlxNodes(upstreams) {
+  const nodes = Array.isArray(upstreams?.nodes) ? upstreams.nodes : [];
+  const explicit = nodes.filter(isMlxNode);
+  if (explicit.length) return explicit;
+  return nodes.filter(isLocalMacLlmNode);
+}
+
+function renderMacMlxNote(isMac, isAppleSilicon, upstreams) {
   const note = $("#le-mac-mlx-note");
   if (!note) return;
   if (!isMac) {
@@ -5376,22 +5402,36 @@ function renderMacMlxNote(isMac, isAppleSilicon) {
     return;
   }
   note.style.display = "";
-  const regBtn = el("button", {
-    class: "btn sm primary",
-    text: "Register MLX in Backends",
-    on: {
-      click: () => {
-        showView("backends");
-        const det = $("#bk-add-details");
-        if (det) det.open = true;
-        const urlInp = $("#bk-add-url");
-        if (urlInp && !urlInp.value.trim()) urlInp.value = "http://localhost:8080/v1";
-        const lblInp = $("#bk-add-label");
-        if (lblInp && !lblInp.value.trim()) lblInp.value = isAppleSilicon ? "MLX (Apple Silicon)" : "MLX Local";
-        det?.scrollIntoView({ behavior: "smooth", block: "center" });
-      },
-    },
-  });
+  const mlxNodes = findRegisteredMacMlxNodes(upstreams);
+  const actionBtn = mlxNodes.length
+    ? el("button", {
+        class: "btn sm",
+        text: "View in Backends",
+        on: { click: () => showView("backends") },
+      })
+    : el("button", {
+        class: "btn sm primary",
+        text: "Register MLX in Backends",
+        on: {
+          click: () => {
+            showView("backends");
+            const det = $("#bk-add-details");
+            if (det) det.open = true;
+            const urlInp = $("#bk-add-url");
+            if (urlInp && !urlInp.value.trim()) urlInp.value = "http://localhost:8080/v1";
+            const lblInp = $("#bk-add-label");
+            if (lblInp && !lblInp.value.trim()) lblInp.value = isAppleSilicon ? "MLX (Apple Silicon)" : "MLX Local";
+            det?.scrollIntoView({ behavior: "smooth", block: "center" });
+          },
+        },
+      });
+  const summaryText = mlxNodes.length
+    ? mlxNodes.map((n) => {
+        const name = n.label || n.model || n.id;
+        const st = !n.active ? "inactive" : (n.healthy ? "healthy" : "unhealthy");
+        return `${name} (${n.endpoint_url} · ${st})`;
+      }).join("; ")
+    : "On Mac, Cascade routes native Apple Silicon inference to your MLX server (vmlx / mlx-lm on localhost:8080/v1). llama.cpp below is optional for GGUF fallback.";
   clear(note).append(el("div", {
     class: "row",
     style: {
@@ -5406,14 +5446,14 @@ function renderMacMlxNote(isMac, isAppleSilicon) {
     },
   }, [
     el("div", { class: "small" }, [
-      el("strong", { text: "macOS backend: MLX" }),
+      el("strong", { text: mlxNodes.length ? "macOS backend: MLX registered" : "macOS backend: MLX" }),
       " — ",
       el("span", {
         class: "muted",
-        text: "On Mac, Cascade routes native Apple Silicon inference to your MLX server (vmlx / mlx-lm on localhost:8080/v1). llama.cpp below is optional for GGUF fallback.",
+        text: summaryText,
       }),
     ]),
-    regBtn,
+    actionBtn,
   ]));
 }
 
@@ -5495,18 +5535,37 @@ function renderLocalHardware(status) {
     ]),
   ]));
 
-  renderMacMlxNote(isMac, isAppleSilicon);
+  const upstreams = cache.upstreams;
+  renderMacMlxNote(isMac, isAppleSilicon, upstreams);
   syncLocalBackendOptions(isMac);
 
   if (binBadge) {
-    if (bin && bin.path) {
-      binBadge.textContent = (isMac ? "llama-server ready (optional GGUF · " : "llama-server ready (") + (bin.version || bin.source) + ")";
+    if (isMac) {
+      const mlxNodes = findRegisteredMacMlxNodes(upstreams);
+      const healthyMlx = mlxNodes.filter((n) => n.active && n.healthy);
+      const activeMlx = mlxNodes.filter((n) => n.active);
+      if (healthyMlx.length) {
+        const primary = healthyMlx[0];
+        binBadge.textContent = "MLX ready (" + (primary.model || primary.label || "connected") + ")";
+        binBadge.className = "badge ok";
+        binBadge.title = primary.endpoint_url || "";
+      } else if (activeMlx.length) {
+        binBadge.textContent = "MLX configured (offline)";
+        binBadge.className = "badge warn";
+        binBadge.title = activeMlx[0].endpoint_url || "";
+      } else if (mlxNodes.length) {
+        binBadge.textContent = "MLX registered (inactive)";
+        binBadge.className = "badge idle";
+        binBadge.title = mlxNodes[0].endpoint_url || "";
+      } else {
+        binBadge.textContent = "MLX native (macOS)";
+        binBadge.className = "badge info";
+        binBadge.title = "macOS uses MLX as the primary backend. Installing llama-server is optional for GGUF models.";
+      }
+    } else if (bin && bin.path) {
+      binBadge.textContent = "llama-server ready (" + (bin.version || bin.source) + ")";
       binBadge.className = "badge ok";
       binBadge.title = bin.path;
-    } else if (isMac) {
-      binBadge.textContent = "MLX native (macOS)";
-      binBadge.className = "badge info";
-      binBadge.title = "macOS uses MLX as the primary backend. Installing llama-server is optional for GGUF models.";
     } else {
       binBadge.textContent = "llama-server missing";
       binBadge.className = "badge err";
@@ -5592,7 +5651,10 @@ function updateSelectedModelMeta() {
 }
 
 async function loadLocalEngineStatus() {
-  const status = await api("/web/api/local-engine/status", { timeout: 15000 });
+  const [status] = await Promise.all([
+    api("/web/api/local-engine/status", { timeout: 15000 }),
+    fetchUpstreams().catch(() => null),
+  ]);
   cache.localEngineStatus = status;
   return renderLocalHardware(status);
 }
