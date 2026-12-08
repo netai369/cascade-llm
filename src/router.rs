@@ -200,6 +200,14 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             delete(crate::local_runtime::delete_instance),
         )
         .route(
+            "/web/api/hf/download",
+            post(crate::local_runtime::hf_download),
+        )
+        .route(
+            "/api/hf/download",
+            post(crate::local_runtime::hf_download),
+        )
+        .route(
             "/web/api/local-engine/dirs",
             put(crate::local_runtime::update_dirs),
         )

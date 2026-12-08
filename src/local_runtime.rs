@@ -29,7 +29,7 @@ use crate::db::{Db, StoredLocalLaunch};
 use crate::hardware::{detect_hardware, find_in_path, HardwareInventory};
 use crate::hf::{
     curated_catalog, default_model_dirs, estimate_vram, fetch_gguf_files, scan_local_gguf_dirs,
-    search_gguf_models, validate_hf_repo, LocalGgufModel,
+    search_hf_models, validate_hf_repo, LocalGgufModel,
 };
 use crate::registry::{canonical_role, role_catalog, RegisterUpstreamRequest};
 use crate::state::GatewayState;
@@ -1547,6 +1547,8 @@ pub struct HfSearchQuery {
     pub sort: String,
     #[serde(default = "default_hf_limit")]
     pub limit: usize,
+    #[serde(default)]
+    pub filter: Option<String>,
 }
 
 fn default_hf_sort() -> String {
@@ -1561,7 +1563,11 @@ pub async fn hf_search(
     Query(params): Query<HfSearchQuery>,
 ) -> Response {
     let tok = effective_hf_token(&state.config, &state.db);
-    match search_gguf_models(
+    let effective_filter = match params.filter.as_deref() {
+        Some(f) => Some(f),
+        None => Some("gguf"),
+    };
+    match search_hf_models(
         &state.http_client,
         &state.hf_cache,
         &state.config.hf_api_base,
@@ -1569,12 +1575,225 @@ pub async fn hf_search(
         &params.q,
         &params.sort,
         params.limit,
+        effective_filter,
     )
     .await
     {
         Ok(hits) => json_resp(serde_json::json!({ "models": hits }), StatusCode::OK),
         Err(msg) => json_resp(serde_json::json!({ "error": msg }), StatusCode::BAD_GATEWAY),
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HfDownloadRequest {
+    pub repo_id: String,
+    #[serde(default)]
+    pub dest_dir: Option<String>,
+}
+
+fn should_download_repo_file(rfilename: &str) -> bool {
+    let lower = rfilename.to_ascii_lowercase();
+    if lower.starts_with('.') || lower.contains("/.") {
+        return false;
+    }
+    lower.ends_with(".safetensors")
+        || lower.ends_with(".npz")
+        || lower.ends_with(".json")
+        || lower.ends_with(".model")
+        || lower.ends_with(".tiktoken")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".py")
+        || lower.ends_with(".gguf")
+}
+
+pub async fn hf_download(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Json(body): Json<HfDownloadRequest>,
+) -> Response {
+    if crate::handlers::admin_forbidden(&state, &headers) {
+        return json_resp(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
+    }
+    let clean_repo = match validate_hf_repo(&body.repo_id) {
+        Ok(r) => r,
+        Err(e) => return json_resp(serde_json::json!({ "error": e }), StatusCode::BAD_REQUEST),
+    };
+    let bare_repo = clean_repo.split(':').next().unwrap_or(&clean_repo).to_string();
+    let repo_name = bare_repo.split('/').nth(1).unwrap_or(&bare_repo);
+    let base_dir = match body.dest_dir.as_deref().map(str::trim) {
+        Some("models") => PathBuf::from("./models"),
+        Some("model") | None | Some("") => PathBuf::from("./model"),
+        Some(_) => {
+            return json_resp(
+                serde_json::json!({ "error": "dest_dir must be 'model' or 'models'" }),
+                StatusCode::BAD_REQUEST,
+            )
+        }
+    };
+    let target_root = base_dir.join(repo_name);
+    if let Err(e) = tokio::fs::create_dir_all(&target_root).await {
+        return json_resp(
+            serde_json::json!({ "error": format!("Failed to create '{}': {e}", target_root.display()) }),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        );
+    }
+
+    let tok = effective_hf_token(&state.config, &state.db);
+    let api_base = state.config.hf_api_base.trim_end_matches('/');
+    let meta_url = format!("{api_base}/api/models/{bare_repo}?blobs=true");
+    let mut meta_req = state
+        .http_client
+        .get(&meta_url)
+        .timeout(Duration::from_secs(20))
+        .header("user-agent", "cascade-llm");
+    if let Some(t) = tok.as_deref().filter(|t| !t.trim().is_empty()) {
+        meta_req = meta_req.bearer_auth(t.trim());
+    }
+    let meta_resp = match meta_req.send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            return json_resp(
+                serde_json::json!({ "error": format!("Hugging Face API returned HTTP {}", r.status()) }),
+                StatusCode::BAD_GATEWAY,
+            )
+        }
+        Err(e) => {
+            return json_resp(
+                serde_json::json!({ "error": format!("Hugging Face metadata lookup failed: {e}") }),
+                StatusCode::BAD_GATEWAY,
+            )
+        }
+    };
+    let raw: serde_json::Value = match meta_resp.json().await {
+        Ok(v) => v,
+        Err(e) => {
+            return json_resp(
+                serde_json::json!({ "error": format!("Invalid HF metadata JSON: {e}") }),
+                StatusCode::BAD_GATEWAY,
+            )
+        }
+    };
+    let files: Vec<String> = raw
+        .get("siblings")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| s.get("rfilename").and_then(|v| v.as_str()).map(str::to_string))
+                .filter(|f| should_download_repo_file(f))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if files.is_empty() {
+        return json_resp(
+            serde_json::json!({ "error": "No downloadable model files found in repository" }),
+            StatusCode::BAD_REQUEST,
+        );
+    }
+
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    let mut total_bytes: u64 = 0;
+    let mut files_downloaded: usize = 0;
+    for rel in &files {
+        if rel.contains("..") || rel.starts_with('/') || rel.contains('\\') {
+            continue;
+        }
+        let dest_file = target_root.join(rel);
+        if let Some(parent) = dest_file.parent() {
+            if let Err(e) = tokio::fs::create_dir_all(parent).await {
+                return json_resp(
+                    serde_json::json!({ "error": format!("Failed creating '{}': {e}", parent.display()) }),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                );
+            }
+        }
+        let dl_url = format!("{api_base}/{bare_repo}/resolve/main/{rel}");
+        let mut req = state
+            .http_client
+            .get(&dl_url)
+            .timeout(Duration::from_secs(1800))
+            .header("user-agent", "cascade-llm");
+        if let Some(t) = tok.as_deref().filter(|t| !t.trim().is_empty()) {
+            req = req.bearer_auth(t.trim());
+        }
+        let resp = match req.send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                return json_resp(
+                    serde_json::json!({ "error": format!("Download '{}' returned HTTP {}", rel, r.status()) }),
+                    StatusCode::BAD_GATEWAY,
+                )
+            }
+            Err(e) => {
+                return json_resp(
+                    serde_json::json!({ "error": format!("Download '{}' failed: {e}", rel) }),
+                    StatusCode::BAD_GATEWAY,
+                )
+            }
+        };
+        let part_file = dest_file.with_extension("part");
+        let mut f = match tokio::fs::File::create(&part_file).await {
+            Ok(f) => f,
+            Err(e) => {
+                return json_resp(
+                    serde_json::json!({ "error": format!("Failed creating '{}': {e}", part_file.display()) }),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                )
+            }
+        };
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let bytes = match chunk {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&part_file).await;
+                    return json_resp(
+                        serde_json::json!({ "error": format!("Stream error on '{}': {e}", rel) }),
+                        StatusCode::BAD_GATEWAY,
+                    );
+                }
+            };
+            if let Err(e) = f.write_all(&bytes).await {
+                let _ = tokio::fs::remove_file(&part_file).await;
+                return json_resp(
+                    serde_json::json!({ "error": format!("Write error on '{}': {e}", rel) }),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                );
+            }
+            total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        }
+        if let Err(e) = f.flush().await {
+            let _ = tokio::fs::remove_file(&part_file).await;
+            return json_resp(
+                serde_json::json!({ "error": format!("Flush error on '{}': {e}", rel) }),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            );
+        }
+        if let Err(e) = tokio::fs::rename(&part_file, &dest_file).await {
+            return json_resp(
+                serde_json::json!({ "error": format!("Rename error on '{}': {e}", rel) }),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            );
+        }
+        files_downloaded += 1;
+    }
+
+    let abs_path = std::fs::canonicalize(&target_root)
+        .unwrap_or(target_root)
+        .to_string_lossy()
+        .to_string();
+    json_resp(
+        serde_json::json!({
+            "ok": true,
+            "repo_id": bare_repo,
+            "path": abs_path,
+            "files_downloaded": files_downloaded,
+            "bytes": total_bytes,
+        }),
+        StatusCode::OK,
+    )
 }
 
 pub async fn hf_model_detail(

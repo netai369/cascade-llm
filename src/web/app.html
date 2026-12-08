@@ -1536,12 +1536,20 @@
               <h2>
                 <span id="le-hf-title">Hugging Face GGUF search</span>
                 <span class="spacer"></span>
-                <span class="hint">Click a repo to pick quant &amp; launch</span>
+                <span class="hint" id="le-hf-hint">Click a repo to pick quant &amp; launch</span>
               </h2>
-              <div class="f-row" style="grid-template-columns:1fr 125px auto;align-items:end;margin-bottom:.75rem">
+              <div class="f-row" style="grid-template-columns:1fr 105px 115px auto;align-items:end;margin-bottom:.75rem">
                 <label class="f" style="margin-bottom:0">
-                  <span>Search GGUF repos</span>
-                  <input type="text" id="le-hf-q" placeholder="Qwen3, LFM2.5, Llama-3.2, Gemma…" autocomplete="off">
+                  <span id="le-hf-q-label">Search repos</span>
+                  <input type="text" id="le-hf-q" placeholder="Qwen3, LFM3, Llama-3.2, Gemma…" autocomplete="off">
+                </label>
+                <label class="f" style="margin-bottom:0">
+                  <span>Format</span>
+                  <select id="le-hf-filter">
+                    <option value="mlx">MLX</option>
+                    <option value="gguf">GGUF</option>
+                    <option value="all">All</option>
+                  </select>
                 </label>
                 <label class="f" style="margin-bottom:0">
                   <span>Sort</span>
@@ -1553,7 +1561,7 @@
                 </label>
                 <button class="btn primary" id="le-hf-btn">Search</button>
               </div>
-              <div id="le-hf-results"><div class="state">Type a model name or click Search to browse top GGUF repos.</div></div>
+              <div id="le-hf-results"><div class="state">Type a model name or click Search to browse Hugging Face repos.</div></div>
             </div>
           </div>
 
@@ -5505,7 +5513,14 @@ function renderLocalHardware(status) {
   const selTitle = $("#le-select-title");
   if (selTitle) selTitle.textContent = isMac ? "Quick launch (optional llama.cpp GGUF)" : "Quick launch (select box)";
   const hfTitle = $("#le-hf-title");
-  if (hfTitle) hfTitle.textContent = isMac ? "Hugging Face GGUF search (optional)" : "Hugging Face GGUF search";
+  if (hfTitle) hfTitle.textContent = isMac ? "Hugging Face MLX & model search" : "Hugging Face GGUF search";
+  const hfHint = $("#le-hf-hint");
+  if (hfHint) hfHint.textContent = isMac ? "Click a repo to download to model/ or inspect" : "Click a repo to pick quant & launch";
+  const hfFilter = $("#le-hf-filter");
+  if (hfFilter && !hfFilter.dataset.defaultApplied) {
+    hfFilter.value = isMac ? "mlx" : "gguf";
+    hfFilter.dataset.defaultApplied = "true";
+  }
   const slotsTitle = $("#le-slots-title");
   if (slotsTitle) slotsTitle.textContent = isMac ? "Managed optional GGUF slots" : "Managed local model slots";
 
@@ -5818,14 +5833,15 @@ async function launchLocalPayload(payload, statusTarget) {
 async function searchHfModels() {
   const q = ($("#le-hf-q")?.value || "").trim();
   const sort = $("#le-hf-sort")?.value || "downloads";
+  const filter = $("#le-hf-filter")?.value || "gguf";
   const host = $("#le-hf-results");
   if (!host) return;
   loading(host, "Searching Hugging Face");
   try {
-    const data = await api(`/web/api/hf/search?q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}&limit=12`, { timeout: 15000 });
+    const data = await api(`/web/api/hf/search?q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}&filter=${encodeURIComponent(filter)}&limit=12`, { timeout: 15000 });
     const hits = Array.isArray(data.models) ? data.models : [];
     if (!hits.length) {
-      emptyState(host, "No matching GGUF repositories found.", "Try a broader search like Qwen, Llama, Gemma, or Mistral.");
+      emptyState(host, "No matching repositories found.", "Try switching Format (MLX / GGUF / All) or a broader search like LFM3, Qwen, or Gemma.");
       return;
     }
     const list = el("div", { style: { display: "flex", flexDirection: "column", gap: ".45rem", maxHeight: "340px", overflowY: "auto" } });
@@ -5833,7 +5849,7 @@ async function searchHfModels() {
       const detailBox = el("div", { style: { display: "none", marginTop: ".45rem", paddingTop: ".45rem", borderTop: "1px solid var(--table-row-border)" } });
       const btn = el("button", {
         class: "btn sm",
-        text: "Quants",
+        text: filter === "gguf" ? "Quants" : "Inspect",
         on: {
           click: async () => {
             if (detailBox.style.display === "block") {
@@ -5865,19 +5881,61 @@ async function searchHfModels() {
   }
 }
 
+async function downloadHfRepoToModelDir(repoId, btn, statusEl) {
+  if (btn) { btn.disabled = true; btn.textContent = "Downloading to model/…"; }
+  if (statusEl) statusEl.textContent = "Downloading repository files into model/…";
+  try {
+    const r = await api("/web/api/hf/download", {
+      method: "POST",
+      body: { repo_id: repoId, dest_dir: "model" },
+      timeout: 1800000,
+    });
+    const msg = `Saved ${r.files_downloaded || 0} file(s) (${engineBytes(r.bytes || 0)}) to ${r.path}`;
+    if (statusEl) statusEl.textContent = msg;
+    toast(msg, "ok", 7000);
+  } catch (e) {
+    if (statusEl) statusEl.textContent = "Download failed: " + e.message;
+    toast("Download failed: " + e.message, "err", 8000);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "Download to model/"; }
+  }
+}
+
 async function loadHfRepoQuants(repoId, host) {
   const parts = repoId.split("/");
   if (parts.length !== 2) {
     host.replaceChildren(el("div", { class: "small", text: "Invalid repo id" }));
     return;
   }
-  host.replaceChildren(el("div", { class: "small muted", text: "Loading GGUF files & VRAM estimates…" }));
+  host.replaceChildren(el("div", { class: "small muted", text: "Loading repository files & VRAM estimates…" }));
   try {
     const data = await api(`/web/api/hf/model/${encodeURIComponent(parts[0])}/${encodeURIComponent(parts[1])}`, { timeout: 15000 });
     const m = data.model;
     const quants = (m && Array.isArray(m.quants)) ? m.quants : [];
     if (!quants.length) {
-      host.replaceChildren(el("div", { class: "small faint", text: "No standalone GGUF files found in this repo." }));
+      host.replaceChildren(el("div", { class: "small faint", text: "No downloadable GGUF or MLX/safetensors files found in this repo." }));
+      return;
+    }
+    if (m.format && m.format !== "gguf") {
+      const q = quants[0];
+      const statusEl = el("div", { class: "small muted", style: { marginTop: ".35rem" } });
+      const dlBtn = el("button", {
+        class: "btn sm primary",
+        text: "Download to model/",
+        on: { click: () => downloadHfRepoToModelDir(m.id, dlBtn, statusEl) },
+      });
+      host.replaceChildren(
+        el("div", { class: "row", style: { justifyContent: "space-between", alignItems: "center", gap: ".4rem", flexWrap: "wrap" } }, [
+          el("div", { class: "row", style: { gap: ".35rem", flexWrap: "wrap" } }, [
+            badge(m.format.toUpperCase(), "info"),
+            el("span", { class: "small muted", text: engineBytes(q.size_bytes) }),
+            q.shard_count > 1 ? badge(`${q.shard_count} shards`, "idle") : null,
+            q.vram ? fitBadge(q.vram.fit) : null,
+          ]),
+          dlBtn,
+        ]),
+        statusEl
+      );
       return;
     }
     const roleSel = el("select", { style: { width: "auto" } }, leRoleOptions($("#le-role")?.value || "main"));

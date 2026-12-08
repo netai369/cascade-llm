@@ -92,9 +92,15 @@ pub struct HfModelDetail {
     pub id: String,
     pub downloads: u64,
     pub likes: u64,
+    #[serde(default = "default_detail_format")]
+    pub format: String,
     pub has_mmproj: bool,
     pub mmproj_size_bytes: u64,
     pub quants: Vec<HfQuantOption>,
+}
+
+fn default_detail_format() -> String {
+    "gguf".to_string()
 }
 
 pub fn validate_hf_repo(repo: &str) -> Result<String, String> {
@@ -222,9 +228,11 @@ pub fn default_model_dirs(extra_dirs: &[String]) -> Vec<PathBuf> {
             }
         }
     }
+    raw.push(PathBuf::from("./model"));
     raw.push(PathBuf::from("./models/gguf"));
     raw.push(PathBuf::from("../models/gguf"));
     raw.push(PathBuf::from("./models"));
+    raw.push(PathBuf::from("./models/mlx"));
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         let mut cache_dir = PathBuf::from(home);
         cache_dir.push(".cache");
@@ -517,14 +525,44 @@ pub async fn search_gguf_models(
     sort: &str,
     limit: usize,
 ) -> Result<Vec<HfSearchHit>, String> {
+    search_hf_models(
+        client,
+        cache,
+        base_url,
+        hf_token,
+        query,
+        sort,
+        limit,
+        Some("gguf"),
+    )
+    .await
+}
+
+pub async fn search_hf_models(
+    client: &reqwest::Client,
+    cache: &moka::future::Cache<String, serde_json::Value>,
+    base_url: &str,
+    hf_token: Option<&str>,
+    query: &str,
+    sort: &str,
+    limit: usize,
+    filter: Option<&str>,
+) -> Result<Vec<HfSearchHit>, String> {
     let clean_sort = match sort.trim().to_ascii_lowercase().as_str() {
         "likes" => "likes",
         "lastmodified" | "recent" => "lastModified",
         _ => "downloads",
     };
+    let clean_filter = match filter.map(|f| f.trim().to_ascii_lowercase()).as_deref() {
+        Some("all") | Some("") | None => "",
+        Some("mlx") => "mlx",
+        Some("gguf") => "gguf",
+        Some(other) => other,
+    }
+    .to_string();
     let clean_limit = limit.clamp(1, 30);
     let clean_query = query.trim();
-    let cache_key = format!("search:{clean_sort}:{clean_limit}:{clean_query}");
+    let cache_key = format!("search:{clean_filter}:{clean_sort}:{clean_limit}:{clean_query}");
     if let Some(cached) = cache.get(&cache_key).await {
         if let Ok(hits) = serde_json::from_value::<Vec<HfSearchHit>>(cached) {
             return Ok(hits);
@@ -538,7 +576,9 @@ pub async fn search_gguf_models(
         if !clean_query.is_empty() {
             qp.append_pair("search", clean_query);
         }
-        qp.append_pair("filter", "gguf");
+        if !clean_filter.is_empty() {
+            qp.append_pair("filter", &clean_filter);
+        }
         qp.append_pair("sort", clean_sort);
         qp.append_pair("direction", "-1");
         qp.append_pair("limit", &clean_limit.to_string());
@@ -734,10 +774,71 @@ pub fn parse_hf_model_detail(
         quants[i].recommended = true;
     }
 
+    if quants.is_empty() {
+        let mut safetensors_count = 0usize;
+        let mut total_bytes = 0u64;
+        let mut first_weight = String::new();
+        for sib in siblings {
+            let Some(rfilename) = sib.get("rfilename").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let lower = rfilename.to_ascii_lowercase();
+            let size = sib
+                .get("size")
+                .and_then(|v| v.as_u64())
+                .or_else(|| sib.get("lfs").and_then(|l| l.get("size")).and_then(|v| v.as_u64()))
+                .unwrap_or(0);
+            if lower.ends_with(".safetensors") || lower.ends_with(".npz") {
+                safetensors_count += 1;
+                if first_weight.is_empty() {
+                    first_weight = rfilename.to_string();
+                }
+                total_bytes = total_bytes.saturating_add(size);
+            } else if lower.ends_with(".json")
+                || lower.ends_with(".model")
+                || lower.ends_with(".tiktoken")
+                || lower.ends_with(".py")
+            {
+                total_bytes = total_bytes.saturating_add(size);
+            }
+        }
+        if safetensors_count > 0 {
+            let is_mlx = raw
+                .get("library_name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|l| l.eq_ignore_ascii_case("mlx"))
+                || raw
+                    .get("tags")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|tags| tags.iter().any(|t| t.as_str() == Some("mlx")))
+                || repo_id.to_ascii_lowercase().contains("mlx");
+            let format = if is_mlx { "mlx" } else { "safetensors" };
+            let quant_label = if is_mlx { "MLX" } else { "safetensors" }.to_string();
+            let vram = estimate_vram(total_bytes, 0, ctx_size, hw);
+            return HfModelDetail {
+                id: repo_id.to_string(),
+                downloads,
+                likes,
+                format: format.to_string(),
+                has_mmproj: false,
+                mmproj_size_bytes: 0,
+                quants: vec![HfQuantOption {
+                    quant: quant_label,
+                    filename: first_weight,
+                    size_bytes: total_bytes,
+                    shard_count: safetensors_count,
+                    recommended: true,
+                    vram,
+                }],
+            };
+        }
+    }
+
     HfModelDetail {
         id: repo_id.to_string(),
         downloads,
         likes,
+        format: "gguf".to_string(),
         has_mmproj: mmproj_size_bytes > 0,
         mmproj_size_bytes,
         quants,
@@ -883,5 +984,68 @@ mod tests {
         assert!(q4.recommended);
         let q8 = detail.quants.iter().find(|q| q.quant == "Q8_0").unwrap();
         assert_eq!(q8.vram.fit, "partial");
+    }
+
+    #[tokio::test]
+    async fn parses_mlx_hf_search_and_safetensors_detail() {
+        use axum::{extract::Query, routing::get, Json, Router};
+        use std::collections::HashMap;
+        let app = Router::new()
+            .route(
+                "/api/models",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    assert_eq!(q.get("filter").map(String::as_str), Some("mlx"));
+                    Json(serde_json::json!([{
+                        "id": "balllvin/LFM3-VL-2B-NVFP4-MLX",
+                        "downloads": 4,
+                        "likes": 0,
+                        "tags": ["mlx", "safetensors"]
+                    }]))
+                }),
+            )
+            .route(
+                "/api/models/balllvin/LFM3-VL-2B-NVFP4-MLX",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "downloads": 4,
+                        "likes": 0,
+                        "library_name": "mlx",
+                        "tags": ["mlx", "safetensors"],
+                        "siblings": [
+                            {"rfilename": "model.safetensors", "size": 1200000000u64},
+                            {"rfilename": "config.json", "size": 4096u64}
+                        ]
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = reqwest::Client::new();
+        let cache = moka::future::Cache::builder().max_capacity(32).build();
+        let base = format!("http://{addr}");
+        let hits = search_hf_models(&client, &cache, &base, None, "LFM3", "downloads", 10, Some("mlx"))
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "balllvin/LFM3-VL-2B-NVFP4-MLX");
+
+        let hw = fake_hw(16384, 32768);
+        let detail = fetch_gguf_files(
+            &client,
+            &cache,
+            &base,
+            None,
+            "balllvin/LFM3-VL-2B-NVFP4-MLX",
+            4096,
+            &hw,
+        )
+        .await
+        .unwrap();
+        assert_eq!(detail.format, "mlx");
+        assert_eq!(detail.quants.len(), 1);
+        assert_eq!(detail.quants[0].quant, "MLX");
+        assert_eq!(detail.quants[0].size_bytes, 1200004096);
     }
 }
