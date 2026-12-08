@@ -58,6 +58,35 @@ curl -fsSL https://raw.githubusercontent.com/netai369/cascade-llm/main/install.s
 
 Options: `--dir <path>`, `--port <port>`, `--version <tag>`, `--from-source`, `--no-start`.
 
+### Option B: macOS Apple Silicon (MLX Omni — Chat, Vision, STT & TTS with one model)
+
+Clone, install [`Neywa-Labs/mlx-vlm`](https://github.com/Neywa-Labs/mlx-vlm), build Cascade LLM, and launch `LiquidAI/LFM3-Omni-2B-MLX-4bit` + the gateway in one line:
+
+```bash
+git clone https://github.com/netai369/cascade-llm.git && cd cascade-llm && ./scripts/setup_mac_mlx.sh && ./scripts/start_mac_native.sh
+```
+
+Stop both services with `./scripts/stop_mac_native.sh`. Override defaults via `.env` (`CASCADE_MLX_MODEL`, `CASCADE_MLX_PORT`, `CASCADE_PORT`).
+
+### Option C: Claude Code, OpenCode & Antigravity
+
+Paste this prompt into **Claude Code**, **OpenCode**, or **Antigravity** to install and start Cascade LLM automatically:
+
+> Clone `https://github.com/netai369/cascade-llm`, run `./scripts/setup_mac_mlx.sh && ./scripts/start_mac_native.sh` on macOS (or `./install.sh` on Linux), and verify `http://127.0.0.1:3000/health` returns `ok`.
+
+Once running, point **Claude Code** or **OpenCode** at the local gateway:
+
+```bash
+# Claude Code (Anthropic Messages API)
+export ANTHROPIC_BASE_URL=http://127.0.0.1:3000
+export ANTHROPIC_API_KEY="${CASCADE_API_KEY:-local}"
+claude
+
+# OpenCode / OpenAI-compatible clients
+export OPENAI_BASE_URL=http://127.0.0.1:3000/v1
+export OPENAI_API_KEY="${CASCADE_API_KEY:-local}"
+```
+
 ```powershell
 # Windows (PowerShell)
 irm https://raw.githubusercontent.com/netai369/cascade-llm/main/install.ps1 | iex
@@ -66,7 +95,7 @@ irm https://raw.githubusercontent.com/netai369/cascade-llm/main/install.ps1 | ie
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/netai369/cascade-llm/main/install.ps1))) -Wsl
 ```
 
-### Option B: Docker Compose or Source
+### Option D: Docker Compose or Source
 
 - **Docker Compose:**
   1. `cp .env.example .env`
