@@ -7,6 +7,9 @@
 cascade_config.yaml
 /data
 data/
+/models
+models/
+/.cascade-local
 *.db
 *.db-wal
 *.db-shm

@@ -77,7 +77,7 @@ if [ "$DO_CHAT" = 1 ]; then
   echo "[chat]"
   for route in "" aux main; do
     hdr=(); [ -n "$route" ] && hdr=(-H "x-cascade-route: $route")
-    T=180 check "chat completion route='${route:-default}'" 200 "${AUTH[@]}" "${hdr[@]}" \
+    T=180 check "chat completion route='${route:-default}'" 200 "${AUTH[@]}" ${hdr[@]+"${hdr[@]}"} \
       -H 'content-type: application/json' \
       -d '{"model":"auto","max_tokens":24,"messages":[{"role":"user","content":"Say hi in one word."}]}' \
       "$BASE/v1/chat/completions"
