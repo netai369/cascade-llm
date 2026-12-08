@@ -42,3 +42,5 @@ client ──► /v1/chat/completions | /v1/messages | /v1/messages/count_tokens
   - NetAI-Stack-SE Docker: `scripts/compose-up.sh build llm-gateway && scripts/compose-up.sh up -d --no-deps llm-gateway`.
   - Running processes do not reload code automatically; always `curl` updated endpoints after rebuilding.
 - **Tests & metrics**: Keep unit tests inline next to source and black-box HTTP tests in `tests/` (booting `router::build_router` on ephemeral ports). Pre-seed any new backend metric labels in `cascade_features::MetricsRegistry::init`. Keep comments sparse (why, not what).
+- **Git workflow**: Always create a dedicated feature branch for the session's work and commit changes only after tests pass.
+- **Test discipline**: Never leave failing tests behind; if a test cannot be solved at the moment, stop and explicitly inform the user with the failure details and blocker.
