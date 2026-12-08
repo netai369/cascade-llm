@@ -1,0 +1,55 @@
+{
+  "name": "cascade-llm-desktop",
+  "version": "0.6.0",
+  "description": "macOS & cross-platform Electron desktop wrapper for Cascade LLM",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "dist:mac": "electron-builder --mac dmg zip --arm64"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "ai.netai.cascade-llm",
+    "productName": "Cascade LLM",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../target/release/cascade-llm",
+        "to": "bin/cascade-llm"
+      },
+      {
+        "from": "../scripts",
+        "to": "scripts",
+        "filter": [
+          "mlx_vlm_omni_server.py",
+          "setup_mac_mlx.sh",
+          "start_mac_native.sh",
+          "stop_mac_native.sh"
+        ]
+      }
+    ],
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": ["arm64"]
+        },
+        {
+          "target": "zip",
+          "arch": ["arm64"]
+        }
+      ]
+    }
+  }
+}

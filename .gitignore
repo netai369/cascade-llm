@@ -14,3 +14,5 @@ models/
 *.db-wal
 *.db-shm
 /dist
+desktop/node_modules/
+desktop/dist/
