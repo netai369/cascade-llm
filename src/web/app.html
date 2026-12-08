@@ -1330,7 +1330,7 @@
         <div class="panel" id="bk-add-panel">
           <details class="form" id="bk-add-details">
             <summary>+ Add upstream node</summary>
-            <p class="small muted" style="margin-bottom:.8rem">Register any OpenAI-compatible, Ollama, vLLM, llama.cpp, Pollinations, audio, embeddings, or image backend directly into a routing pool.</p>
+            <p class="small muted" style="margin-bottom:.8rem">Register any OpenAI-compatible, MLX (vmlx / mlx-lm), Ollama, vLLM, llama.cpp, Pollinations, audio, embeddings, or image backend directly into a routing pool.</p>
             <div class="f-row">
               <label class="f"><span>Role</span>
                 <select id="bk-add-role">
@@ -1347,10 +1347,10 @@
                 </select>
               </label>
               <label class="f"><span>Endpoint URL</span>
-                <input type="text" id="bk-add-url" placeholder="http://localhost:11434/v1 or https://api.openai.com/v1">
+                <input type="text" id="bk-add-url" placeholder="http://localhost:8080/v1 (MLX) or http://localhost:11434/v1">
               </label>
               <label class="f"><span>Label</span>
-                <input type="text" id="bk-add-label" placeholder="e.g. Ollama Local, OpenAI GPT-4o">
+                <input type="text" id="bk-add-label" placeholder="e.g. MLX Local, Ollama Local, OpenAI GPT-4o">
               </label>
             </div>
             <div class="f-row">
@@ -1412,7 +1412,7 @@
       <!-- ============================ LOCAL ENGINE ========================= -->
       <section class="view" id="view-engine">
         <h1 data-i18n="cascade.engine.title">Local engine</h1>
-        <p class="sub" data-i18n="cascade.engine.sub">Launch local GGUF or Hugging Face models via llama.cpp across NVIDIA, AMD, Intel, and Apple Silicon — or inspect the host inference engine.</p>
+        <p class="sub" id="le-engine-sub" data-i18n="cascade.engine.sub">Launch local GGUF or Hugging Face models via llama.cpp across NVIDIA, AMD, Intel, and Apple Silicon — or inspect the host inference engine.</p>
 
         <div id="eng-local-wrap">
           <div class="panel" id="svc-panel">
@@ -1427,12 +1427,13 @@
 
           <div class="panel" id="le-hw-panel">
             <h2>
-              <span>Hardware &amp; llama.cpp runtime</span>
+              <span id="le-hw-title">Hardware &amp; llama.cpp runtime</span>
               <span class="spacer"></span>
               <span class="badge idle" id="le-bin-badge">Checking…</span>
               <button class="btn sm" id="le-hw-refresh">Refresh hardware</button>
             </h2>
             <div id="le-hw-info"><div class="state loading">Detecting CPU, RAM, and GPUs…</div></div>
+            <div id="le-mac-mlx-note" style="display:none;margin-top:.75rem"></div>
             <div class="f-row" style="margin-top:.8rem;align-items:end">
               <label class="f" style="margin-bottom:0">
                 <span>Backend target</span>
@@ -1474,7 +1475,7 @@
           <div class="grid2">
             <div class="panel" id="le-select-panel">
               <h2>
-                <span>Quick launch (select box)</span>
+                <span id="le-select-title">Quick launch (select box)</span>
                 <span class="spacer"></span>
                 <button class="btn sm" id="le-catalog-reload">Rescan GGUFs</button>
               </h2>
@@ -1533,7 +1534,7 @@
 
             <div class="panel" id="le-hf-panel">
               <h2>
-                <span>Hugging Face GGUF search</span>
+                <span id="le-hf-title">Hugging Face GGUF search</span>
                 <span class="spacer"></span>
                 <span class="hint">Click a repo to pick quant &amp; launch</span>
               </h2>
@@ -1558,7 +1559,7 @@
 
           <div class="panel" id="le-slots-panel">
             <h2>
-              <span>Managed local model slots</span>
+              <span id="le-slots-title">Managed local model slots</span>
               <span class="spacer"></span>
               <button class="btn sm" id="le-slots-refresh">Refresh</button>
             </h2>
@@ -1904,7 +1905,7 @@
                 <option value="anthropic">Anthropic</option>
                 <option value="gemini">Gemini</option>
                 <option value="ollama">Ollama</option>
-                <option value="local">Local (llama.cpp)</option>
+                <option value="local">Local (MLX / llama.cpp)</option>
               </select>
             </label>
           </div>
@@ -5090,7 +5091,7 @@ function engineDigest(kind, extra) {
   } else if (kind === "ollama") {
     const loaded = engineCount(e.loaded), installed = engineCount(e.installed);
     if (loaded !== null || installed !== null) parts.push((loaded ?? "?") + " loaded / " + (installed ?? "?") + " installed");
-  } else if (kind === "vmlx") {
+  } else if (kind === "vmlx" || kind === "mlx") {
     const loaded = engineCount(e.loaded), reqs = engineCount(e.total_requests), mem = engineBytes(e.memory_bytes);
     if (loaded !== null) parts.push(loaded + " loaded");
     if (reqs !== null) parts.push(reqs + " requests");
@@ -5357,6 +5358,84 @@ function leRoleOptions(selectedRole) {
   return roles.map((r) => el("option", { text: r, attrs: { value: r, selected: r === selectedRole } }));
 }
 
+function isMacOsHardware(hw) {
+  return Boolean(hw && hw.os === "macos");
+}
+
+function renderMacMlxNote(isMac, isAppleSilicon) {
+  const note = $("#le-mac-mlx-note");
+  if (!note) return;
+  if (!isMac) {
+    note.style.display = "none";
+    clear(note);
+    return;
+  }
+  note.style.display = "";
+  const regBtn = el("button", {
+    class: "btn sm primary",
+    text: "Register MLX in Backends",
+    on: {
+      click: () => {
+        showView("backends");
+        const det = $("#bk-add-details");
+        if (det) det.open = true;
+        const urlInp = $("#bk-add-url");
+        if (urlInp && !urlInp.value.trim()) urlInp.value = "http://localhost:8080/v1";
+        const lblInp = $("#bk-add-label");
+        if (lblInp && !lblInp.value.trim()) lblInp.value = isAppleSilicon ? "MLX (Apple Silicon)" : "MLX Local";
+        det?.scrollIntoView({ behavior: "smooth", block: "center" });
+      },
+    },
+  });
+  clear(note).append(el("div", {
+    class: "row",
+    style: {
+      justifyContent: "space-between",
+      alignItems: "center",
+      gap: ".75rem",
+      flexWrap: "wrap",
+      padding: ".65rem .8rem",
+      border: "1px solid var(--card-border)",
+      borderRadius: "var(--radius-sm)",
+      background: "var(--input-bg)",
+    },
+  }, [
+    el("div", { class: "small" }, [
+      el("strong", { text: "macOS backend: MLX" }),
+      " — ",
+      el("span", {
+        class: "muted",
+        text: "On Mac, Cascade routes native Apple Silicon inference to your MLX server (vmlx / mlx-lm on localhost:8080/v1). llama.cpp below is optional for GGUF fallback.",
+      }),
+    ]),
+    regBtn,
+  ]));
+}
+
+function syncLocalBackendOptions(isMac) {
+  const sel = $("#le-backend");
+  if (!sel || sel.dataset.macSynced === String(isMac)) return;
+  const prev = sel.value || "auto";
+  const opts = isMac
+    ? [
+        ["auto", "Auto (MLX native / Metal GGUF)"],
+        ["metal", "Metal (llama.cpp GGUF fallback)"],
+        ["cpu", "CPU only (llama.cpp GGUF fallback)"],
+      ]
+    : [
+        ["auto", "Auto (recommended)"],
+        ["vulkan", "Vulkan (NVIDIA / AMD / Intel)"],
+        ["cuda", "CUDA (NVIDIA CC 7.5+)"],
+        ["metal", "Metal (Apple Silicon)"],
+        ["rocm", "ROCm (AMD)"],
+        ["sycl", "SYCL (Intel)"],
+        ["cpu", "CPU only"],
+      ];
+  sel.replaceChildren(...opts.map(([val, label]) => el("option", { text: label, attrs: { value: val } })));
+  sel.value = opts.some(([val]) => val === prev) ? prev : "auto";
+  sel.dataset.macSynced = String(isMac);
+}
+
 function renderLocalHardware(status) {
   const hw = status && status.hardware;
   const bin = status && status.llama_server;
@@ -5366,6 +5445,24 @@ function renderLocalHardware(status) {
   const instEl = $("#le-install-status");
   const instBtn = $("#le-install-btn");
   if (!hw || !hwHost) return;
+
+  const isMac = isMacOsHardware(hw);
+  const isAppleSilicon = isMac && hw.arch === "aarch64";
+
+  const subEl = $("#le-engine-sub");
+  if (subEl) {
+    subEl.textContent = isMac
+      ? "On macOS (Apple Silicon), the primary local backend is MLX — connect an MLX server (vmlx / mlx-lm) in Backends, manage local audio/image services, or optionally run llama.cpp for GGUF."
+      : "Launch local GGUF or Hugging Face models via llama.cpp across NVIDIA, AMD, Intel, and Apple Silicon — or inspect the host inference engine.";
+  }
+  const hwTitle = $("#le-hw-title");
+  if (hwTitle) hwTitle.textContent = isMac ? "Hardware & MLX / local runtime" : "Hardware & llama.cpp runtime";
+  const selTitle = $("#le-select-title");
+  if (selTitle) selTitle.textContent = isMac ? "Quick launch (optional llama.cpp GGUF)" : "Quick launch (select box)";
+  const hfTitle = $("#le-hf-title");
+  if (hfTitle) hfTitle.textContent = isMac ? "Hugging Face GGUF search (optional)" : "Hugging Face GGUF search";
+  const slotsTitle = $("#le-slots-title");
+  if (slotsTitle) slotsTitle.textContent = isMac ? "Managed optional GGUF slots" : "Managed local model slots";
 
   const gpuText = (hw.gpus && hw.gpus.length)
     ? hw.gpus.map((g) => {
@@ -5377,22 +5474,34 @@ function renderLocalHardware(status) {
       }).join("; ")
     : "None detected (CPU)";
 
+  const recBadgeText = isMac ? (isAppleSilicon ? "mlx (Apple Silicon)" : "mlx / metal") : (hw.recommended_backend || "cpu");
+  const recReasonText = isMac
+    ? "macOS uses MLX for native Apple Silicon inference (Metal / Unified Memory); llama.cpp is optional for GGUF."
+    : (hw.backend_reason || "");
+
   clear(hwHost).append(el("dl", { class: "kv" }, [
     el("dt", { text: "Platform" }), el("dd", { class: "small", text: `${hw.os}/${hw.arch} · ${hw.cpu_cores} cores · ${(hw.ram_mb / 1024).toFixed(1)} GB RAM` }),
     hw.cpu_brand ? el("dt", { text: "CPU" }) : null,
     hw.cpu_brand ? el("dd", { class: "small", text: hw.cpu_brand }) : null,
     el("dt", { text: "GPU(s)" }), el("dd", { class: "small", text: gpuText }),
     el("dt", { text: "Recommended" }), el("dd", { class: "row" }, [
-      badge(hw.recommended_backend || "cpu", "info"),
-      el("span", { class: "small muted", text: hw.backend_reason || "" }),
+      badge(recBadgeText, "info"),
+      el("span", { class: "small muted", text: recReasonText }),
     ]),
   ]));
 
+  renderMacMlxNote(isMac, isAppleSilicon);
+  syncLocalBackendOptions(isMac);
+
   if (binBadge) {
     if (bin && bin.path) {
-      binBadge.textContent = "llama-server ready (" + (bin.version || bin.source) + ")";
+      binBadge.textContent = (isMac ? "llama-server ready (optional GGUF · " : "llama-server ready (") + (bin.version || bin.source) + ")";
       binBadge.className = "badge ok";
       binBadge.title = bin.path;
+    } else if (isMac) {
+      binBadge.textContent = "MLX native (macOS)";
+      binBadge.className = "badge info";
+      binBadge.title = "macOS uses MLX as the primary backend. Installing llama-server is optional for GGUF models.";
     } else {
       binBadge.textContent = "llama-server missing";
       binBadge.className = "badge err";
@@ -5416,11 +5525,17 @@ function renderLocalHardware(status) {
       instEl.textContent = `Installed ${inst.tag} (${inst.path})`;
     } else if (inst.state === "failed") {
       instEl.textContent = "Install failed: " + (inst.error || "unknown error");
+    } else if (isMac) {
+      instEl.textContent = bin ? `Optional GGUF binary: ${bin.path}` : "Optional on macOS (MLX is primary). Click to install llama-server for GGUF models.";
     } else {
       instEl.textContent = bin ? `Active binary: ${bin.path}` : "Click Install to fetch the matching prebuilt binary.";
     }
   }
-  if (instBtn) instBtn.disabled = installing;
+  if (instBtn) {
+    instBtn.disabled = installing;
+    instBtn.textContent = isMac ? "Install / update llama.cpp (optional GGUF)" : "Install / update llama.cpp";
+    instBtn.className = isMac ? "btn" : "btn primary";
+  }
 
   const ctxInp = $("#le-ctx");
   if (ctxInp && !dirtyPanels.has(panelOf(ctxInp)) && hw.default_ctx_size && !leCatalogLoaded) {
@@ -5432,7 +5547,9 @@ function renderLocalHardware(status) {
     const dirs = Array.isArray(status.model_dirs) ? status.model_dirs : [];
     dirsList.textContent = dirs.length
       ? "Scanning: " + dirs.join(" · ")
-      : "No existing local GGUF folders found yet — add a folder below or search Hugging Face.";
+      : isMac
+        ? "No local GGUF folders found — MLX models are served by your MLX server, or add a GGUF folder below."
+        : "No existing local GGUF folders found yet — add a folder below or search Hugging Face.";
   }
   const tokStat = $("#le-hf-tok-status");
   if (tokStat) {
@@ -5539,7 +5656,11 @@ async function loadLocalSlots() {
   const list = Array.isArray(data.instances) ? data.instances : [];
   let activeWork = false;
   if (!list.length) {
-    emptyState(host, "No managed local models launched yet.", "Pick a local GGUF or search Hugging Face above to launch one.");
+    if (isMacOsHardware(cache.localEngineStatus?.hardware)) {
+      emptyState(host, "No optional llama.cpp GGUF slots launched.", "On macOS, MLX (vmlx / mlx-lm) is the primary backend — register it in Backends, or launch an optional GGUF above.");
+    } else {
+      emptyState(host, "No managed local models launched yet.", "Pick a local GGUF or search Hugging Face above to launch one.");
+    }
     return false;
   }
   const tbl = el("table", {}, [el("thead", {}, [el("tr", {}, [
@@ -6970,7 +7091,7 @@ function openNewProviderForm() {
   editingProvider = null;
   $("#pv-editor-title").textContent = "Add gateway provider";
   $("#pe-save").textContent = "Create & test provider";
-  $("#pe-key-hint").textContent = "Optional for local servers (Ollama, vLLM, llama.cpp); stored write-only in SQLite.";
+  $("#pe-key-hint").textContent = "Optional for local servers (MLX, Ollama, vLLM, llama.cpp); stored write-only in SQLite.";
   $("#pe-reset").style.display = "";
   $("#pv-editor").style.display = "";
   $("#pv-editor").scrollIntoView({ behavior: "smooth", block: "center" });
@@ -9518,10 +9639,14 @@ async function refreshTranscribeStudio() {
 let speechHistory = [];
 let speechBusy = false;
 let speechAbort = null;
+let speechRenderedSig = null;
 
 function ttsRender() {
   const host = $("#tts-history");
   if (!host) return;
+  const sig = speechHistory.map((item) => item.id).join("\n");
+  if (sig === speechRenderedSig && host.childElementCount > 0) return;
+  speechRenderedSig = sig;
   if (!speechHistory.length) {
     emptyState(host, "Nothing spoken yet", "Generated clips appear here with an audio player and download button.");
     return;
