@@ -1267,25 +1267,89 @@ const DOCS: &[(&str, &str)] = &[
         "anthropic-api.md",
         include_str!("../docs/anthropic-api.md"),
     ),
+    (
+        "notebooks-mcp.md",
+        include_str!("../docs/notebooks-mcp.md"),
+    ),
+    (
+        "configuration.md",
+        include_str!("../docs/configuration.md"),
+    ),
+    ("guide.md", include_str!("../docs/en/guide.md")),
+    ("help.md", include_str!("../docs/en/help.md")),
 ];
 
-/// Serves the built-in markdown docs (settings reference / dynamic upstreams),
-/// so the settings-page links resolve on the offline stack.
-pub async fn docs_page(axum::extract::Path(name): axum::extract::Path<String>) -> Response {
-    for (doc, body) in DOCS {
-        if *doc == name {
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header("content-type", "text/markdown; charset=utf-8")
-                .body(Body::from(*body))
-                .unwrap();
-        }
+const LOCALIZED_DOCS: &[(&str, &str, &str)] = &[
+    ("en", "guide.md", include_str!("../docs/en/guide.md")),
+    ("en", "help.md", include_str!("../docs/en/help.md")),
+    ("de", "guide.md", include_str!("../docs/de/guide.md")),
+    ("de", "help.md", include_str!("../docs/de/help.md")),
+    ("fr", "guide.md", include_str!("../docs/fr/guide.md")),
+    ("fr", "help.md", include_str!("../docs/fr/help.md")),
+    ("it", "guide.md", include_str!("../docs/it/guide.md")),
+    ("it", "help.md", include_str!("../docs/it/help.md")),
+    ("es", "guide.md", include_str!("../docs/es/guide.md")),
+    ("es", "help.md", include_str!("../docs/es/help.md")),
+];
+
+fn normalize_doc_lang(raw: &str) -> &'static str {
+    let base = raw
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "en" => "en",
+        "de" => "de",
+        "fr" => "fr",
+        "it" => "it",
+        "es" => "es",
+        _ => "",
     }
+}
+
+fn markdown_doc_response(body: &'static str) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/markdown; charset=utf-8")
+        .header("cache-control", "public, max-age=300")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+fn doc_not_found_response() -> Response {
     Response::builder()
         .status(StatusCode::NOT_FOUND)
         .header("content-type", "application/json")
         .body(Body::from(r#"{"error":"doc not found"}"#))
         .unwrap()
+}
+
+/// Serves the built-in markdown docs (settings reference / dynamic upstreams /
+/// configuration / English guide & help) so console links work offline.
+pub async fn docs_page(axum::extract::Path(name): axum::extract::Path<String>) -> Response {
+    for (doc, body) in DOCS {
+        if *doc == name {
+            return markdown_doc_response(body);
+        }
+    }
+    doc_not_found_response()
+}
+
+/// Serves localized documentation and help pages (`en`, `de`, `fr`, `it`, `es`).
+pub async fn docs_page_localized(
+    axum::extract::Path((lang, name)): axum::extract::Path<(String, String)>,
+) -> Response {
+    let norm = normalize_doc_lang(&lang);
+    if !norm.is_empty() {
+        for (doc_lang, doc_name, body) in LOCALIZED_DOCS {
+            if *doc_lang == norm && *doc_name == name {
+                return markdown_doc_response(body);
+            }
+        }
+    }
+    doc_not_found_response()
 }
 
 /// Canonical settings mount is /web/settings; redirect keeps relative links
@@ -4591,5 +4655,65 @@ mod tests {
             state.db.load_config("routing_strategy").unwrap().as_deref(),
             Some("least_latency")
         );
+    }
+
+    #[tokio::test]
+    async fn docs_page_localized_serves_all_five_languages_and_refs() {
+        let cases = [
+            ("en", "guide.md", "User & Admin Guide"),
+            ("en", "help.md", "Help, FAQ & Troubleshooting"),
+            ("de", "guide.md", "Benutzer- & Administrationshandbuch"),
+            ("de", "help.md", "Hilfe, FAQ & Fehlerbehebung"),
+            ("fr", "guide.md", "Guide utilisateur et administrateur"),
+            ("fr", "help.md", "Aide, FAQ et dépannage"),
+            ("it", "guide.md", "Guida utente e amministratore"),
+            ("it", "help.md", "Aiuto, FAQ e risoluzione problemi"),
+            ("es", "guide.md", "Guía de usuario y administración"),
+            ("es", "help.md", "Ayuda, FAQ y solución de problemas"),
+        ];
+        for (lang, name, expected) in cases {
+            let resp = docs_page_localized(Path((lang.into(), name.into()))).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{lang}/{name} must exist");
+            assert_eq!(
+                resp.headers()
+                    .get(axum::http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("text/markdown; charset=utf-8")
+            );
+            let text = String::from_utf8(
+                resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+            )
+            .unwrap();
+            assert!(
+                text.contains(expected),
+                "{lang}/{name} did not contain expected heading"
+            );
+        }
+
+        for (raw_lang, expected) in [
+            ("de-DE", "Benutzer- & Administrationshandbuch"),
+            ("FR", "Guide utilisateur"),
+            ("es_ES", "Guía de usuario"),
+            ("it-IT", "Guida utente"),
+            ("en-US", "User & Admin Guide"),
+        ] {
+            let resp = docs_page_localized(Path((raw_lang.into(), "guide.md".into()))).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{raw_lang} should normalize");
+            let text = String::from_utf8(
+                resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+            )
+            .unwrap();
+            assert!(text.contains(expected));
+        }
+
+        let bad_lang = docs_page_localized(Path(("jp".into(), "guide.md".into()))).await;
+        assert_eq!(bad_lang.status(), StatusCode::NOT_FOUND);
+        let bad_doc = docs_page_localized(Path(("en".into(), "unknown.md".into()))).await;
+        assert_eq!(bad_doc.status(), StatusCode::NOT_FOUND);
+
+        for name in ["configuration.md", "notebooks-mcp.md", "guide.md", "help.md"] {
+            let resp = docs_page(Path(name.into())).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{name} should be served");
+        }
     }
 }

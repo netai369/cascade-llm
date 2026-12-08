@@ -146,6 +146,11 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         )
         .route("/api/notebooks/:id/role", post(crate::notebooks::set_role))
         .route(
+            "/web/api/notebooks/:id",
+            delete(crate::notebooks::delete),
+        )
+        .route("/api/notebooks/:id", delete(crate::notebooks::delete))
+        .route(
             "/web/api/notebooks/quota/tick",
             post(crate::notebooks::quota_tick),
         )
@@ -411,6 +416,10 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/test-ping.wav", get(handlers::test_audio_wav))
         .route("/web/settings", get(handlers::settings_page))
         .route("/web/docs/:name", get(handlers::docs_page))
+        .route(
+            "/web/docs/:lang/:name",
+            get(handlers::docs_page_localized),
+        )
         .route("/settings", get(handlers::settings_redirect))
         .layer(DefaultBodyLimit::max(ADMIN_BODY_LIMIT));
 

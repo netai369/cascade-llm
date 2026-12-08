@@ -958,6 +958,57 @@ async fn console_is_served_from_both_mounts_and_has_no_cdn() {
     }
 }
 
+#[tokio::test]
+async fn localized_docs_and_help_view_are_served() {
+    let base = spawn_gateway().await;
+    let client = reqwest::Client::new();
+
+    let console_html = client
+        .get(format!("{}/web/", base))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(console_html.contains("id=\"view-help\""));
+    assert!(console_html.contains("data-view=\"help\""));
+    assert!(console_html.contains("data-help-lang"));
+
+    for lang in ["en", "de", "fr", "it", "es"] {
+        for doc in ["guide.md", "help.md"] {
+            let res = client
+                .get(format!("{}/web/docs/{}/{}", base, lang, doc))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), reqwest::StatusCode::OK, "GET /web/docs/{lang}/{doc}");
+            let ct = res
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(ct.starts_with("text/markdown"), "unexpected content-type for {lang}/{doc}: {ct}");
+            let body = res.text().await.unwrap();
+            assert!(body.len() > 500, "{lang}/{doc} body unexpectedly short");
+        }
+    }
+
+    for doc in ["configuration.md", "notebooks-mcp.md"] {
+        let res = client
+            .get(format!("{}/web/docs/{}", base, doc))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK, "GET /web/docs/{doc}");
+    }
+
+    for missing in ["/web/docs/xx/guide.md", "/web/docs/en/nonexistent.md"] {
+        let res = client.get(format!("{}{}", base, missing)).send().await.unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::NOT_FOUND, "GET {missing}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // External access (address + credentials discoverability)
 // ---------------------------------------------------------------------------

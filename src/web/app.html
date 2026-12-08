@@ -634,6 +634,68 @@
       .side button.tab { width: auto; }
       main { padding: 1rem; }
     }
+
+    /* --- Help & Docs View --------------------------------------------- */
+    .hdr-help-btn { min-width: 1.9rem; text-align: center; padding-left: .52rem; padding-right: .52rem; }
+    .help-toolbar { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; justify-content: space-between; }
+    .help-lang-bar, .help-doc-tabs { display: flex; flex-wrap: wrap; gap: .35rem; align-items: center; }
+    .help-lang-btn.active, .help-doc-tab.active {
+      background: var(--accent-soft-bg); color: var(--accent); border-color: var(--accent); font-weight: 600;
+    }
+    .help-search-wrap { display: flex; align-items: center; gap: .4rem; flex: 1 1 230px; max-width: 360px; }
+    .help-search-wrap input { min-width: 0; flex: 1; }
+    .help-layout { display: grid; grid-template-columns: minmax(210px, 250px) minmax(0, 1fr); gap: 1.35rem; align-items: start; }
+    .help-toc {
+      position: sticky; top: 72px; max-height: calc(100vh - 96px); overflow-y: auto;
+      padding: .85rem .9rem; border-radius: var(--radius); background: var(--input-bg);
+      border: 1px solid var(--card-border); font-size: .82rem;
+    }
+    .help-toc strong {
+      display: block; font-size: .72rem; text-transform: uppercase; letter-spacing: .06em;
+      color: var(--text-faint); margin-bottom: .5rem;
+    }
+    .help-toc nav { display: flex; flex-direction: column; gap: .2rem; }
+    .help-toc a {
+      color: var(--text-muted); text-decoration: none; padding: .22rem .35rem; border-radius: var(--radius-sm);
+      line-height: 1.35; display: block;
+    }
+    .help-toc a:hover { color: var(--accent); background: var(--hover-bg); }
+    .help-toc a.toc-sub { padding-left: .9rem; font-size: .78rem; color: var(--text-faint); }
+    .doc-prose { min-width: 0; font-size: .92rem; line-height: 1.62; color: var(--text); overflow-wrap: anywhere; }
+    .doc-prose > :first-child { margin-top: 0; }
+    .doc-prose h1 { font-size: 1.35rem; margin: 0 0 .85rem; padding-bottom: .45rem; border-bottom: 1px solid var(--card-border); }
+    .doc-prose h2 { font-size: 1.08rem; margin: 1.4rem 0 .55rem; padding-top: .35rem; color: var(--text); scroll-margin-top: 76px; }
+    .doc-prose h3 { font-size: .96rem; margin: 1.05rem 0 .4rem; color: var(--text); scroll-margin-top: 76px; }
+    .doc-prose h4 { font-size: .9rem; margin: .85rem 0 .35rem; color: var(--text-muted); }
+    .doc-prose p { margin: 0 0 .75rem; color: var(--text); }
+    .doc-prose ul, .doc-prose ol { margin: .35rem 0 .8rem; padding-left: 1.4rem; }
+    .doc-prose li { margin: .25rem 0; }
+    .doc-prose pre {
+      background: var(--code-bg); border: 1px solid var(--code-border); border-radius: var(--radius-sm);
+      padding: .75rem .9rem; overflow-x: auto; margin: .65rem 0 .9rem; font-size: .8rem; color: var(--code-text);
+    }
+    .doc-prose code {
+      font-family: var(--font-mono); font-size: .84em; background: var(--code-bg);
+      border: 1px solid var(--code-border); padding: .06em .32em; border-radius: 4px;
+    }
+    .doc-prose pre code { background: none; border: 0; padding: 0; font-size: inherit; }
+    .doc-prose blockquote {
+      margin: .75rem 0; padding: .5rem .85rem; border-left: 3px solid var(--accent);
+      background: var(--accent-soft-bg); border-radius: 0 var(--radius-sm) var(--radius-sm) 0; color: var(--text-muted);
+    }
+    .doc-prose blockquote > :last-child { margin-bottom: 0; }
+    .doc-prose hr { border: 0; border-top: 1px solid var(--card-border); margin: 1.15rem 0; }
+    .doc-prose .tw { margin: .6rem 0 1rem; overflow-x: auto; border: 1px solid var(--card-border); border-radius: var(--radius-sm); }
+    .doc-prose table { width: 100%; border-collapse: collapse; font-size: .84rem; }
+    .doc-prose th, .doc-prose td { padding: .48rem .65rem; border-bottom: 1px solid var(--table-row-border); text-align: left; vertical-align: top; }
+    .doc-prose th { background: var(--input-bg); color: var(--text-muted); font-size: .75rem; text-transform: uppercase; letter-spacing: .04em; }
+    .doc-prose tr:last-child td { border-bottom: 0; }
+    .doc-prose .doc-hit { background: var(--running-bg); outline: 1px solid var(--running); border-radius: var(--radius-sm); padding: .15rem .35rem; }
+    .doc-prose .doc-hidden { display: none; }
+    @media (max-width: 900px) {
+      .help-layout { grid-template-columns: 1fr; }
+      .help-toc { position: static; max-height: 220px; }
+    }
   </style>
 </head>
 <body>
@@ -651,6 +713,7 @@
       <span id="hdr-updated" class="small faint"></span>
       <button data-theme-toggle class="netai-theme-toggle" aria-label="Switch theme"></button>
       <button data-lang-toggle class="netai-lang-toggle" aria-label="Language"></button>
+      <button type="button" class="netai-lang-toggle hdr-help-btn" id="hdr-help-btn" data-goto="help" title="Help &amp; Documentation" aria-label="Help &amp; Documentation">?</button>
       <div id="hdr-auth" class="row" style="gap:.4rem" hidden>
         <span class="badge info" id="hdr-user">admin</span>
         <button type="button" class="btn sm" id="btn-logout">Sign out</button>
@@ -680,6 +743,8 @@
       <div class="grp" data-i18n="cascade.nav.configure">Configure</div>
       <button class="tab" data-view="routing"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg></span><span data-i18n="cascade.nav.routing">Routing</span></button>
       <button class="tab" data-view="diagnostics"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></span><span data-i18n="cascade.nav.diagnostics">Diagnostics</span></button>
+      <div class="grp" data-i18n="cascade.nav.support">Support</div>
+      <button class="tab" data-view="help"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></span><span data-i18n="cascade.nav.help">Help &amp; Docs</span></button>
       <div class="foot">
         <div id="foot-uptime">uptime –</div>
         <div id="foot-admin"></div>
@@ -1087,6 +1152,7 @@
             <div class="btn-row">
               <button class="btn primary" id="tts-run">Speak</button>
               <button class="btn" id="tts-stop" disabled>Stop</button>
+              <button class="btn" id="tts-fill" type="button">Fill Text</button>
               <span class="small faint" id="tts-note"></span>
             </div>
           </div>
@@ -1771,7 +1837,12 @@
         </div>
 
         <div class="panel">
-          <h2><span>Active notebook instances</span><span class="spacer"></span><span class="hint">live role switch and stop</span></h2>
+          <h2>
+            <span>Active notebook instances</span>
+            <span class="spacer"></span>
+            <button type="button" class="btn sm danger" id="nb-clear-stopped" style="display:none">Clear stopped</button>
+            <span class="hint">live role switch and stop</span>
+          </h2>
           <div id="nb-instances"><div class="state loading">Loading notebook instances…</div></div>
         </div>
       </section>
@@ -1971,6 +2042,9 @@
           <div class="btn-row">
             <a class="btn sm" href="#" data-doc="routing-settings.md">Routing settings reference</a>
             <a class="btn sm" href="#" data-doc="dynamic-upstreams.md">Dynamic upstreams reference</a>
+            <a class="btn sm" href="#" data-doc="anthropic-api.md">Anthropic API reference</a>
+            <a class="btn sm" href="#" data-doc="configuration.md">Configuration reference</a>
+            <a class="btn sm primary" href="#" data-goto="help">Open Help &amp; Docs</a>
           </div>
         </div>
       </section>
@@ -1998,6 +2072,49 @@
         <div class="panel">
           <h2>Raw endpoints</h2>
           <div class="btn-row" id="dx-links"></div>
+        </div>
+      </section>
+
+      <!-- ============================ HELP & DOCS ========================== -->
+      <section class="view" id="view-help">
+        <h1 id="help-title">Help &amp; Documentation</h1>
+        <p class="sub" id="help-sub">Guides, FAQ, troubleshooting, and gateway technical references in English, Deutsch, Français, Italiano, and Español.</p>
+
+        <div class="panel">
+          <div class="help-toolbar">
+            <div class="help-lang-bar" id="help-lang-bar" role="group" aria-label="Documentation language">
+              <button type="button" class="btn sm help-lang-btn" data-help-lang="en" aria-pressed="true">English</button>
+              <button type="button" class="btn sm help-lang-btn" data-help-lang="de" aria-pressed="false">Deutsch</button>
+              <button type="button" class="btn sm help-lang-btn" data-help-lang="fr" aria-pressed="false">Français</button>
+              <button type="button" class="btn sm help-lang-btn" data-help-lang="it" aria-pressed="false">Italiano</button>
+              <button type="button" class="btn sm help-lang-btn" data-help-lang="es" aria-pressed="false">Español</button>
+            </div>
+            <div class="help-search-wrap">
+              <input type="search" id="help-search" placeholder="Filter sections or keywords…" autocomplete="off">
+              <button type="button" class="btn sm" id="help-search-clear" hidden aria-label="Clear search">×</button>
+              <span class="small faint nowrap" id="help-search-count"></span>
+            </div>
+          </div>
+          <div class="help-doc-tabs" id="help-doc-tabs" style="margin-top:.75rem">
+            <button type="button" class="btn sm help-doc-tab active" data-help-doc="guide.md">User &amp; Admin Guide</button>
+            <button type="button" class="btn sm help-doc-tab" data-help-doc="help.md">Help, FAQ &amp; Troubleshooting</button>
+            <button type="button" class="btn sm help-doc-tab" data-help-doc="configuration.md">Configuration</button>
+            <button type="button" class="btn sm help-doc-tab" data-help-doc="routing-settings.md">Routing</button>
+            <button type="button" class="btn sm help-doc-tab" data-help-doc="dynamic-upstreams.md">Upstreams API</button>
+            <button type="button" class="btn sm help-doc-tab" data-help-doc="anthropic-api.md">Anthropic API</button>
+            <button type="button" class="btn sm help-doc-tab" data-help-doc="notebooks-mcp.md">Notebooks MCP</button>
+          </div>
+          <div class="small faint" id="help-tech-note" hidden style="margin-top:.55rem"></div>
+        </div>
+
+        <div class="panel">
+          <div class="help-layout">
+            <aside class="help-toc" aria-label="Contents">
+              <strong id="help-toc-title">Contents</strong>
+              <nav id="help-toc-list"></nav>
+            </aside>
+            <article id="help-body" class="doc-prose"><div class="state loading">Loading…</div></article>
+          </div>
         </div>
       </section>
 
@@ -2635,13 +2752,15 @@ function applyLocalI18n() {
 window.addEventListener("netai-lang-ready", applyLocalI18n);
 window.addEventListener("netai-lang-changed", () => {
   applyLocalI18n();
+  const netaiLang = normalizeHelpLang(window.NetAILang && typeof window.NetAILang.current === "function" ? window.NetAILang.current() : "");
+  if (netaiLang && typeof setHelpLang === "function") setHelpLang(netaiLang, { refresh: false });
   refreshView(activeView);
 });
 
 /* =========================================================================
  * NAVIGATION
  * ========================================================================= */
-const VIEWS = ["chat", "image", "transcribe", "speech", "overview", "hud", "backends", "engine", "fleet", "providers", "models", "access", "routing", "diagnostics", "notebooks"];
+const VIEWS = ["chat", "image", "transcribe", "speech", "overview", "hud", "backends", "engine", "fleet", "providers", "models", "access", "routing", "diagnostics", "notebooks", "help"];
 let activeView = "overview";
 
 function showView(name) {
@@ -2721,7 +2840,7 @@ async function refreshView(name) {
     chat: refreshChat, image: refreshImageStudio, transcribe: refreshTranscribeStudio, speech: refreshSpeechStudio,
     overview: refreshOverview, hud: refreshHud, backends: refreshBackends, engine: refreshEngine,
     fleet: refreshFleet, notebooks: refreshNotebooks, providers: refreshProviders, models: refreshModels,
-    access: refreshAccess, routing: refreshSettings, diagnostics: refreshDiagnostics,
+    access: refreshAccess, routing: refreshSettings, diagnostics: refreshDiagnostics, help: refreshHelp,
   })[name];
   if (!fn) return;
   try { await fn(); stamp(); }
@@ -7349,6 +7468,16 @@ function renderNotebookInstances(instances) {
   const list = Array.isArray(instances) ? instances : [];
   $("#cnt-notebooks").textContent = String(list.length);
 
+  const clearStoppedBtn = $("#nb-clear-stopped");
+  const stopped = list.filter((inst) => {
+    const status = String(inst.status || inst.state || "unknown").toLowerCase();
+    return ["stopped", "error", "stopping", "terminated", "done", "exited", "failed"].includes(status);
+  });
+  if (clearStoppedBtn) {
+    clearStoppedBtn.style.display = stopped.length ? "" : "none";
+    clearStoppedBtn.onclick = () => clearStoppedNotebooks(stopped, clearStoppedBtn);
+  }
+
   if (!list.length) {
     emptyState(host, "No notebook instances", "Launch a Kaggle or Colab notebook to see it here.");
     return;
@@ -7404,6 +7533,13 @@ function renderNotebookInstances(instances) {
     const isStopped = ["stopped", "stopping", "terminated", "done", "exited"].includes(String(status).toLowerCase());
     if (isStopped || !id) stopBtn.disabled = true;
 
+    const deleteBtn = el("button", {
+      class: "btn sm danger",
+      text: "Delete",
+      on: { click: () => deleteNotebook(id, deleteBtn) },
+    });
+    if (!id) deleteBtn.disabled = true;
+
     const autoStopText = (autoStop === true ? "on" : autoStop === false ? "off" : "—")
       + (idleTimeout ? ` (${idleTimeout}s)` : "");
 
@@ -7418,7 +7554,7 @@ function renderNotebookInstances(instances) {
       el("td", { class: "nowrap" }, [nbStatusBadge(status), inst.accelerator ? el("div", { class: "small faint", text: String(inst.accelerator) }) : null]),
       el("td", { class: "small muted", text: autoStopText }),
       el("td", { class: "small muted", text: created ? fmtAge(created) : "—" }),
-      el("td", { class: "nowrap" }, [el("div", { class: "btn-row" }, [ipynbBtn, attachBtn, stopBtn])]),
+      el("td", { class: "nowrap" }, [el("div", { class: "btn-row" }, [ipynbBtn, attachBtn, stopBtn, deleteBtn])]),
     ]));
   });
 
@@ -7569,6 +7705,47 @@ async function stopNotebook(id, btn) {
   }
 }
 
+async function deleteNotebook(id, btn) {
+  if (!id) { toast("Notebook id is missing.", "err"); return; }
+  if (!confirm("Delete notebook " + id + "? This removes it from the gateway.")) return;
+  if (btn) btn.disabled = true;
+  try {
+    await api("/web/api/notebooks/" + encodeURIComponent(id), { method: "DELETE" });
+    toast("Notebook deleted.");
+    await refreshNotebooks();
+  } catch (e) {
+    toast("Delete failed: " + e.message, "err", 8000);
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function clearStoppedNotebooks(instances, btn) {
+  const list = Array.isArray(instances) ? instances : [];
+  const ids = list
+    .map((inst) => String(inst.id ?? inst.instance_id ?? inst.name ?? ""))
+    .filter(Boolean);
+  if (!ids.length) {
+    toast("No stopped or error notebook instances to clear.", "warn");
+    return;
+  }
+  if (btn) btn.disabled = true;
+  let failed = 0;
+  for (const id of ids) {
+    try {
+      await api("/web/api/notebooks/" + encodeURIComponent(id), { method: "DELETE" });
+    } catch (e) {
+      failed += 1;
+    }
+  }
+  if (failed) {
+    toast("Cleared stopped notebooks with " + failed + " failure(s).", "warn", 8000);
+  } else {
+    toast("Cleared " + ids.length + " stopped notebook instance(s).");
+  }
+  await refreshNotebooks().catch(() => {});
+  if (btn) btn.disabled = false;
+}
+
 async function saveNotebookQuotaControls() {
   const btn = $("#nb-save-quota");
   const idleTimeout = parseInt($("#nb-idle-timeout").value, 10);
@@ -7629,11 +7806,350 @@ $("#nb-launch")?.addEventListener("click", launchNotebook);
 $("#nb-save-quota")?.addEventListener("click", saveNotebookQuotaControls);
 $("#nb-quota-tick")?.addEventListener("click", runNotebookQuotaTick);
 
-async function openDoc(name) {
+/* =========================================================================
+ * HELP & MULTILINGUAL DOCUMENTATION (EN / DE / FR / IT / ES)
+ * ========================================================================= */
+const HELP_LANGS = ["en", "de", "fr", "it", "es"];
+const HELP_LOCALIZED_DOCS = new Set(["guide.md", "help.md"]);
+const HELP_KNOWN_DOCS = new Set([
+  "guide.md", "help.md", "configuration.md", "routing-settings.md",
+  "dynamic-upstreams.md", "anthropic-api.md", "notebooks-mcp.md",
+]);
+const HELP_UI = {
+  en: {
+    title: "Help & Documentation",
+    sub: "Guides, FAQ, troubleshooting, and gateway technical references in English, Deutsch, Français, Italiano, and Español.",
+    contents: "Contents",
+    searchPlaceholder: "Filter sections or keywords…",
+    techNote: "Technical reference documents are maintained in English.",
+    matches: (n) => `${n} match${n === 1 ? "" : "es"}`,
+    noMatches: "No matching sections",
+    tabs: {
+      "guide.md": "User & Admin Guide",
+      "help.md": "Help, FAQ & Troubleshooting",
+      "configuration.md": "Configuration",
+      "routing-settings.md": "Routing",
+      "dynamic-upstreams.md": "Upstreams API",
+      "anthropic-api.md": "Anthropic API",
+      "notebooks-mcp.md": "Notebooks MCP",
+    },
+  },
+  de: {
+    title: "Hilfe & Dokumentation",
+    sub: "Handbuch, FAQ, Fehlerbehebung und technische Referenzen auf Deutsch, English, Français, Italiano und Español.",
+    contents: "Inhalt",
+    searchPlaceholder: "Abschnitte oder Stichwörter filtern…",
+    techNote: "Technische Referenzdokumente werden auf Englisch gepflegt.",
+    matches: (n) => `${n} Treffer`,
+    noMatches: "Keine passenden Abschnitte",
+    tabs: {
+      "guide.md": "Benutzer- & Admin-Handbuch",
+      "help.md": "Hilfe, FAQ & Fehlerbehebung",
+      "configuration.md": "Konfiguration (EN)",
+      "routing-settings.md": "Routing (EN)",
+      "dynamic-upstreams.md": "Upstreams API (EN)",
+      "anthropic-api.md": "Anthropic API (EN)",
+      "notebooks-mcp.md": "Notebooks MCP (EN)",
+    },
+  },
+  fr: {
+    title: "Aide et documentation",
+    sub: "Guides, FAQ, dépannage et références techniques en Français, English, Deutsch, Italiano et Español.",
+    contents: "Sommaire",
+    searchPlaceholder: "Filtrer les sections ou mots-clés…",
+    techNote: "Les références techniques détaillées sont rédigées en anglais.",
+    matches: (n) => `${n} résultat${n === 1 ? "" : "s"}`,
+    noMatches: "Aucune section correspondante",
+    tabs: {
+      "guide.md": "Guide utilisateur et admin",
+      "help.md": "Aide, FAQ et dépannage",
+      "configuration.md": "Configuration (EN)",
+      "routing-settings.md": "Routage (EN)",
+      "dynamic-upstreams.md": "API Upstreams (EN)",
+      "anthropic-api.md": "API Anthropic (EN)",
+      "notebooks-mcp.md": "Notebooks MCP (EN)",
+    },
+  },
+  it: {
+    title: "Aiuto e documentazione",
+    sub: "Guide, FAQ, risoluzione problemi e riferimenti tecnici in Italiano, English, Deutsch, Français e Español.",
+    contents: "Indice",
+    searchPlaceholder: "Filtra sezioni o parole chiave…",
+    techNote: "I documenti di riferimento tecnico sono mantenuti in inglese.",
+    matches: (n) => `${n} risultat${n === 1 ? "o" : "i"}`,
+    noMatches: "Nessuna sezione corrispondente",
+    tabs: {
+      "guide.md": "Guida utente e admin",
+      "help.md": "Aiuto, FAQ e problemi",
+      "configuration.md": "Configurazione (EN)",
+      "routing-settings.md": "Routing (EN)",
+      "dynamic-upstreams.md": "API Upstreams (EN)",
+      "anthropic-api.md": "API Anthropic (EN)",
+      "notebooks-mcp.md": "Notebooks MCP (EN)",
+    },
+  },
+  es: {
+    title: "Ayuda y documentación",
+    sub: "Guías, FAQ, solución de problemas y referencias técnicas en Español, English, Deutsch, Français e Italiano.",
+    contents: "Contenido",
+    searchPlaceholder: "Filtrar secciones o palabras clave…",
+    techNote: "Las referencias técnicas detalladas se mantienen en inglés.",
+    matches: (n) => `${n} coincidencia${n === 1 ? "" : "s"}`,
+    noMatches: "Ninguna sección coincide",
+    tabs: {
+      "guide.md": "Guía de usuario y admin",
+      "help.md": "Ayuda, FAQ y errores",
+      "configuration.md": "Configuración (EN)",
+      "routing-settings.md": "Enrutamiento (EN)",
+      "dynamic-upstreams.md": "API Upstreams (EN)",
+      "anthropic-api.md": "API Anthropic (EN)",
+      "notebooks-mcp.md": "Notebooks MCP (EN)",
+    },
+  },
+};
+
+function normalizeHelpLang(raw) {
+  const base = String(raw || "").trim().toLowerCase().split(/[-_]/)[0];
+  return HELP_LANGS.includes(base) ? base : "";
+}
+
+function detectInitialHelpLang() {
   try {
-    const r = await fetch(API.u("/web/docs/" + encodeURIComponent(name)), { credentials: "same-origin" });
-    showModal(name, r.ok ? await r.text() : "HTTP " + r.status);
-  } catch (e) { showModal(name, "ERROR: " + e.message); }
+    const saved = normalizeHelpLang(localStorage.getItem("cascade-doc-lang"));
+    if (saved) return saved;
+  } catch {}
+  if (window.NetAILang && typeof window.NetAILang.current === "function") {
+    const netai = normalizeHelpLang(window.NetAILang.current());
+    if (netai) return netai;
+  }
+  const nav = normalizeHelpLang(navigator.language || "");
+  return nav || "en";
+}
+
+const helpDocCache = new Map();
+const helpState = {
+  lang: detectInitialHelpLang(),
+  doc: "guide.md",
+  query: "",
+  renderedKey: "",
+};
+
+function syncStandaloneLangButton() {
+  const langBtn = $("[data-lang-toggle]");
+  if (!window.NetAILang && langBtn) {
+    langBtn.style.display = "";
+    langBtn.textContent = helpState.lang.toUpperCase();
+    langBtn.title = "Documentation language (" + helpState.lang.toUpperCase() + ")";
+  }
+}
+
+function renderHelpChrome() {
+  const ui = HELP_UI[helpState.lang] || HELP_UI.en;
+  if ($("#help-title")) $("#help-title").textContent = ui.title;
+  if ($("#help-sub")) $("#help-sub").textContent = ui.sub;
+  if ($("#help-toc-title")) $("#help-toc-title").textContent = ui.contents;
+  if ($("#help-search")) $("#help-search").placeholder = ui.searchPlaceholder;
+  $$("#help-lang-bar [data-help-lang]").forEach((btn) => {
+    const active = btn.dataset.helpLang === helpState.lang;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+  $$("#help-doc-tabs [data-help-doc]").forEach((btn) => {
+    const doc = btn.dataset.helpDoc;
+    btn.classList.toggle("active", doc === helpState.doc);
+    if (ui.tabs[doc]) btn.textContent = ui.tabs[doc];
+  });
+  const techNote = $("#help-tech-note");
+  if (techNote) {
+    const showTechNote = !HELP_LOCALIZED_DOCS.has(helpState.doc) && helpState.lang !== "en";
+    techNote.hidden = !showTechNote;
+    techNote.textContent = showTechNote ? ui.techNote : "";
+  }
+  syncStandaloneLangButton();
+}
+
+function setHelpLang(lang, { refresh = true } = {}) {
+  const norm = normalizeHelpLang(lang);
+  if (!norm) return;
+  helpState.lang = norm;
+  try { localStorage.setItem("cascade-doc-lang", norm); } catch {}
+  renderHelpChrome();
+  if (refresh && activeView === "help") refreshHelp({ force: true });
+}
+
+function setHelpDoc(docName, langOverride) {
+  const normLang = langOverride ? normalizeHelpLang(langOverride) : "";
+  if (normLang) {
+    helpState.lang = normLang;
+    try { localStorage.setItem("cascade-doc-lang", normLang); } catch {}
+  }
+  if (HELP_KNOWN_DOCS.has(docName)) {
+    helpState.doc = docName;
+  }
+  renderHelpChrome();
+  if (activeView === "help") refreshHelp({ force: true });
+  else showView("help");
+}
+
+function applyHelpSearchFilter() {
+  const host = $("#help-body");
+  const countEl = $("#help-search-count");
+  const clearBtn = $("#help-search-clear");
+  if (!host) return;
+  const q = String(helpState.query || "").trim().toLowerCase();
+  if (clearBtn) clearBtn.hidden = !q;
+  const children = Array.from(host.children);
+  children.forEach((node) => node.classList.remove("doc-hidden", "doc-hit"));
+  if (!q) {
+    if (countEl) countEl.textContent = "";
+    $$("#help-toc-list a").forEach((a) => { a.style.display = ""; });
+    return;
+  }
+
+  let currentH2 = null;
+  let currentH3 = null;
+  let forceLevel = 0;
+  let matches = 0;
+  const visibleHeadingIds = new Set();
+
+  children.forEach((node) => {
+    node.classList.add("doc-hidden");
+    const tag = node.tagName;
+    if (tag === "H1") {
+      node.classList.remove("doc-hidden");
+      return;
+    }
+    if (tag === "H2") {
+      currentH2 = node;
+      currentH3 = null;
+      forceLevel = 0;
+    } else if (tag === "H3") {
+      currentH3 = node;
+      if (forceLevel === 3) forceLevel = 0;
+    }
+
+    const hit = (node.textContent || "").toLowerCase().includes(q);
+    if (hit) {
+      matches += 1;
+      node.classList.remove("doc-hidden");
+      node.classList.add("doc-hit");
+      if (tag === "H2") {
+        forceLevel = 2;
+        if (node.id) visibleHeadingIds.add(node.id);
+      } else if (tag === "H3") {
+        forceLevel = 3;
+        if (currentH2) { currentH2.classList.remove("doc-hidden"); if (currentH2.id) visibleHeadingIds.add(currentH2.id); }
+        if (node.id) visibleHeadingIds.add(node.id);
+      } else {
+        if (currentH2) { currentH2.classList.remove("doc-hidden"); if (currentH2.id) visibleHeadingIds.add(currentH2.id); }
+        if (currentH3) { currentH3.classList.remove("doc-hidden"); if (currentH3.id) visibleHeadingIds.add(currentH3.id); }
+      }
+    } else if (forceLevel === 2 || (forceLevel === 3 && tag !== "H2")) {
+      node.classList.remove("doc-hidden");
+      if (tag === "H3" && node.id) visibleHeadingIds.add(node.id);
+    }
+  });
+
+  $$("#help-toc-list a").forEach((a) => {
+    const id = a.dataset.tocTarget || "";
+    a.style.display = visibleHeadingIds.has(id) ? "" : "none";
+  });
+  const ui = HELP_UI[helpState.lang] || HELP_UI.en;
+  if (countEl) countEl.textContent = matches ? ui.matches(matches) : ui.noMatches;
+}
+
+async function refreshHelp({ force = false } = {}) {
+  renderHelpChrome();
+  const host = $("#help-body");
+  const tocHost = $("#help-toc-list");
+  if (!host) return;
+  const isLocalized = HELP_LOCALIZED_DOCS.has(helpState.doc);
+  const key = isLocalized ? `${helpState.lang}:${helpState.doc}` : `ref:${helpState.doc}`;
+  if (!force && helpState.renderedKey === key && host.dataset.ready === "1") return;
+
+  const url = isLocalized
+    ? API.u("/web/docs/" + encodeURIComponent(helpState.lang) + "/" + encodeURIComponent(helpState.doc))
+    : API.u("/web/docs/" + encodeURIComponent(helpState.doc));
+
+  let md = helpDocCache.get(key);
+  if (md == null) {
+    loading(host, "Loading documentation");
+    try {
+      const r = await fetch(url, { credentials: "same-origin" });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      md = await r.text();
+      helpDocCache.set(key, md);
+    } catch (e) {
+      errorState(host, e);
+      if (tocHost) clear(tocHost);
+      return;
+    }
+  }
+
+  const tocItems = [];
+  renderMarkdownInto(host, md, {
+    internalLinks: true,
+    onHeading: (level, text, id) => {
+      if (level === 2 || level === 3) tocItems.push({ level, text, id });
+    },
+  });
+  if (tocHost) {
+    clear(tocHost);
+    tocItems.forEach((item) => {
+      tocHost.append(el("a", {
+        class: item.level === 3 ? "toc-sub" : "",
+        text: item.text,
+        attrs: { href: "#" + item.id, "data-toc-target": item.id },
+        on: {
+          click: (e) => {
+            e.preventDefault();
+            const target = document.getElementById(item.id);
+            if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+          },
+        },
+      }));
+    });
+  }
+  helpState.renderedKey = key;
+  applyHelpSearchFilter();
+}
+
+$("#help-lang-bar")?.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-help-lang]");
+  if (btn) setHelpLang(btn.dataset.helpLang);
+});
+$("#help-doc-tabs")?.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-help-doc]");
+  if (btn) setHelpDoc(btn.dataset.helpDoc);
+});
+$("#help-search")?.addEventListener("input", (e) => {
+  helpState.query = e.target.value;
+  applyHelpSearchFilter();
+});
+$("#help-search")?.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && e.target.value) {
+    e.target.value = "";
+    helpState.query = "";
+    applyHelpSearchFilter();
+  }
+});
+$("#help-search-clear")?.addEventListener("click", () => {
+  const inp = $("#help-search");
+  if (inp) { inp.value = ""; inp.focus(); }
+  helpState.query = "";
+  applyHelpSearchFilter();
+});
+
+async function openDoc(name) {
+  const clean = String(name || "").split("#")[0];
+  if (HELP_KNOWN_DOCS.has(clean)) {
+    setHelpDoc(clean);
+    return;
+  }
+  try {
+    const r = await fetch(API.u("/web/docs/" + encodeURIComponent(clean)), { credentials: "same-origin" });
+    showModal(clean, r.ok ? await r.text() : "HTTP " + r.status);
+  } catch (e) { showModal(clean, "ERROR: " + e.message); }
 }
 async function openRaw(name) {
   try {
@@ -8341,7 +8857,7 @@ function chatClearAll() {
 /* --- safe Markdown → DOM (never innerHTML with model output) ----------- */
 const MD_INLINE_RE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|_[^_\n]+_|\[[^\]\n]+\]\([^)\s]+\))/g;
 
-function mdInline(text) {
+function mdInline(text, opts = {}) {
   const frag = document.createDocumentFragment();
   let last = 0;
   let match;
@@ -8355,9 +8871,30 @@ function mdInline(text) {
     else if (token.startsWith("*") || token.startsWith("_")) frag.append(el("em", { text: token.slice(1, -1) }));
     else {
       const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token);
-      const href = link ? safeHttpUrl(link[2]) : null;
+      const rawTarget = link ? link[2] : "";
+      const href = link ? safeHttpUrl(rawTarget) : null;
       if (link && href) {
         frag.append(el("a", { text: link[1], attrs: { href, target: "_blank", rel: "noopener noreferrer" } }));
+      } else if (link && opts.internalLinks) {
+        const viewMatch = /^#([a-z0-9_-]+)$/i.exec(rawTarget);
+        const docMatch = /^(?:\.\.\/(?:(en|de|fr|it|es)\/)?)?(guide\.md|help\.md|configuration\.md|routing-settings\.md|dynamic-upstreams\.md|anthropic-api\.md|notebooks-mcp\.md)(?:#.*)?$/i.exec(rawTarget);
+        if (viewMatch && VIEWS.includes(viewMatch[1])) {
+          frag.append(el("a", { text: link[1], attrs: { href: rawTarget, "data-goto": viewMatch[1] } }));
+        } else if (docMatch) {
+          const targetLang = docMatch[1] ? docMatch[1].toLowerCase() : null;
+          const targetDoc = docMatch[2].toLowerCase();
+          if (targetLang) {
+            frag.append(el("a", {
+              text: link[1],
+              attrs: { href: "#" },
+              on: { click: (e) => { e.preventDefault(); setHelpDoc(targetDoc, targetLang); } },
+            }));
+          } else {
+            frag.append(el("a", { text: link[1], attrs: { href: "#", "data-doc": targetDoc } }));
+          }
+        } else {
+          frag.append(document.createTextNode(link[1]));
+        }
       } else {
         frag.append(document.createTextNode(token));
       }
@@ -8368,15 +8905,48 @@ function mdInline(text) {
   return frag;
 }
 
-function mdBlockStart(line) {
-  return /^\s*(```|#{1,6}\s|>\s?|[-*+]\s+|\d+[.)]\s+)/.test(line)
-    || /^\s*([-*_])(\s*\1){2,}\s*$/.test(line);
+function isMdTableSep(line) {
+  return /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line)
+    || /^\s*\|\s*:?-{3,}:?\s*\|\s*$/.test(line);
 }
 
-function renderMarkdownInto(host, text) {
+function splitMdTableRow(line) {
+  let s = String(line || "").trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+  const cells = [];
+  let cur = "";
+  let inCode = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "\\" && i + 1 < s.length && s[i + 1] === "|") {
+      cur += "|";
+      i++;
+      continue;
+    }
+    if (ch === "`") inCode = !inCode;
+    if (ch === "|" && !inCode) {
+      cells.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function mdBlockStart(line, nextLine) {
+  return /^\s*(```|#{1,6}\s|>\s?|[-*+]\s+|\d+[.)]\s+)/.test(line)
+    || /^\s*([-*_])(\s*\1){2,}\s*$/.test(line)
+    || (line.includes("|") && nextLine != null && isMdTableSep(nextLine));
+}
+
+function renderMarkdownInto(host, text, opts = {}) {
   clear(host);
   const lines = String(text == null ? "" : text).replace(/\r\n?/g, "\n").split("\n");
   let i = 0;
+  let headingIdx = 0;
   while (i < lines.length) {
     const line = lines[i];
     if (!line.trim()) { i++; continue; }
@@ -8398,8 +8968,14 @@ function renderMarkdownInto(host, text) {
 
     const heading = /^\s*(#{1,6})\s+(.*)$/.exec(line);
     if (heading) {
-      const h = el("h" + heading[1].length);
-      h.append(mdInline(heading[2]));
+      const level = heading[1].length;
+      const h = el("h" + level);
+      h.append(mdInline(heading[2], opts));
+      if (typeof opts.onHeading === "function" && (level === 2 || level === 3)) {
+        const id = "doc-sec-" + (++headingIdx);
+        h.id = id;
+        opts.onHeading(level, h.textContent || heading[2], id);
+      }
       host.append(h);
       i++;
       continue;
@@ -8414,8 +8990,34 @@ function renderMarkdownInto(host, text) {
         i++;
       }
       const bq = el("blockquote");
-      renderMarkdownInto(bq, quoted.join("\n"));
+      renderMarkdownInto(bq, quoted.join("\n"), { internalLinks: !!opts.internalLinks });
       host.append(bq);
+      continue;
+    }
+
+    if (line.includes("|") && i + 1 < lines.length && isMdTableSep(lines[i + 1])) {
+      const headers = splitMdTableRow(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|") && !/^\s*```/.test(lines[i])) {
+        rows.push(splitMdTableRow(lines[i]));
+        i++;
+      }
+      const thead = el("thead", {}, [
+        el("tr", {}, headers.map((h) => {
+          const th = el("th");
+          th.append(mdInline(h, opts));
+          return th;
+        })),
+      ]);
+      const tbody = el("tbody", {}, rows.map((r) =>
+        el("tr", {}, headers.map((_, idx) => {
+          const td = el("td");
+          td.append(mdInline(r[idx] || "", opts));
+          return td;
+        }))
+      ));
+      host.append(el("div", { class: "tw" }, [el("table", {}, [thead, tbody])]));
       continue;
     }
 
@@ -8423,7 +9025,7 @@ function renderMarkdownInto(host, text) {
       const ul = el("ul");
       while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
         const li = el("li");
-        li.append(mdInline(lines[i].replace(/^\s*[-*+]\s+/, "")));
+        li.append(mdInline(lines[i].replace(/^\s*[-*+]\s+/, ""), opts));
         ul.append(li);
         i++;
       }
@@ -8435,7 +9037,7 @@ function renderMarkdownInto(host, text) {
       const ol = el("ol");
       while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
         const li = el("li");
-        li.append(mdInline(lines[i].replace(/^\s*\d+[.)]\s+/, "")));
+        li.append(mdInline(lines[i].replace(/^\s*\d+[.)]\s+/, ""), opts));
         ol.append(li);
         i++;
       }
@@ -8445,12 +9047,12 @@ function renderMarkdownInto(host, text) {
 
     const para = [line];
     i++;
-    while (i < lines.length && lines[i].trim() && !/^\s*```/.test(lines[i]) && !mdBlockStart(lines[i])) {
+    while (i < lines.length && lines[i].trim() && !/^\s*```/.test(lines[i]) && !mdBlockStart(lines[i], lines[i + 1])) {
       para.push(lines[i]);
       i++;
     }
     const p = el("p");
-    p.append(mdInline(para.join(" ")));
+    p.append(mdInline(para.join(" "), opts));
     host.append(p);
   }
   if (!host.childNodes.length) host.append(el("span", { class: "faint", text: "_(empty response)_" }));
@@ -8965,6 +9567,48 @@ function ttsDownload(item) {
   a.remove();
 }
 
+const TTS_SAMPLE_TEXT = {
+  de: "Hallo! Dies ist ein kurzer Sprachtest auf Deutsch über das lokale Gateway.",
+  en: "Hello! This is a short speech test in English through the local gateway.",
+  fr: "Bonjour ! Ceci est un court test vocal en français via la passerelle locale.",
+  it: "Ciao! Questo è un breve test vocale in italiano tramite il gateway locale.",
+  ar: "مرحبا! هذا اختبار قصير للنطق باللغة العربية عبر البوابة المحلية.",
+  bg: "Здравейте! Това е кратък гласов тест на български през локалния шлюз.",
+  hr: "Pozdrav! Ovo je kratki govorni test na hrvatskom putem lokalnog pristupnika.",
+  cs: "Ahoj! Toto je krátký hlasový test v češtině přes místní bránu.",
+  da: "Hej! Dette er en kort taletest på dansk gennem den lokale gateway.",
+  nl: "Hallo! Dit is een korte spraaktest in het Nederlands via de lokale gateway.",
+  et: "Tere! See on lühike eestikeelne kõnetest kohaliku lüüsi kaudu.",
+  fi: "Hei! Tämä on lyhyt suomenkielinen puhetesti paikallisen yhdyskäytävän kautta.",
+  el: "Γεια σας! Αυτό είναι ένα σύντομο φωνητικό τεστ στα ελληνικά μέσω της τοπικής πύλης.",
+  hi: "नमस्ते! यह स्थानीय गेटवे के माध्यम से हिंदी में एक छोटा वाक् परीक्षण है।",
+  hu: "Szia! Ez egy rövid magyar nyelvű beszédteszt a helyi átjárón keresztül.",
+  id: "Halo! Ini adalah uji suara singkat dalam bahasa Indonesia melalui gateway lokal.",
+  ja: "こんにちは！これはローカルゲートウェイを通じた日本語の短い音声テストです。",
+  ko: "안녕하세요! 로컬 게이트웨이를 통한 짧은 한국어 음성 테스트입니다.",
+  lv: "Sveiki! Šis ir īss runas tests latviešu valodā caur vietējo vārteju.",
+  lt: "Sveiki! Tai trumpas kalbos testas lietuvių kalba per vietinį šliuzą.",
+  pl: "Cześć! To jest krótki test mowy po polsku przez lokalną bramkę.",
+  pt: "Olá! Este é um breve teste de voz em português através do gateway local.",
+  ro: "Salut! Acesta este un scurt test vocal în limba română prin gateway-ul local.",
+  ru: "Привет! Это короткий голосовой тест на русском языке через локальный шлюз.",
+  sk: "Ahoj! Toto je krátky hlasový test v slovenčine cez miestnu bránu.",
+  sl: "Pozdravljeni! To je kratek govorni test v slovenščini prek lokalnega prehoda.",
+  es: "¡Hola! Esta es una breve prueba de voz en español a través de la pasarela local.",
+  sv: "Hej! Det här är ett kort taltest på svenska genom den lokala gatewayen.",
+  tr: "Merhaba! Bu, yerel ağ geçidi üzerinden kısa bir Türkçe konuşma testidir.",
+  uk: "Привіт! Це короткий голосовий тест українською мовою через локальний шлюз.",
+  vi: "Xin chào! Đây là bài kiểm tra giọng nói ngắn bằng tiếng Việt qua cổng cục bộ.",
+};
+
+function ttsFillText() {
+  const lang = studioText("#tts-lang") || "de";
+  const box = $("#tts-text");
+  if (!box) return;
+  box.value = TTS_SAMPLE_TEXT[lang] || TTS_SAMPLE_TEXT.en;
+  box.focus();
+}
+
 async function ttsSpeak() {
   if (speechBusy) return;
   const text = studioText("#tts-text").trim();
@@ -9128,6 +9772,7 @@ function studioBind() {
 
   $("#tts-run")?.addEventListener("click", ttsSpeak);
   $("#tts-stop")?.addEventListener("click", () => { if (speechAbort) speechAbort.abort(); });
+  $("#tts-fill")?.addEventListener("click", ttsFillText);
   $("#tts-clear")?.addEventListener("click", () => {
     if (!speechHistory.length) return;
     if (!window.confirm("Clear the speech history for this tab?")) return;
@@ -9170,7 +9815,12 @@ function initFallbackThemeControls() {
   }
   const langBtn = $("[data-lang-toggle]");
   if (!window.NetAILang && langBtn) {
-    langBtn.style.display = "none";
+    syncStandaloneLangButton();
+    langBtn.addEventListener("click", () => {
+      const idx = HELP_LANGS.indexOf(helpState.lang);
+      const next = HELP_LANGS[(idx + 1) % HELP_LANGS.length];
+      setHelpLang(next);
+    });
   }
 }
 
@@ -9187,6 +9837,7 @@ $("#btn-refresh-all").addEventListener("click", async (e) => {
     if (activeView === "access") await refreshAccess().catch(() => {});
     if (activeView === "routing") await refreshSettings().catch(() => {});
     if (activeView === "diagnostics") await refreshDiagnostics().catch(() => {});
+    if (activeView === "help") { helpDocCache.clear(); await refreshHelp({ force: true }).catch(() => {}); }
     toast("Refreshed.");
   } finally {
     btn.disabled = false; btn.textContent = t("cascade.btn.refreshAll", "Refresh all");

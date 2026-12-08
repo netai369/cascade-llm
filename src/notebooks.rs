@@ -1489,6 +1489,31 @@ srv.wait()
         Ok(serde_json::json!({ "instance": view }))
     }
 
+    pub async fn delete(
+        &self,
+        state: &GatewayState,
+        id: &str,
+    ) -> Result<serde_json::Value, NotebookError> {
+        let mut data = self.inner.lock().await;
+        let Some(pos) = data.instances.iter().position(|item| item.id == id) else {
+            return Err(NotebookError::NotFound(format!(
+                "notebook instance '{id}' not found"
+            )));
+        };
+        let instance = data.instances.remove(pos);
+        let colab_creds = data.config.colab.clone();
+        let remote_runtime = instance.remote_runtime.clone();
+        let snapshot = data.clone();
+        drop(data);
+        state.registry.write().await.remove_id(id);
+        self.persist(state, &snapshot)
+            .map_err(NotebookError::Internal)?;
+        if let Some(rt) = remote_runtime {
+            let _ = delete_colab_runtime(&colab_creds, &rt).await;
+        }
+        Ok(serde_json::json!({ "deleted": id, "status": "deleted" }))
+    }
+
     /// One quota-watcher pass: accrue running time, apply the weekly rollover,
     /// auto-stop idle/over-quota instances and auto-start desired instances.
     pub async fn quota_tick(&self, state: &GatewayState) -> serde_json::Value {
@@ -2305,6 +2330,20 @@ pub async fn set_role(
     }
 }
 
+pub async fn delete(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if crate::handlers::admin_forbidden(&state, &headers) {
+        return forbidden();
+    }
+    match state.notebooks.delete(&state, &id).await {
+        Ok(view) => json_resp(view, StatusCode::OK),
+        Err(error) => error.into_response(),
+    }
+}
+
 pub async fn quota_tick(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -2542,6 +2581,44 @@ mod tests {
         assert_eq!(string_to_accelerator("A100"), Accelerator::A100);
         // Unknown values go to Other
         assert!(matches!(string_to_accelerator("unknown"), Accelerator::Other(s) if s == "unknown"));
+    }
+
+    #[tokio::test]
+    async fn delete_existing_instance_removes_and_persists() {
+        let state = test_state();
+        let manager = NotebooksManager::new();
+        let view = manager
+            .launch(&state, launch_request("auxiliary", "http://127.0.0.1:9001"))
+            .await
+            .unwrap();
+        let id = view["instance"]["id"].as_str().unwrap().to_string();
+        assert!(state.registry.read().await.get(&id).is_some());
+
+        let deleted = manager.delete(&state, &id).await.unwrap();
+        assert_eq!(deleted["deleted"], id);
+        assert_eq!(deleted["status"], "deleted");
+
+        let snapshot = manager.snapshot().await;
+        assert!(snapshot["instances"].as_array().unwrap().is_empty());
+        assert!(state.registry.read().await.get(&id).is_none());
+
+        let restored = NotebooksManager::new();
+        restored.restore_from_db(&state).await.unwrap();
+        let restored_snapshot = restored.snapshot().await;
+        assert!(restored_snapshot["instances"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_unknown_instance_returns_not_found() {
+        let state = test_state();
+        let manager = NotebooksManager::new();
+        let err = manager.delete(&state, "missing-id").await.unwrap_err();
+        match err {
+            NotebookError::NotFound(msg) => {
+                assert!(msg.contains("missing-id"));
+            }
+            other => panic!("expected NotFound, got {other:?}"),
+        }
     }
 
     #[test]
