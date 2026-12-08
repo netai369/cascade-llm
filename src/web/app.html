@@ -4846,18 +4846,23 @@ async function refreshBackends() {
   }
   $("#bk-count").textContent = `${nodes.length} node(s)`;
 
-  const servedBy = (role) => nodes.filter((n) => n.role === role && n.active)
-    .map((n) => (n.label || n.id) + (n.healthy ? "" : " (unhealthy)"));
+  const roleNodes = (role) => nodes.filter((n) => n.role === role && n.active);
   clear(defs).append(
     el("p", { class: "small muted", style: { marginBottom: ".6rem" },
       text: "Fallback URLs from the gateway environment configuration. Active registered nodes always take precedence; “Served by” shows which registered node answers." }),
     el("dl", { class: "kv" }, Object.entries(d.defaults || {}).flatMap(([role, url]) => {
-      const s = servedBy(role);
+      const active = roleNodes(role);
+      const hasHealthy = active.some((n) => n.healthy);
+      const dotCls = active.length ? (hasHealthy ? "dot up" : "dot down") : "dot unknown";
+      const label = active.map((n) => (n.label || n.id) + (n.healthy ? "" : " (unhealthy)"));
       return [
-        el("dt", {}, [el("code", { text: role })]),
+        el("dt", { class: "nowrap" }, [
+          el("span", { class: dotCls, style: { marginRight: ".45rem", verticalAlign: "middle" }, attrs: { title: active.length ? (hasHealthy ? "Serving" : "Unhealthy") : "No registered node" } }),
+          el("code", { text: role }),
+        ]),
         el("dd", {}, [
-          el("div", { class: "small mono", text: url || "— none (no local engine) —" }),
-          el("div", { class: "small muted", text: s.length ? "Served by: " + s.join(", ") : "Served by: no registered node" }),
+          el("div", { class: active.length ? "small mono" : "small mono muted", text: url || "— none (no local engine) —" }),
+          el("div", { class: active.length ? "small" : "small faint", text: active.length ? "Served by: " + label.join(", ") : "Served by: no registered node" }),
         ]),
       ];
     })));
