@@ -94,11 +94,47 @@ pub async fn chat_completions(
     // it cannot hear. Runs before routing (and after tenant fair-share
     // acquisition), so throttled tenants cannot flood STT and the payload is
     // text-only afterwards.
+    let mut headers = headers;
+    let origin = headers
+        .get("x-request-origin")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+        .to_string();
+    let tier = headers
+        .get("x-tier")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("standard")
+        .to_string();
+    let direct_audio = headers
+        .get("x-cascade-direct-audio")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+        || headers
+            .get("x-cascade-route")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.eq_ignore_ascii_case("auxiliary-audio"))
+            .unwrap_or(false);
+
     let mut json = json;
-    crate::audio_bridge::audio_parts_to_text_with_state(&state, &mut json).await;
+    if direct_audio {
+        if !headers.contains_key("x-cascade-route")
+            || headers
+                .get("x-cascade-route")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.eq_ignore_ascii_case("auxiliary-audio"))
+                .unwrap_or(false)
+        {
+            if let Ok(v) = axum::http::HeaderValue::from_str("auxiliary-server") {
+                headers.insert("x-cascade-route", v);
+            }
+        }
+    } else {
+        crate::audio_bridge::audio_parts_to_text_with_state(&state, &mut json).await;
+    }
 
     match state
-        .route_request_with_fallback(json, is_streaming, tier, &headers, origin)
+        .route_request_with_fallback(json, is_streaming, &tier, &headers, &origin)
         .await
     {
         Ok((hdrs, res_body)) => {
