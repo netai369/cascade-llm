@@ -328,11 +328,11 @@
     .badge.err { background: var(--error-bg); color: var(--error); }
     .badge.idle { background: var(--idle-bg); color: var(--idle); }
     .badge.info { background: var(--accent-soft-bg); color: var(--accent); }
-    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
-    .dot.up { background: var(--success); }
-    .dot.down { background: var(--error); }
-    .dot.warn { background: var(--running); }
-    .dot.unknown { background: var(--idle); }
+    .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+    .dot.up { background: #22c55e; box-shadow: 0 0 6px rgba(34, 197, 94, 0.55); }
+    .dot.down { background: #ef4444; box-shadow: 0 0 6px rgba(239, 68, 68, 0.55); }
+    .dot.warn { background: #f59e0b; box-shadow: 0 0 6px rgba(245, 158, 11, 0.55); }
+    .dot.unknown { background: #94a3b8; }
 
     /* --- state vocabulary (one place, used by every section) ----------- */
     .state { padding: .8rem 0; font-size: .85rem; color: var(--text-muted); }
@@ -4301,10 +4301,15 @@ function renderHudEndpoints(ctx, isLight, theme) {
     ctx.textBaseline = "middle";
     ctx.fillText(ep.label, x + 48, y + 17);
 
+    const epDotColor = isFlashing ? "#ffffff" : isLight ? "#2563eb" : "#38bdf8";
+    ctx.save();
     ctx.beginPath();
-    ctx.arc(x + pos.w - 11, y + 17, 3.2, 0, Math.PI * 2);
-    ctx.fillStyle = isFlashing ? "#ffffff" : isLight ? "#2563eb" : theme.accent;
+    ctx.arc(x + pos.w - 12, y + 17, 4.8, 0, Math.PI * 2);
+    ctx.fillStyle = epDotColor;
+    ctx.shadowColor = epDotColor;
+    ctx.shadowBlur = 7;
     ctx.fill();
+    ctx.restore();
 
     ctx.restore();
   });
@@ -4480,7 +4485,7 @@ function renderHudTargets(ctx, isLight, theme) {
       ctx.font = `bold 8.5px ${theme.fontMono}`;
       ctx.fillStyle = isLight ? "#0284c7" : "#38bdf8";
       ctx.textAlign = "right";
-      ctx.fillText("GPU " + util + " · " + (gpu.power_w != null ? gpu.power_w + "W" : "—"), x + pos.w - 20, y + 13);
+      ctx.fillText("GPU " + util + " · " + (gpu.power_w != null ? gpu.power_w + "W" : "—"), x + pos.w - 22, y + 13);
     } else if (tgt.id === "fleet") {
       const fNodes = hudFleetTelemetry?.nodes || [];
       if (fNodes.length > 0) {
@@ -4489,7 +4494,7 @@ function renderHudTargets(ctx, isLight, theme) {
         ctx.font = `bold 8.5px ${theme.fontMono}`;
         ctx.fillStyle = isLight ? "#059669" : "#10b981";
         ctx.textAlign = "right";
-        ctx.fillText(fTxt, x + pos.w - 20, y + 13);
+        ctx.fillText(fTxt, x + pos.w - 22, y + 13);
       }
     }
 
@@ -4497,14 +4502,23 @@ function renderHudTargets(ctx, isLight, theme) {
     const tgtStatus = hudTargetStatus(tgt);
     const dotColor = isFlashing ? "#ffffff"
       : tgt.isGpuNode && tgtStatus.state === "healthy" ? (isLight ? "#0284c7" : "#00e5ff")
-      : tgtStatus.state === "healthy" ? (isLight ? "#059669" : "#10b981")
-      : tgtStatus.state === "degraded" ? (isLight ? "#d97706" : "#f59e0b")
-      : tgtStatus.state === "unhealthy" ? (isLight ? "#dc2626" : "#ef4444")
+      : tgtStatus.state === "healthy" ? (isLight ? "#16a34a" : "#00e676")
+      : tgtStatus.state === "degraded" ? (isLight ? "#ea580c" : "#ffab00")
+      : tgtStatus.state === "unhealthy" ? (isLight ? "#dc2626" : "#ff3d3d")
       : (isLight ? "#64748b" : "#94a3b8");
+    ctx.save();
     ctx.beginPath();
-    ctx.arc(x + pos.w - 11, y + 13, 3.2, 0, Math.PI * 2);
+    ctx.arc(x + pos.w - 12, y + 13, 5, 0, Math.PI * 2);
     ctx.fillStyle = dotColor;
+    if (tgtStatus.state !== "inactive" && tgtStatus.state !== "unknown") {
+      ctx.shadowColor = dotColor;
+      ctx.shadowBlur = 9;
+    }
     ctx.fill();
+    ctx.strokeStyle = isLight ? "rgba(15, 23, 42, 0.2)" : "rgba(255, 255, 255, 0.25)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.restore();
 
     // Title (dedicated row so telemetry bars never overlap long GPU/model names)
     ctx.font = `bold 10.5px ${theme.fontSans}`;
