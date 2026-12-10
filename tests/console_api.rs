@@ -1189,6 +1189,7 @@ async fn overview_reports_docling_reachability() {
 
     let base = spawn_gateway_with(|cfg| {
         cfg.docling_url = Some(docling.clone());
+        cfg.embeddings_url = docling.clone();
     })
     .await;
     let body: serde_json::Value = reqwest::Client::new()
@@ -1196,4 +1197,5 @@ async fn overview_reports_docling_reachability() {
         .send().await.unwrap().json().await.unwrap();
     assert_eq!(body["docling_url"], docling);
     assert_eq!(body["ocr_reachable"], true);
+    assert_eq!(body["embeddings_reachable"], true);
 }

@@ -3698,13 +3698,23 @@ pub async fn overview(
         .as_deref()
         .or_else(|| state.config.ocr_discovery_enabled.then_some(state.config.ocr_server_url.as_str()));
 
+    let emb_target = (!state.config.embeddings_url.trim().is_empty()
+        && (!state.config.standalone || state.config.embeddings_url != "http://embeddings:8801"))
+        .then_some(state.config.embeddings_url.as_str());
+
     // Health is derived from the same probes /health uses — one definition of
     // "degraded", reused by the compose healthcheck and by this header.
-    let (large_up, small_up, ocr_up) = tokio::join!(
+    let (large_up, small_up, ocr_up, emb_up) = tokio::join!(
         probe_origin(&state.http_client, &state.config.large_text_url),
         probe_origin(&state.http_client, &state.config.small_mllm_url),
         async {
             match ocr_target {
+                Some(url) => Some(probe_origin(&state.http_client, url).await),
+                None => None,
+            }
+        },
+        async {
+            match emb_target {
                 Some(url) => Some(probe_origin(&state.http_client, url).await),
                 None => None,
             }
@@ -3725,6 +3735,7 @@ pub async fn overview(
             "inference_reachable": large_up,
             "auxiliary_reachable": small_up,
             "ocr_reachable": ocr_up,
+            "embeddings_reachable": emb_up,
             "cascade_model": state.config.cascade_model_name,
             "main_model": state.config.main_model_name,
             "small_model": state.config.small_model_name,

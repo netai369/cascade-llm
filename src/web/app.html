@@ -3117,6 +3117,7 @@ function hudTargetNodes(tgt) {
   const nodes = cache.upstreams?.nodes || [];
   if (tgt.id === "voice") return nodes.filter((n) => n.role === "speech" || n.role === "transcription");
   if (tgt.id === "ocr") return nodes.filter((n) => n.role === "ocr" || n.role === "extraction");
+  if (tgt.id === "embeddings") return nodes.filter((n) => n.role === "embeddings" || n.role === "rerank");
   if (tgt.id === "ext") {
     return nodes.filter((n) => n.provider || String(n.id || "").startsWith("provider-") || String(n.id || "").startsWith("ext-api-"));
   }
@@ -3177,6 +3178,10 @@ function hudTargetStatus(tgt) {
   if (tgt.id === "ocr") {
     if (ov.ocr_reachable === true) return { state: "healthy", label: "Healthy ✓ (static)", endpointUrl };
     if (ov.ocr_reachable === false) return { state: "unhealthy", label: "Offline ✗", endpointUrl };
+  }
+  if (tgt.id === "embeddings") {
+    if (ov.embeddings_reachable === true) return { state: "healthy", label: "Healthy ✓ (static)", endpointUrl };
+    if (ov.embeddings_reachable === false) return { state: "unhealthy", label: "Offline ✗", endpointUrl };
   }
   if (tgt.id === "ext") {
     const enabledCount = ov.providers?.enabled ?? 0;
