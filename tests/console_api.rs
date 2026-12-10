@@ -1178,3 +1178,22 @@ async fn max_tokens_is_clamped_to_the_engine_ceiling() {
     assert_eq!(res.status(), reqwest::StatusCode::OK);
     assert_eq!(*seen.lock().unwrap(), vec![20479]);
 }
+
+#[tokio::test]
+async fn overview_reports_docling_reachability() {
+    use axum::{routing::get, Router};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let docling = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/health", get(|| async { (axum::http::StatusCode::OK, r#"{"status":"ok"}"#) }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+    let base = spawn_gateway_with(|cfg| {
+        cfg.docling_url = Some(docling.clone());
+    })
+    .await;
+    let body: serde_json::Value = reqwest::Client::new()
+        .get(format!("{}/web/api/overview", base))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(body["docling_url"], docling);
+    assert_eq!(body["ocr_reachable"], true);
+}

@@ -3692,11 +3692,23 @@ pub async fn overview(
     };
     drop(rt);
 
+    let ocr_target = state
+        .config
+        .docling_url
+        .as_deref()
+        .or_else(|| state.config.ocr_discovery_enabled.then_some(state.config.ocr_server_url.as_str()));
+
     // Health is derived from the same probes /health uses — one definition of
     // "degraded", reused by the compose healthcheck and by this header.
-    let (large_up, small_up) = tokio::join!(
+    let (large_up, small_up, ocr_up) = tokio::join!(
         probe_origin(&state.http_client, &state.config.large_text_url),
         probe_origin(&state.http_client, &state.config.small_mllm_url),
+        async {
+            match ocr_target {
+                Some(url) => Some(probe_origin(&state.http_client, url).await),
+                None => None,
+            }
+        },
     );
 
     let (configured, reachable) = match &state.config.provisioner_url {
@@ -3712,6 +3724,7 @@ pub async fn overview(
             "uptime_seconds": state.start_time.elapsed().as_secs(),
             "inference_reachable": large_up,
             "auxiliary_reachable": small_up,
+            "ocr_reachable": ocr_up,
             "cascade_model": state.config.cascade_model_name,
             "main_model": state.config.main_model_name,
             "small_model": state.config.small_model_name,
@@ -3720,6 +3733,7 @@ pub async fn overview(
             "large_text_url": state.config.large_text_url,
             "small_mllm_url": state.config.small_mllm_url,
             "ocr_server_url": state.config.ocr_server_url,
+            "docling_url": state.config.docling_url,
             "image_generation_url": state.config.image_generation_url,
             "tts_url": state.config.tts_url,
             "stt_url": state.config.stt_url,

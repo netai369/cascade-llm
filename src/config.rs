@@ -198,6 +198,7 @@ pub struct AppConfig {
     /// is a document service without `/v1/models`, so probing it every reconcile
     /// cycle produced a permanent "Failed to connect" log line.
     pub ocr_discovery_enabled: bool,
+    pub docling_url: Option<String>,
     pub main_model_name: String,
     pub small_model_name: String,
     pub ocr_model_name: String,
@@ -599,6 +600,11 @@ impl AppConfig {
             ocr_discovery_enabled: std::env::var("OCR_URL")
                 .map(|v| !v.trim().is_empty())
                 .unwrap_or(false),
+            docling_url: std::env::var("DOCLING_URL")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(|u| resolve_gateway_url(u, host_gateway)),
             main_model_name: std::env::var("MAIN_MODEL_NAME")
                 .unwrap_or_else(|_| "Qwythos-9B-v2".to_string()),
             small_model_name: std::env::var("SMALL_MODEL_NAME")
