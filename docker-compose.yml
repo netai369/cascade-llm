@@ -12,6 +12,8 @@ services:
       CASCADE_HOST: "0.0.0.0"
       CASCADE_PORT: "3000"
       CASCADE_HOST_GATEWAY: "true"
+      PII_NER_URL: ${PII_NER_URL:-}
+      PII_NER_API_KEY: ${PII_NER_API_KEY:-}
     ports:
       - "${CASCADE_PORT:-3000}:3000"
     volumes:
@@ -25,6 +27,27 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+
+  # Optional Presidio/spaCy PII detection sidecar:
+  #   docker compose --profile pii-ner up -d pii-ner
+  # then point the gateway at it with PII_NER_URL=http://127.0.0.1:8777.
+  pii-ner:
+    profiles: ["pii-ner"]
+    build:
+      context: .
+      dockerfile: Dockerfile.pii-ner
+    container_name: cascade-pii-ner
+    environment:
+      PII_NER_API_KEY: ${PII_NER_API_KEY:-}
+    ports:
+      - "127.0.0.1:8777:8777"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8777/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
 
 volumes:
   cascade-data:

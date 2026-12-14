@@ -1,0 +1,8 @@
+# PII NER sidecar: Presidio analyzer + spaCy pipelines.
+# The spaCy model wheels themselves are installed by Dockerfile.pii-ner and by
+# `services.rs::install_pii_ner` because they are not on PyPI.
+fastapi==0.115.6
+uvicorn[standard]>=0.30.0
+presidio-analyzer==2.2.360
+spacy==3.7.2
+pyyaml>=6.0

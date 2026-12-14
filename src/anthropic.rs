@@ -1034,9 +1034,14 @@ pub fn estimate_input_tokens(req: &ChatCompletionRequest) -> u64 {
             None => {}
         }
     }
-    for schema in [&req.tools, &req.tool_choice, &req.functions, &req.function_call]
-        .into_iter()
-        .flatten()
+    for schema in [
+        &req.tools,
+        &req.tool_choice,
+        &req.functions,
+        &req.function_call,
+    ]
+    .into_iter()
+    .flatten()
     {
         chars += schema.to_string().chars().count() as u64;
     }
@@ -1096,10 +1101,7 @@ pub async fn messages(State(state): State<Arc<GatewayState>>, req: Request<Body>
         || lower_model.ends_with("-small")
     {
         if !headers.contains_key("x-cascade-route") {
-            headers.insert(
-                "x-cascade-route",
-                HeaderValue::from_static("auxiliary"),
-            );
+            headers.insert("x-cascade-route", HeaderValue::from_static("auxiliary"));
         }
         if openai_req.route_hint.is_none() {
             openai_req.route_hint = Some("auxiliary".to_string());
@@ -1175,6 +1177,9 @@ pub async fn messages(State(state): State<Arc<GatewayState>>, req: Request<Body>
         }
         Err(e) => {
             let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_GATEWAY);
+            if let Some(code) = &e.code {
+                return anthropic_error(status, code, &e.context);
+            }
             anthropic_error(
                 status,
                 anthropic_error_type_for_status(status),
@@ -1315,7 +1320,11 @@ pub fn openai_to_anthropic_request(
             continue;
         }
 
-        let role = if m.role == "assistant" { "assistant" } else { "user" };
+        let role = if m.role == "assistant" {
+            "assistant"
+        } else {
+            "user"
+        };
         let mut blocks: Vec<Value> = Vec::new();
         match &m.content {
             Some(MessageContent::Text(t)) if !t.is_empty() => {
@@ -1332,7 +1341,10 @@ pub fn openai_to_anthropic_request(
         }
         if let Some(Value::Array(tool_calls)) = &m.tool_calls {
             for tc in tool_calls {
-                let id = tc.get("id").and_then(|i| i.as_str()).unwrap_or("toolu_cascade");
+                let id = tc
+                    .get("id")
+                    .and_then(|i| i.as_str())
+                    .unwrap_or("toolu_cascade");
                 let name = tc
                     .get("function")
                     .and_then(|f| f.get("name"))
@@ -1410,7 +1422,10 @@ pub fn openai_to_anthropic_request(
             .filter_map(|t| {
                 let func = t.get("function")?;
                 let name = func.get("name")?.as_str()?;
-                let desc = func.get("description").and_then(|d| d.as_str()).unwrap_or("");
+                let desc = func
+                    .get("description")
+                    .and_then(|d| d.as_str())
+                    .unwrap_or("");
                 let schema = func
                     .get("parameters")
                     .cloned()
@@ -1674,7 +1689,8 @@ where
                             }
                         }
                         Some("input_json_delta") => {
-                            if let Some(partial) = delta.get("partial_json").and_then(|t| t.as_str())
+                            if let Some(partial) =
+                                delta.get("partial_json").and_then(|t| t.as_str())
                             {
                                 let tool_idx = self
                                     .tool_index_by_block
@@ -1703,9 +1719,7 @@ where
                 }
             }
             Some("message_delta") => {
-                let stop_reason = ev
-                    .pointer("/delta/stop_reason")
-                    .and_then(|s| s.as_str());
+                let stop_reason = ev.pointer("/delta/stop_reason").and_then(|s| s.as_str());
                 let finish = map_anthropic_stop_reason(stop_reason);
                 let out_tokens = ev
                     .pointer("/usage/output_tokens")
@@ -1747,7 +1761,8 @@ where
             self.buffer.clear();
             self.handle_frame(&leftover);
         }
-        self.pending.push_back(Bytes::from_static(b"data: [DONE]\n\n"));
+        self.pending
+            .push_back(Bytes::from_static(b"data: [DONE]\n\n"));
         self.done = true;
     }
 }
@@ -1972,15 +1987,27 @@ mod tests {
             .or_else(|| out.find("\"type\":\"content_block_stop\",\"index\":0"))
             .unwrap_or_else(|| panic!("missing stop for index 0 in {out}"));
         let delta0 = out.find("\"partial_json\":\"{\\\"x\\\":1}\"").unwrap();
-        assert!(delta0 < stop0, "delta for index 0 emitted after stop: {out}");
+        assert!(
+            delta0 < stop0,
+            "delta for index 0 emitted after stop: {out}"
+        );
         let stop1 = out
             .find("\"index\":1,\"type\":\"content_block_stop\"")
             .or_else(|| out.find("\"type\":\"content_block_stop\",\"index\":1"))
             .unwrap_or_else(|| panic!("missing stop for index 1 in {out}"));
         let delta1 = out.find("\"partial_json\":\"{\\\"y\\\":2}\"").unwrap();
-        assert!(delta1 < stop1, "delta for index 1 emitted after stop: {out}");
-        assert!(out.contains("\"input_tokens\":77"), "real input_tokens emitted: {out}");
-        assert!(out.contains("\"output_tokens\":12"), "output_tokens emitted: {out}");
+        assert!(
+            delta1 < stop1,
+            "delta for index 1 emitted after stop: {out}"
+        );
+        assert!(
+            out.contains("\"input_tokens\":77"),
+            "real input_tokens emitted: {out}"
+        );
+        assert!(
+            out.contains("\"output_tokens\":12"),
+            "output_tokens emitted: {out}"
+        );
     }
 
     #[tokio::test]
@@ -1990,7 +2017,10 @@ mod tests {
         ])
         .await;
         assert!(out.contains("\"text\":\"CRLF\""), "{out}");
-        assert!(out.contains("\"input_tokens\":42"), "seeded input_tokens: {out}");
+        assert!(
+            out.contains("\"input_tokens\":42"),
+            "seeded input_tokens: {out}"
+        );
         assert!(out.contains("event: message_stop"));
     }
 
@@ -2016,7 +2046,12 @@ mod tests {
             ]
         }));
         let openai = to_openai_request(&req);
-        let sampling = openai.metadata.as_ref().unwrap().get("_cascade_sampling").unwrap();
+        let sampling = openai
+            .metadata
+            .as_ref()
+            .unwrap()
+            .get("_cascade_sampling")
+            .unwrap();
         assert!((sampling["top_p"].as_f64().unwrap() - 0.9).abs() < 1e-5);
         assert_eq!(sampling["top_k"], 40);
         // tool message carries [TOOL ERROR], user message carries extracted image + document text
@@ -2028,8 +2063,12 @@ mod tests {
         assert_eq!(openai.messages[2].role, "user");
         match openai.messages[2].content.as_ref().unwrap() {
             MessageContent::Parts(parts) => {
-                assert!(parts.iter().any(|p| matches!(p, MessageContentPart::ImageUrl { .. })));
-                assert!(parts.iter().any(|p| matches!(p, MessageContentPart::Text { text } if text.contains("hello doc"))));
+                assert!(parts
+                    .iter()
+                    .any(|p| matches!(p, MessageContentPart::ImageUrl { .. })));
+                assert!(parts.iter().any(
+                    |p| matches!(p, MessageContentPart::Text { text } if text.contains("hello doc"))
+                ));
             }
             other => panic!("expected parts, got {other:?}"),
         }
@@ -2088,7 +2127,10 @@ mod tests {
         let oai_resp = anthropic_to_openai_response(&ant_resp, "cascade-hybrid-v1");
         assert_eq!(oai_resp["model"], "cascade-hybrid-v1");
         assert_eq!(oai_resp["choices"][0]["message"]["content"], "42");
-        assert_eq!(oai_resp["choices"][0]["message"]["reasoning_content"], "step 1");
+        assert_eq!(
+            oai_resp["choices"][0]["message"]["reasoning_content"],
+            "step 1"
+        );
         assert_eq!(oai_resp["usage"]["prompt_tokens"], 15);
         assert_eq!(oai_resp["usage"]["completion_tokens"], 6);
     }

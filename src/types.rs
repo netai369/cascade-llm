@@ -83,13 +83,21 @@ impl ExtractionBackendEntry {
 
 #[derive(Debug, Clone)]
 pub enum MessageContentPart {
-    Text { text: String },
-    ImageUrl { image_url: ImageUrlTarget },
-    InputAudio { input_audio: InputAudioData },
+    Text {
+        text: String,
+    },
+    ImageUrl {
+        image_url: ImageUrlTarget,
+    },
+    InputAudio {
+        input_audio: InputAudioData,
+    },
     /// File attachment (PDF, image, office docs). Kept tolerant to any shape so
     /// requests with uploads never fail deserialization. Inspected by the router
     /// to detect vision / document-parsing payloads.
-    File { file: Value },
+    File {
+        file: Value,
+    },
     /// Unknown content-part `type` preserved verbatim so newer OpenAI/client
     /// content blocks (e.g. `input_text`, `refusal`, `video_url`) do not 400.
     Other(Value),
@@ -98,10 +106,19 @@ pub enum MessageContentPart {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum KnownMessageContentPart {
-    Text { text: String },
-    ImageUrl { image_url: ImageUrlTarget },
-    InputAudio { input_audio: InputAudioData },
-    File { #[serde(default)] file: Value },
+    Text {
+        text: String,
+    },
+    ImageUrl {
+        image_url: ImageUrlTarget,
+    },
+    InputAudio {
+        input_audio: InputAudioData,
+    },
+    File {
+        #[serde(default)]
+        file: Value,
+    },
 }
 
 #[derive(Serialize)]
@@ -134,7 +151,9 @@ impl<'de> Deserialize<'de> for MessageContentPart {
                 }
             }
             _ if value.is_object() => Ok(Self::Other(value)),
-            _ => Err(serde::de::Error::custom("content part must be a JSON object")),
+            _ => Err(serde::de::Error::custom(
+                "content part must be a JSON object",
+            )),
         }
     }
 }
@@ -359,9 +378,15 @@ mod chat_request_tests {
         assert_eq!(out["frequency_penalty"], json!(0.2));
         assert_eq!(out["parallel_tool_calls"], json!(false));
         assert_eq!(out["reasoning_effort"], json!("medium"));
-        assert_eq!(out["messages"][0]["reasoning_content"], json!("step 1: analyze"));
+        assert_eq!(
+            out["messages"][0]["reasoning_content"],
+            json!("step 1: analyze")
+        );
         assert_eq!(out["messages"][0]["custom_msg_flag"], json!(true));
-        assert_eq!(out["messages"][1]["content"][1]["image_url"]["detail"], json!("high"));
+        assert_eq!(
+            out["messages"][1]["content"][1]["image_url"]["detail"],
+            json!("high")
+        );
         assert_eq!(
             out["messages"][1]["content"][2],
             json!({"type": "input_text", "text": "extra block", "annotations": [{"kind": "cite"}]})
@@ -422,6 +447,12 @@ pub struct ProxyError {
     /// Actionable hint for a disconnected native engine (e.g. start vmlx on
     /// the Mac host); omitted for ordinary HTTP errors and container services.
     pub service_action: Option<String>,
+    /// Optional error code (e.g. "guardrail_blocked", "cloak_unavailable").
+    pub code: Option<String>,
+    /// Optional structured guard metadata (JSON object).
+    pub guard_meta: Option<serde_json::Value>,
+    /// When true, upstream retries must not be attempted.
+    pub skip_retry: bool,
 }
 
 impl ProxyError {
@@ -436,6 +467,9 @@ impl ProxyError {
             context: context.into(),
             unreachable: false,
             service_action: None,
+            code: None,
+            guard_meta: None,
+            skip_retry: false,
         }
     }
 
@@ -450,6 +484,30 @@ impl ProxyError {
             context: context.into(),
             unreachable: true,
             service_action: None,
+            code: None,
+            guard_meta: None,
+            skip_retry: false,
+        }
+    }
+
+    /// Governance-specific error: status, backend "cascade-governance",
+    /// context message, guard_meta, and skip_retry=true so upstream
+    /// retries are suppressed.
+    pub fn governance(
+        status: u16,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        guard_meta: Option<serde_json::Value>,
+    ) -> Self {
+        Self {
+            status,
+            backend: "cascade-governance".to_string(),
+            context: message.into(),
+            unreachable: false,
+            service_action: None,
+            code: Some(code.into()),
+            guard_meta,
+            skip_retry: true,
         }
     }
 
@@ -467,6 +525,9 @@ impl From<axum::http::StatusCode> for ProxyError {
             context: format!("backend request failed with HTTP {}", s.as_u16()),
             unreachable: false,
             service_action: None,
+            code: None,
+            guard_meta: None,
+            skip_retry: false,
         }
     }
 }
@@ -601,18 +662,42 @@ impl ModelCapabilities {
     }
 
     pub fn overlay(&mut self, o: &ModelCapabilitiesOverride) {
-        if let Some(v) = o.chat { self.chat = v; }
-        if let Some(v) = o.streaming { self.streaming = v; }
-        if let Some(v) = o.tools { self.tools = v; }
-        if let Some(v) = o.vision { self.vision = v; }
-        if let Some(v) = o.thinking { self.thinking = v; }
-        if let Some(v) = o.embeddings { self.embeddings = v; }
-        if let Some(v) = o.rerank { self.rerank = v; }
-        if let Some(v) = o.ocr { self.ocr = v; }
-        if let Some(v) = o.tts { self.tts = v; }
-        if let Some(v) = o.stt { self.stt = v; }
-        if let Some(v) = o.diarization { self.diarization = v; }
-        if let Some(v) = o.image { self.image = v; }
+        if let Some(v) = o.chat {
+            self.chat = v;
+        }
+        if let Some(v) = o.streaming {
+            self.streaming = v;
+        }
+        if let Some(v) = o.tools {
+            self.tools = v;
+        }
+        if let Some(v) = o.vision {
+            self.vision = v;
+        }
+        if let Some(v) = o.thinking {
+            self.thinking = v;
+        }
+        if let Some(v) = o.embeddings {
+            self.embeddings = v;
+        }
+        if let Some(v) = o.rerank {
+            self.rerank = v;
+        }
+        if let Some(v) = o.ocr {
+            self.ocr = v;
+        }
+        if let Some(v) = o.tts {
+            self.tts = v;
+        }
+        if let Some(v) = o.stt {
+            self.stt = v;
+        }
+        if let Some(v) = o.diarization {
+            self.diarization = v;
+        }
+        if let Some(v) = o.image {
+            self.image = v;
+        }
     }
 
     fn model_class(&self) -> &'static str {
@@ -672,7 +757,13 @@ impl ModelCapabilities {
         if !self.chat {
             return Vec::new();
         }
-        let mut params = vec!["temperature", "top_p", "max_tokens", "stream", "response_format"];
+        let mut params = vec![
+            "temperature",
+            "top_p",
+            "max_tokens",
+            "stream",
+            "response_format",
+        ];
         if self.tools {
             params.push("tools");
             params.push("tool_choice");
@@ -738,10 +829,8 @@ impl CapabilityPolicy {
             "CASCADE_MAIN_CAPABILITIES",
             "chat,streaming,tools,vision",
         ));
-        let aux = ModelCapabilities::from_csv(&env_csv(
-            "CASCADE_AUX_CAPABILITIES",
-            "chat,streaming",
-        ));
+        let aux =
+            ModelCapabilities::from_csv(&env_csv("CASCADE_AUX_CAPABILITIES", "chat,streaming"));
         let overrides = std::env::var("CASCADE_MODEL_CAPABILITIES")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -799,23 +888,35 @@ impl CapabilityPolicy {
             || lower.contains("z-image")
             || lower.contains("zimage")
         {
-            ModelCapabilities { image: true, ..Default::default() }
+            ModelCapabilities {
+                image: true,
+                ..Default::default()
+            }
         } else if role.eq_ignore_ascii_case("OCR")
             || lower.contains("docling")
             || lower.contains("ocr")
         {
-            ModelCapabilities { ocr: true, ..Default::default() }
+            ModelCapabilities {
+                ocr: true,
+                ..Default::default()
+            }
         } else if role.eq_ignore_ascii_case("Rerank")
             || role.eq_ignore_ascii_case("Reranker")
             || lower.contains("rerank")
         {
-            ModelCapabilities { rerank: true, ..Default::default() }
+            ModelCapabilities {
+                rerank: true,
+                ..Default::default()
+            }
         } else if role.eq_ignore_ascii_case("Embeddings")
             || role.eq_ignore_ascii_case("Embedding")
             || lower.contains("embed")
             || (lower.contains("bge") && !lower.contains("rerank"))
         {
-            ModelCapabilities { embeddings: true, ..Default::default() }
+            ModelCapabilities {
+                embeddings: true,
+                ..Default::default()
+            }
         } else if role.eq_ignore_ascii_case("Auxiliary") || lower.contains("aux") {
             self.aux.clone()
         } else {
@@ -826,13 +927,7 @@ impl CapabilityPolicy {
         // deliberately separate from the role defaults above: a deployment may
         // configure an empty capability list, and the gateway identity must
         // never disappear from the chat list because of that.
-        if !caps.embeddings
-            && !caps.rerank
-            && !caps.ocr
-            && !caps.tts
-            && !caps.stt
-            && !caps.image
-        {
+        if !caps.embeddings && !caps.rerank && !caps.ocr && !caps.tts && !caps.stt && !caps.image {
             caps.chat = true;
             if lower.ends_with("-think") || lower.contains("-think-") {
                 caps.thinking = true;
@@ -855,7 +950,9 @@ pub fn apply_model_capabilities(
     role: &str,
     policy: &CapabilityPolicy,
 ) {
-    let Some(obj) = value.as_object_mut() else { return };
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
     let mut caps = policy.for_model(id, role);
 
     if let Some(upstream) = obj.get("capabilities").cloned() {
@@ -874,13 +971,22 @@ pub fn apply_model_capabilities(
     if let Some(class) = obj.get("type").and_then(Value::as_str) {
         match class.to_ascii_lowercase().as_str() {
             "embeddings" | "embedding" => {
-                caps = ModelCapabilities { embeddings: true, ..Default::default() };
+                caps = ModelCapabilities {
+                    embeddings: true,
+                    ..Default::default()
+                };
             }
             "rerank" => {
-                caps = ModelCapabilities { rerank: true, ..Default::default() };
+                caps = ModelCapabilities {
+                    rerank: true,
+                    ..Default::default()
+                };
             }
             "ocr" => {
-                caps = ModelCapabilities { ocr: true, ..Default::default() };
+                caps = ModelCapabilities {
+                    ocr: true,
+                    ..Default::default()
+                };
             }
             "tts" => {
                 caps = ModelCapabilities {
@@ -897,7 +1003,10 @@ pub fn apply_model_capabilities(
                 };
             }
             "image" => {
-                caps = ModelCapabilities { image: true, ..Default::default() };
+                caps = ModelCapabilities {
+                    image: true,
+                    ..Default::default()
+                };
             }
             "vlm" => {
                 caps.chat = true;
@@ -974,9 +1083,15 @@ pub struct ProviderConfig {
     pub use_as: Option<String>,
 }
 
-fn default_true() -> bool { true }
-fn default_priority() -> u32 { 10 }
-fn default_weight() -> u32 { 1 }
+fn default_true() -> bool {
+    true
+}
+fn default_priority() -> u32 {
+    10
+}
+fn default_weight() -> u32 {
+    1
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1039,8 +1154,9 @@ where
 
 fn parse_provider_type_value(val: &Value) -> Result<ProviderType, String> {
     match val {
-        Value::String(s) => ProviderType::from_str_loose(s)
-            .ok_or_else(|| format!("unknown provider_type '{}'", s)),
+        Value::String(s) => {
+            ProviderType::from_str_loose(s).ok_or_else(|| format!("unknown provider_type '{}'", s))
+        }
         Value::Object(map) => {
             let tag = map
                 .get("type")
@@ -1274,7 +1390,10 @@ mod model_capabilities_tests {
         let chat = policy.for_model("llama-3.3-70b", "Main");
         assert!(chat.chat);
         assert!(chat.tools);
-        assert!(!chat.streaming, "streaming must not be forced when policy omits it");
+        assert!(
+            !chat.streaming,
+            "streaming must not be forced when policy omits it"
+        );
     }
 
     #[test]

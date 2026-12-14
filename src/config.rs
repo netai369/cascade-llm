@@ -136,11 +136,7 @@ pub fn parse_dotenv(content: &str) -> Vec<(String, String)> {
             continue;
         };
         let key = raw_key.trim();
-        if key.is_empty()
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             continue;
         }
         let val_trimmed = raw_val.trim();
@@ -386,10 +382,21 @@ pub struct AppConfig {
     pub hf_api_base: String,
     /// GitHub release endpoint for `llama.cpp` (`CASCADE_LLAMA_RELEASES_URL`).
     pub llama_releases_url: String,
+
+    // Governance: PII detection and guard policy defaults.
+    pub pii_ner_url: Option<String>,
+    pub pii_ner_api_key: Option<String>,
+    /// Root secret for encrypted governance credentials (`CASCADE_SECRETS_KEY`).
+    pub secrets_key: Option<String>,
+    pub guard_default_autonomy: Option<String>,
+    pub guard_scan_all_turns: bool,
+    pub guard_max_chars: usize,
 }
 
 fn env_unset_or_empty(name: &str) -> bool {
-    std::env::var(name).map(|v| v.trim().is_empty()).unwrap_or(true)
+    std::env::var(name)
+        .map(|v| v.trim().is_empty())
+        .unwrap_or(true)
 }
 
 fn env_port(name: &str) -> Option<u16> {
@@ -498,7 +505,11 @@ impl AppConfig {
             }
         }
         if env_unset("CASCADE_ROUTING_STRATEGY") {
-            if let Some(s) = file.routing_strategy.as_deref().and_then(crate::registry::RoutingStrategy::parse) {
+            if let Some(s) = file
+                .routing_strategy
+                .as_deref()
+                .and_then(crate::registry::RoutingStrategy::parse)
+            {
                 self.routing_strategy = s;
             }
         }
@@ -531,8 +542,10 @@ impl AppConfig {
                         );
                         continue;
                     }
-                    let rewritten = crate::registry::resolve_host_gateway_url(trimmed, host_gateway);
-                    seed.node.endpoint_url = Some(crate::registry::normalize_endpoint_url(role, &rewritten));
+                    let rewritten =
+                        crate::registry::resolve_host_gateway_url(trimmed, host_gateway);
+                    seed.node.endpoint_url =
+                        Some(crate::registry::normalize_endpoint_url(role, &rewritten));
                 }
                 seed.node.health_url = seed
                     .node
@@ -578,18 +591,21 @@ impl AppConfig {
 
         Self {
             small_mllm_url: resolve_gateway_url(
-                std::env::var("SMALL_MLLM_URL")
-                    .unwrap_or_else(|_| "http://auxiliary-server:8080/v1/chat/completions".to_string()),
+                std::env::var("SMALL_MLLM_URL").unwrap_or_else(|_| {
+                    "http://auxiliary-server:8080/v1/chat/completions".to_string()
+                }),
                 host_gateway,
             ),
             large_mllm_url: resolve_gateway_url(
-                std::env::var("LARGE_MLLM_URL")
-                    .unwrap_or_else(|_| "http://inference-server:8080/v1/chat/completions".to_string()),
+                std::env::var("LARGE_MLLM_URL").unwrap_or_else(|_| {
+                    "http://inference-server:8080/v1/chat/completions".to_string()
+                }),
                 host_gateway,
             ),
             large_text_url: resolve_gateway_url(
-                std::env::var("LARGE_TEXT_URL")
-                    .unwrap_or_else(|_| "http://inference-server:8080/v1/chat/completions".to_string()),
+                std::env::var("LARGE_TEXT_URL").unwrap_or_else(|_| {
+                    "http://inference-server:8080/v1/chat/completions".to_string()
+                }),
                 host_gateway,
             ),
             ocr_server_url: resolve_gateway_url(
@@ -644,8 +660,9 @@ impl AppConfig {
                 host_gateway,
             ),
             multimodal_capability_url: resolve_gateway_url(
-                std::env::var("MULTIMODAL_CAPABILITY_URL")
-                    .unwrap_or_else(|_| "http://inference-server:18081/multimodal-capability".to_string()),
+                std::env::var("MULTIMODAL_CAPABILITY_URL").unwrap_or_else(|_| {
+                    "http://inference-server:18081/multimodal-capability".to_string()
+                }),
                 host_gateway,
             ),
             providers: Vec::new(),
@@ -666,32 +683,44 @@ impl AppConfig {
             ),
             stt_model_name: std::env::var("STT_MODEL_NAME")
                 .unwrap_or_else(|_| "parakeet-tdt-0.6b-v3".to_string()),
-            stt_api_key: std::env::var("STT_API_KEY").ok().filter(|k| !k.trim().is_empty()),
+            stt_api_key: std::env::var("STT_API_KEY")
+                .ok()
+                .filter(|k| !k.trim().is_empty()),
             embeddings_url: resolve_gateway_url(
                 std::env::var("EMBEDDINGS_URL")
                     .unwrap_or_else(|_| "http://embeddings:8801".to_string()),
                 host_gateway,
             ),
-            embeddings_api_key: std::env::var("EMBEDDINGS_API_KEY").ok().filter(|k| !k.trim().is_empty()),
+            embeddings_api_key: std::env::var("EMBEDDINGS_API_KEY")
+                .ok()
+                .filter(|k| !k.trim().is_empty()),
             rerank_url: resolve_gateway_url(
                 std::env::var("RERANK_URL")
                     .unwrap_or_else(|_| "http://embeddings:8801".to_string()),
                 host_gateway,
             ),
-            rerank_api_key: std::env::var("RERANK_API_KEY").ok().filter(|k| !k.trim().is_empty()),
+            rerank_api_key: std::env::var("RERANK_API_KEY")
+                .ok()
+                .filter(|k| !k.trim().is_empty()),
 
             extract_cloud_url: std::env::var("EXTRACT_CLOUD_URL")
                 .ok()
                 .filter(|s| !s.is_empty())
                 .map(|u| resolve_gateway_url(u, host_gateway)),
-            extract_cloud_model: std::env::var("EXTRACT_CLOUD_MODEL").ok().filter(|s| !s.is_empty()),
-            extract_cloud_api_key: std::env::var("EXTRACT_CLOUD_API_KEY").ok().filter(|s| !s.is_empty()),
+            extract_cloud_model: std::env::var("EXTRACT_CLOUD_MODEL")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            extract_cloud_api_key: std::env::var("EXTRACT_CLOUD_API_KEY")
+                .ok()
+                .filter(|s| !s.is_empty()),
             extract_fallback_url: resolve_gateway_url(
                 std::env::var("EXTRACT_FALLBACK_URL")
                     .unwrap_or_else(|_| "http://auxiliary-server:8080".to_string()),
                 host_gateway,
             ),
-            admin_key: std::env::var("CASCADE_ADMIN_KEY").ok().filter(|s| !s.is_empty()),
+            admin_key: std::env::var("CASCADE_ADMIN_KEY")
+                .ok()
+                .filter(|s| !s.is_empty()),
             standalone,
             admin_user: std::env::var("CASCADE_ADMIN_USER")
                 .ok()
@@ -766,9 +795,15 @@ impl AppConfig {
                         "https://image.pollinations.ai".to_string()
                     }
                 }),
-            llama_api_key: std::env::var("LLAMA_API_KEY").ok().filter(|s| !s.is_empty()),
-            service_api_key: std::env::var("CASCADE_API_KEY").ok().filter(|s| !s.is_empty()),
-            public_url: std::env::var("CASCADE_PUBLIC_URL").ok().filter(|s| !s.is_empty()),
+            llama_api_key: std::env::var("LLAMA_API_KEY")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            service_api_key: std::env::var("CASCADE_API_KEY")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            public_url: std::env::var("CASCADE_PUBLIC_URL")
+                .ok()
+                .filter(|s| !s.is_empty()),
             billing_url: std::env::var("BILLING_URL")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
@@ -794,7 +829,9 @@ impl AppConfig {
                     .unwrap_or_else(|| "http://netai-librechat:3080".to_string()),
                 host_gateway,
             ),
-            default_route: std::env::var("CASCADE_DEFAULT_ROUTE").ok().filter(|s| !s.is_empty()),
+            default_route: std::env::var("CASCADE_DEFAULT_ROUTE")
+                .ok()
+                .filter(|s| !s.is_empty()),
             hybrid_auto: std::env::var("CASCADE_HYBRID_AUTO")
                 .unwrap_or_else(|_| "false".to_string())
                 .eq_ignore_ascii_case("true"),
@@ -885,6 +922,29 @@ impl AppConfig {
                 .unwrap_or_else(|| {
                     "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest".to_string()
                 }),
+            pii_ner_url: std::env::var("PII_NER_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|u| resolve_gateway_url(u, host_gateway)),
+            pii_ner_api_key: std::env::var("PII_NER_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            secrets_key: std::env::var("CASCADE_SECRETS_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            guard_default_autonomy: std::env::var("CASCADE_GUARD_AUTONOMY")
+                .ok()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| matches!(s.as_str(), "off" | "permissive" | "balanced" | "tight")),
+            guard_scan_all_turns: std::env::var("GUARD_SCAN_ALL_TURNS")
+                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
+                .unwrap_or(true),
+            guard_max_chars: std::env::var("GUARD_MAX_CHARS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(20_000),
         }
     }
 
@@ -901,8 +961,13 @@ impl AppConfig {
         if let Some(url) = &self.extract_cloud_url {
             backends.push(ExtractionBackendEntry {
                 id: "cloud".to_string(),
-                backend_type: if self.extract_cloud_model.as_deref().unwrap_or("").contains('/')
-                    || url.contains("openrouter") || url.contains("googleapis")
+                backend_type: if self
+                    .extract_cloud_model
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains('/')
+                    || url.contains("openrouter")
+                    || url.contains("googleapis")
                 {
                     ExtractionBackendType::CloudLlm
                 } else {
@@ -1038,11 +1103,23 @@ BAD LINE WITHOUT EQUALS
         let mut headers = HeaderMap::new();
         headers.insert("host", HeaderValue::from_static("gateway.example.com"));
         headers.insert("content-length", HeaderValue::from_static("123"));
-        headers.insert("authorization", HeaderValue::from_static("Bearer gw-secret"));
-        headers.insert("cookie", HeaderValue::from_static("cascade_admin_session=tok"));
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer gw-secret"),
+        );
+        headers.insert(
+            "cookie",
+            HeaderValue::from_static("cascade_admin_session=tok"),
+        );
         headers.insert("x-api-key", HeaderValue::from_static("sk-master"));
-        headers.insert("x-cascade-admin-key", HeaderValue::from_static("adm-secret"));
-        headers.insert("connection", HeaderValue::from_static("keep-alive, x-custom-hop"));
+        headers.insert(
+            "x-cascade-admin-key",
+            HeaderValue::from_static("adm-secret"),
+        );
+        headers.insert(
+            "connection",
+            HeaderValue::from_static("keep-alive, x-custom-hop"),
+        );
         headers.insert("keep-alive", HeaderValue::from_static("timeout=5"));
         headers.insert("proxy-authenticate", HeaderValue::from_static("Basic"));
         headers.insert("proxy-authorization", HeaderValue::from_static("Basic abc"));
@@ -1077,7 +1154,10 @@ BAD LINE WITHOUT EQUALS
             "upgrade",
             "x-custom-hop",
         ] {
-            assert!(out.get(forbidden).is_none(), "header {forbidden} must be stripped");
+            assert!(
+                out.get(forbidden).is_none(),
+                "header {forbidden} must be stripped"
+            );
         }
         assert_eq!(out.get("content-type").unwrap(), "application/json");
         assert_eq!(out.get("x-billing-tenant").unwrap(), "acme");
@@ -1114,7 +1194,10 @@ upstreams:
                     | "HEALTH_CHECK_TIMEOUT_SECS"
             )
         });
-        assert_eq!(cfg.routing_strategy, crate::registry::RoutingStrategy::LeastLatency);
+        assert_eq!(
+            cfg.routing_strategy,
+            crate::registry::RoutingStrategy::LeastLatency
+        );
         assert_eq!(cfg.health_interval_secs, 45);
         assert_eq!(cfg.health_failure_threshold, 4);
         assert_eq!(cfg.health_timeout_secs, 9);

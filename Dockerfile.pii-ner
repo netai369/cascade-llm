@@ -1,0 +1,32 @@
+# PII NER sidecar: Presidio analyzer + spaCy German/English pipelines.
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /app
+
+# build-essential covers the source builds Presidio/spaCy may need on arm64;
+# curl backs the HEALTHCHECK below.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential curl \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY assets/services/pii_ner/requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt \
+ && pip install --no-cache-dir \
+      https://github.com/explosion/spacy-models/releases/download/de_core_news_md-3.7.0/de_core_news_md-3.7.0-py3-none-any.whl \
+      https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.7.0/en_core_web_sm-3.7.0-py3-none-any.whl
+
+COPY assets/services/pii_ner/pii_ner_server.py /app/pii_ner_server.py
+
+RUN useradd -m -u 1000 pii-ner && chown -R pii-ner:pii-ner /app
+USER pii-ner
+
+EXPOSE 8777
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
+  CMD curl -fsS http://localhost:8777/health || exit 1
+
+ENTRYPOINT ["uvicorn", "pii_ner_server:app", "--host", "0.0.0.0", "--port", "8777", "--workers", "2"]

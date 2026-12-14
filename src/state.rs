@@ -9,13 +9,14 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use futures_util::stream::StreamExt;
+use http_body_util::BodyExt;
 use lru::LruCache;
 use moka::future::Cache;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
@@ -25,6 +26,70 @@ use tracing::{info, warn};
 /// 0.0 makes the rule "no marker means simple", which is the conservative
 /// direction for a router whose whole job is to avoid downgrading real work.
 const HYBRID_MAX_KEYWORD_SCORE: f64 = 0.0;
+
+static GOVERNANCE_REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Per-message Tier-2 NER spans grouped by message index for the cloaker.
+type Tier2SpanGroups = Vec<(usize, Vec<crate::pii::PiiSpan>)>;
+
+/// Unique per-request governance id (timestamp + atomic counter, hashed).
+pub fn new_governance_request_id() -> String {
+    let counter = GOVERNANCE_REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let digest = crate::crypto::sha256_hex(format!("{nanos}-{counter}").as_bytes());
+    format!("req-{}", &digest[..16])
+}
+
+/// Detector config from the persisted `pii_settings` blob, else defaults.
+pub fn pii_detector_config_from_db(db: &crate::db::Db) -> crate::pii::PiiDetectorConfig {
+    let mut cfg = crate::pii::PiiDetectorConfig::default();
+    let raw = match db.load_config("pii_settings") {
+        Ok(Some(raw)) => raw,
+        _ => return cfg,
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return cfg;
+    };
+    if let Some(arr) = value.get("enabled_entities").and_then(|v| v.as_array()) {
+        cfg.enabled_entities = Some(
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(crate::pii::canonical_entity)
+                .collect(),
+        );
+    }
+    if let Some(arr) = value
+        .get("require_person_context")
+        .and_then(|v| v.as_array())
+    {
+        cfg.require_person_context = arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(crate::pii::canonical_entity)
+            .collect();
+    }
+    for key in ["allowlist", "allowlist_phrases"] {
+        if let Some(arr) = value.get(key).and_then(|v| v.as_array()) {
+            for phrase in arr.iter().filter_map(|v| v.as_str()) {
+                cfg.allowlist.add_phrase(phrase);
+            }
+        }
+    }
+    cfg
+}
+
+/// Entities active when no `pii_settings` override is stored (all Tier-1
+/// detectors except `URL` / `DATE_TIME`, mirroring `enabled_entities: None`).
+pub fn default_active_pii_entities() -> Vec<String> {
+    crate::pii::ALL_ENTITY_METADATA
+        .iter()
+        .filter(|(id, ..)| *id != "URL" && *id != "DATE_TIME")
+        .map(|(id, ..)| (*id).to_string())
+        .collect()
+}
 
 fn native_service_action(engine: &str) -> Option<String> {
     let action = match engine.to_ascii_lowercase().as_str() {
@@ -60,7 +125,11 @@ pub async fn fetch_large_model_multimodal_async(capability_url: &str) -> Option<
                 }
                 Some(is_mm)
             } else {
-                warn!("Multimodal capability endpoint returned HTTP {}: {}", status, body.trim());
+                warn!(
+                    "Multimodal capability endpoint returned HTTP {}: {}",
+                    status,
+                    body.trim()
+                );
                 None
             }
         }
@@ -219,7 +288,7 @@ pub(crate) fn truncate_str(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+pub fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let octets = v4.octets();
@@ -348,12 +417,17 @@ pub struct GatewayState {
     pub notebooks: Arc<crate::notebooks::NotebooksManager>,
     /// Short-lived cache for Hugging Face GGUF search and file metadata.
     pub hf_cache: Cache<String, serde_json::Value>,
+    /// Sovereign governance manager for per-request policy resolution,
+    /// cloak, ZDR, and autonomy posture.
+    pub governance: Arc<crate::governance::GovernanceManager>,
 }
-
 
 fn match_marker(content: &str, marker: &str, mode: &str) -> bool {
     if mode == "prefix" {
-        content.trim_start().to_lowercase().starts_with(&marker.to_lowercase())
+        content
+            .trim_start()
+            .to_lowercase()
+            .starts_with(&marker.to_lowercase())
     } else {
         content.to_lowercase().contains(&marker.to_lowercase())
     }
@@ -390,8 +464,12 @@ fn extract_sampling_params(metadata: Option<&serde_json::Value>) -> (Option<f32>
 }
 
 fn clamp_max_output_tokens(body_json: &mut serde_json::Value, max_output_tokens: Option<u32>) {
-    let Some(limit) = max_output_tokens else { return };
-    let Some(obj) = body_json.as_object_mut() else { return };
+    let Some(limit) = max_output_tokens else {
+        return;
+    };
+    let Some(obj) = body_json.as_object_mut() else {
+        return;
+    };
     for field in ["max_tokens", "max_completion_tokens"] {
         if let Some(val) = obj.get_mut(field) {
             if let Some(requested) = val.as_u64() {
@@ -407,7 +485,9 @@ fn clamp_request_max_output_tokens(
     payload: &mut ChatCompletionRequest,
     max_output_tokens: Option<u32>,
 ) {
-    let Some(limit) = max_output_tokens else { return };
+    let Some(limit) = max_output_tokens else {
+        return;
+    };
     if let Some(requested) = payload.max_tokens {
         if requested > limit {
             info!(
@@ -476,6 +556,8 @@ impl GatewayState {
         metrics: Arc<crate::cascade_features::MetricsRegistry>,
         db: Arc<Db>,
     ) -> Self {
+        let config_clone = config.clone();
+        let _governance_mgr = crate::governance::GovernanceManager::new(db.clone(), &config_clone);
         let http_client = Arc::new(
             reqwest::Client::builder()
                 // Keep-alive across requests: pool_max_idle_per_host(0)
@@ -557,7 +639,11 @@ impl GatewayState {
                 stt_url: config.stt_url.clone(),
                 providers: Vec::new(),
             })),
-            config,
+            config: config_clone,
+            governance: Arc::new(crate::governance::GovernanceManager::new(
+                db.clone(),
+                &config,
+            )),
             http_client,
             media_http_client,
             image_http_client,
@@ -575,50 +661,171 @@ impl GatewayState {
             "it" => &["analizza", "scrivi", "esperto", "logica", "complesso"],
             "pl" => &["analizuj", "napisz", "ekspert", "logika", "skomplikowany"],
             "hu" => &["elemezd", "írj", "szakértő", "logika", "komplex"],
-            _ => &["analyze deeply", "write code", "expert", "reasoning", "logic", "complex"],
+            _ => &[
+                "analyze deeply",
+                "write code",
+                "expert",
+                "reasoning",
+                "logic",
+                "complex",
+            ],
         };
         let indicators: &'static [&'static str] = match lang {
             "de" => &[
-                "analysiere tief", "schreibe code", "experte", "logik", "komplex",
-                "schritt 1", "schritt 2", "erstens", "zweitens", "dritten",
-                "architektur", "infrastruktur", "debuggen", "optimieren", "refaktorisieren",
-                "theorem", "beweis", "berechnen", "gleichung", "ableitung",
+                "analysiere tief",
+                "schreibe code",
+                "experte",
+                "logik",
+                "komplex",
+                "schritt 1",
+                "schritt 2",
+                "erstens",
+                "zweitens",
+                "dritten",
+                "architektur",
+                "infrastruktur",
+                "debuggen",
+                "optimieren",
+                "refaktorisieren",
+                "theorem",
+                "beweis",
+                "berechnen",
+                "gleichung",
+                "ableitung",
             ],
             "fr" => &[
-                "analyser en détail", "écrire du code", "expert", "logique", "complexe",
-                "étape 1", "étape 2", "premièrement", "deuxièmement", "troisièmement",
-                "architecture", "infrastructure", "déboguer", "optimiser", "refactoriser",
-                "théorème", "preuve", "calculer", "équation", "dérivée",
+                "analyser en détail",
+                "écrire du code",
+                "expert",
+                "logique",
+                "complexe",
+                "étape 1",
+                "étape 2",
+                "premièrement",
+                "deuxièmement",
+                "troisièmement",
+                "architecture",
+                "infrastructure",
+                "déboguer",
+                "optimiser",
+                "refactoriser",
+                "théorème",
+                "preuve",
+                "calculer",
+                "équation",
+                "dérivée",
             ],
             "es" => &[
-                "analizar profundamente", "escribir código", "experto", "lógica", "complejo",
-                "paso 1", "paso 2", "primero", "segundo", "tercero",
-                "arquitectura", "infraestructura", "depurar", "optimizar", "refactorizar",
-                "teorema", "prueba", "calcular", "ecuación", "derivada",
+                "analizar profundamente",
+                "escribir código",
+                "experto",
+                "lógica",
+                "complejo",
+                "paso 1",
+                "paso 2",
+                "primero",
+                "segundo",
+                "tercero",
+                "arquitectura",
+                "infraestructura",
+                "depurar",
+                "optimizar",
+                "refactorizar",
+                "teorema",
+                "prueba",
+                "calcular",
+                "ecuación",
+                "derivada",
             ],
             "it" => &[
-                "analizza approfonditamente", "scrivi codice", "esperto", "logica", "complesso",
-                "passo 1", "passo 2", "prima", "seconda", "terza",
-                "architettura", "infrastruttura", "debuggare", "ottimizzare", "refattorizzare",
-                "teorema", "prova", "calcolare", "equazione", "derivata",
+                "analizza approfonditamente",
+                "scrivi codice",
+                "esperto",
+                "logica",
+                "complesso",
+                "passo 1",
+                "passo 2",
+                "prima",
+                "seconda",
+                "terza",
+                "architettura",
+                "infrastruttura",
+                "debuggare",
+                "ottimizzare",
+                "refattorizzare",
+                "teorema",
+                "prova",
+                "calcolare",
+                "equazione",
+                "derivata",
             ],
             "pl" => &[
-                "analizuj głęboko", "napisz kod", "ekspert", "logika", "skomplikowany",
-                "krok 1", "krok 2", "pierwszy", "drugi", "trzeci",
-                "architektura", "infrastruktura", "debugować", "zoptymalizować", "refaktoryzować",
-                "twierdzenie", "dowód", "obliczyć", "równanie", "pochodna",
+                "analizuj głęboko",
+                "napisz kod",
+                "ekspert",
+                "logika",
+                "skomplikowany",
+                "krok 1",
+                "krok 2",
+                "pierwszy",
+                "drugi",
+                "trzeci",
+                "architektura",
+                "infrastruktura",
+                "debugować",
+                "zoptymalizować",
+                "refaktoryzować",
+                "twierdzenie",
+                "dowód",
+                "obliczyć",
+                "równanie",
+                "pochodna",
             ],
             "hu" => &[
-                "elemezd mélyen", "írj kódot", "szakértő", "logika", "komplex",
-                "1. lépés", "2. lépés", "elsőként", "másodikként", "harmadik",
-                "architektúra", "infrastruktúra", "hibakeresés", "optimalizálás", "refaktorálás",
-                "tétel", "bizonyíték", "számít", "egyenlet", "derivál",
+                "elemezd mélyen",
+                "írj kódot",
+                "szakértő",
+                "logika",
+                "komplex",
+                "1. lépés",
+                "2. lépés",
+                "elsőként",
+                "másodikként",
+                "harmadik",
+                "architektúra",
+                "infrastruktúra",
+                "hibakeresés",
+                "optimalizálás",
+                "refaktorálás",
+                "tétel",
+                "bizonyíték",
+                "számít",
+                "egyenlet",
+                "derivál",
             ],
             _ => &[
-                "analyze deeply", "write code", "expert", "reasoning", "logic", "complex",
-                "step 1", "step 2", "first,", "second,", "third,",
-                "architecture", "infrastructure", "debug", "optimize", "refactor",
-                "theorem", "proof", "calculate", "compute", "equation", "derivative",
+                "analyze deeply",
+                "write code",
+                "expert",
+                "reasoning",
+                "logic",
+                "complex",
+                "step 1",
+                "step 2",
+                "first,",
+                "second,",
+                "third,",
+                "architecture",
+                "infrastructure",
+                "debug",
+                "optimize",
+                "refactor",
+                "theorem",
+                "proof",
+                "calculate",
+                "compute",
+                "equation",
+                "derivative",
             ],
         };
         (keywords, indicators)
@@ -649,7 +856,10 @@ impl GatewayState {
                         let code_block_count = text.matches("```").count() / 2;
                         keyword_score += code_block_count as f64 * 0.25;
                         let list_patterns = ["\n1.", "\n2.", "\n3.", "\n1)", "\na)", "\na."];
-                        let list_count = list_patterns.iter().map(|p| text.matches(p).count()).sum::<usize>();
+                        let list_count = list_patterns
+                            .iter()
+                            .map(|p| text.matches(p).count())
+                            .sum::<usize>();
                         keyword_score += list_count as f64 * 0.1;
                     }
                     MessageContent::Parts(parts) => {
@@ -670,8 +880,12 @@ impl GatewayState {
                                     }
                                     let code_block_count = text.matches("```").count() / 2;
                                     keyword_score += code_block_count as f64 * 0.25;
-                                    let list_patterns = ["\n1.", "\n2.", "\n3.", "\n1)", "\na)", "\na."];
-                                    let list_count = list_patterns.iter().map(|p| text.matches(p).count()).sum::<usize>();
+                                    let list_patterns =
+                                        ["\n1.", "\n2.", "\n3.", "\n1)", "\na)", "\na."];
+                                    let list_count = list_patterns
+                                        .iter()
+                                        .map(|p| text.matches(p).count())
+                                        .sum::<usize>();
                                     keyword_score += list_count as f64 * 0.1;
                                 }
                                 MessageContentPart::ImageUrl { .. } => {
@@ -798,11 +1012,12 @@ impl GatewayState {
             "ocr" | "vision" | "document" | "doc" | "docparse" | "vlm" | "image" | "images" => {
                 RouteDecision::Ocr
             }
-            "aux" | "auxiliary" | "auxiliary-server" | "small" | "small-server"
-            | "compression" | "compress" | "compaction" | "summary" | "summarize"
-            | "subagent" | "agent" => RouteDecision::Auxiliary,
-            "auto" | "adaptive" | "complexity" | "legacy"
-            | "auto-small" | "auto-large" | "session-affinity" => RouteDecision::Auto,
+            "aux" | "auxiliary" | "auxiliary-server" | "small" | "small-server" | "compression"
+            | "compress" | "compaction" | "summary" | "summarize" | "subagent" | "agent" => {
+                RouteDecision::Auxiliary
+            }
+            "auto" | "adaptive" | "complexity" | "legacy" | "auto-small" | "auto-large"
+            | "session-affinity" => RouteDecision::Auto,
             "inference" | "inference-server" | "main" | "large" | "large-server" => {
                 RouteDecision::Inference
             }
@@ -814,9 +1029,9 @@ impl GatewayState {
     /// True when the conversation carries image content (Condition A signal).
     fn has_image(&self, payload: &ChatCompletionRequest) -> bool {
         payload.messages.iter().any(|m| match &m.content {
-            Some(MessageContent::Parts(parts)) => parts.iter().any(
-                |p| matches!(p, MessageContentPart::ImageUrl { .. }),
-            ),
+            Some(MessageContent::Parts(parts)) => parts
+                .iter()
+                .any(|p| matches!(p, MessageContentPart::ImageUrl { .. })),
             _ => false,
         })
     }
@@ -826,9 +1041,9 @@ impl GatewayState {
     /// payload forwarded to main is rejected by the engine.
     fn has_audio(&self, payload: &ChatCompletionRequest) -> bool {
         payload.messages.iter().any(|m| match &m.content {
-            Some(MessageContent::Parts(parts)) => parts.iter().any(
-                |p| matches!(p, MessageContentPart::InputAudio { .. }),
-            ),
+            Some(MessageContent::Parts(parts)) => parts
+                .iter()
+                .any(|p| matches!(p, MessageContentPart::InputAudio { .. })),
             _ => false,
         })
     }
@@ -836,7 +1051,9 @@ impl GatewayState {
     /// True when the conversation contains uploaded file attachments / document artifacts.
     fn has_file_attachment(&self, payload: &ChatCompletionRequest) -> bool {
         payload.messages.iter().any(|m| match &m.content {
-            Some(MessageContent::Parts(parts)) => parts.iter().any(|p| matches!(p, MessageContentPart::File { .. })),
+            Some(MessageContent::Parts(parts)) => parts
+                .iter()
+                .any(|p| matches!(p, MessageContentPart::File { .. })),
             _ => false,
         })
     }
@@ -914,7 +1131,11 @@ impl GatewayState {
         image_key.hash(&mut img_hasher);
         let mut prompt_hasher = DefaultHasher::new();
         prompt.hash(&mut prompt_hasher);
-        format!("{:016x}-{:016x}", img_hasher.finish(), prompt_hasher.finish())
+        format!(
+            "{:016x}-{:016x}",
+            img_hasher.finish(),
+            prompt_hasher.finish()
+        )
     }
 
     /// Build a focused single-image aux request with `vision_prompt` injected
@@ -961,7 +1182,10 @@ impl GatewayState {
                 .iter()
                 .find(|p| matches!(p, MessageContentPart::ImageUrl { .. }))
                 .cloned();
-            if let Some(MessageContentPart::ImageUrl { image_url: ref mut target }) = kept_image {
+            if let Some(MessageContentPart::ImageUrl {
+                image_url: ref mut target,
+            }) = kept_image
+            {
                 target.url = image_url.to_string();
             }
             let img_part = kept_image.unwrap_or_else(|| MessageContentPart::ImageUrl {
@@ -1000,7 +1224,10 @@ impl GatewayState {
     /// The aux hop is deliberately NOT metered as a separate request: one
     /// client turn is one billable answer, and the main hop that follows is
     /// the one the client sees.
-    async fn vision_prepass(&self, payload: &ChatCompletionRequest) -> Option<HashMap<String, String>> {
+    async fn vision_prepass(
+        &self,
+        payload: &ChatCompletionRequest,
+    ) -> Option<HashMap<String, String>> {
         let urls = self.extract_image_urls(&payload.messages);
         if urls.is_empty() {
             return None;
@@ -1031,7 +1258,10 @@ impl GatewayState {
             let content_key = Self::vision_cache_key(&effective_url, vision_prompt);
             if content_key != raw_key {
                 if let Some(hit) = self.vision_cache.get(&content_key).await {
-                    info!("VISION_PREPASS: content cache hit ({})", truncate_str(&content_key, 8));
+                    info!(
+                        "VISION_PREPASS: content cache hit ({})",
+                        truncate_str(&content_key, 8)
+                    );
                     self.vision_cache.insert(raw_key, hit.clone()).await;
                     descriptions.insert(raw_url, hit);
                     continue;
@@ -1121,7 +1351,9 @@ impl GatewayState {
         is_german: bool,
     ) {
         for message in payload.messages.iter_mut() {
-            let Some(MessageContent::Parts(parts)) = &mut message.content else { continue };
+            let Some(MessageContent::Parts(parts)) = &mut message.content else {
+                continue;
+            };
             for part in parts.iter_mut() {
                 if let MessageContentPart::ImageUrl { image_url } = part {
                     if let Some(description) = descriptions.get(&image_url.url) {
@@ -1240,7 +1472,10 @@ impl GatewayState {
                 let text = message_text_only(m);
                 if !text.is_empty() {
                     let low = text.to_lowercase();
-                    if DOC_MARKERS.iter().any(|k| match_marker(&low, k, marker_mode)) {
+                    if DOC_MARKERS
+                        .iter()
+                        .any(|k| match_marker(&low, k, marker_mode))
+                    {
                         info!("ROUTE_OCR: document parsing marker in system message");
                         return true;
                     }
@@ -1253,7 +1488,11 @@ impl GatewayState {
     /// Condition B — agent context compression / summarization payloads.
     /// Only system-level messages carry Hermes compression hooks, so the detector
     /// is scoped to `role == "system"` to avoid hijacking ordinary user content.
-    fn is_agent_compression_payload(&self, payload: &ChatCompletionRequest, marker_mode: &str) -> bool {
+    fn is_agent_compression_payload(
+        &self,
+        payload: &ChatCompletionRequest,
+        marker_mode: &str,
+    ) -> bool {
         const COMPRESS_MARKERS: &[&str] = &[
             "compression",
             "compress the following",
@@ -1277,7 +1516,10 @@ impl GatewayState {
                 let text = message_text_only(m);
                 if !text.is_empty() {
                     let low = text.to_lowercase();
-                    if COMPRESS_MARKERS.iter().any(|k| match_marker(&low, k, marker_mode)) {
+                    if COMPRESS_MARKERS
+                        .iter()
+                        .any(|k| match_marker(&low, k, marker_mode))
+                    {
                         info!("ROUTE_AUXILIARY: compression marker in system message");
                         return true;
                     }
@@ -1289,7 +1531,11 @@ impl GatewayState {
 
     /// Returns the routing decision for a request based on headers, metadata
     /// and payload structure — the three-condition multi-endpoint dispatcher.
-    async fn inspect_route(&self, payload: &ChatCompletionRequest, headers: &HeaderMap) -> RouteDecision {
+    async fn inspect_route(
+        &self,
+        payload: &ChatCompletionRequest,
+        headers: &HeaderMap,
+    ) -> RouteDecision {
         // Explicit request headers (`x-cascade-route`, etc.) are per-request
         // overrides and win over the global `default_route` settings pin.
         if let Some(hint) = self.header_route_hint(headers) {
@@ -1480,7 +1726,9 @@ impl GatewayState {
         let (keywords, complex_indicators) = Self::complexity_terms(detected_lang);
 
         for msg in messages {
-            let Some(ref content) = msg.content else { continue };
+            let Some(ref content) = msg.content else {
+                continue;
+            };
             let texts: Vec<&str> = match content {
                 MessageContent::Text(text) => vec![text.as_str()],
                 MessageContent::Parts(parts) => parts
@@ -1505,7 +1753,10 @@ impl GatewayState {
                 }
                 keyword_score += (text.matches("```").count() / 2) as f64 * 0.25;
                 let list_patterns = ["\n1.", "\n2.", "\n3.", "\n1)", "\na)", "\na."];
-                let list_count = list_patterns.iter().map(|p| text.matches(p).count()).sum::<usize>();
+                let list_count = list_patterns
+                    .iter()
+                    .map(|p| text.matches(p).count())
+                    .sum::<usize>();
                 keyword_score += list_count as f64 * 0.1;
             }
         }
@@ -1563,18 +1814,16 @@ impl GatewayState {
             if let Some(token) = bearer.filter(|t| !t.trim().is_empty()) {
                 req = req.header("x-api-key", token);
             }
-            req.send()
-                .await
-                .map_err(|e| {
-                    ProxyError::unreachable(StatusCode::SERVICE_UNAVAILABLE, url, format!("backend unreachable: {}", e))
-                })?
+            req.send().await.map_err(|e| {
+                ProxyError::unreachable(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    url,
+                    format!("backend unreachable: {}", e),
+                )
+            })?
         } else {
-            let mut upstream_json = prepare_openai_upstream_body(
-                &clean,
-                top_p,
-                top_k,
-                self.config.max_output_tokens,
-            );
+            let mut upstream_json =
+                prepare_openai_upstream_body(&clean, top_p, top_k, self.config.max_output_tokens);
             let send_openai = |json_body: &serde_json::Value| {
                 let mut req = self.http_client.post(&effective_url).json(json_body);
                 if let Some(token) = bearer.filter(|t| !t.trim().is_empty()) {
@@ -1583,7 +1832,11 @@ impl GatewayState {
                 req.send()
             };
             let resp = send_openai(&upstream_json).await.map_err(|e| {
-                ProxyError::unreachable(StatusCode::SERVICE_UNAVAILABLE, url, format!("backend unreachable: {}", e))
+                ProxyError::unreachable(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    url,
+                    format!("backend unreachable: {}", e),
+                )
             })?;
             if is_streaming
                 && resp.status() == StatusCode::BAD_REQUEST
@@ -1602,7 +1855,11 @@ impl GatewayState {
                     }
                     sent_at = Instant::now();
                     send_openai(&upstream_json).await.map_err(|e| {
-                        ProxyError::unreachable(StatusCode::SERVICE_UNAVAILABLE, url, format!("backend unreachable: {}", e))
+                        ProxyError::unreachable(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            url,
+                            format!("backend unreachable: {}", e),
+                        )
                     })?
                 } else {
                     warn!(
@@ -1613,7 +1870,10 @@ impl GatewayState {
                     return Err(ProxyError::new(
                         StatusCode::BAD_REQUEST.as_u16(),
                         url,
-                        format!("backend returned HTTP 400: {}", err_body.chars().take(300).collect::<String>()),
+                        format!(
+                            "backend returned HTTP 400: {}",
+                            err_body.chars().take(300).collect::<String>()
+                        ),
                     ));
                 }
             } else {
@@ -1633,17 +1893,25 @@ impl GatewayState {
                 effective_url,
                 truncate_str(&err_body, 300)
             );
-            let error_code = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let error_code =
+                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             return Err(ProxyError::new(
                 error_code.as_u16(),
                 url,
-                format!("backend returned HTTP {}: {}", status, err_body.chars().take(300).collect::<String>()),
+                format!(
+                    "backend returned HTTP {}: {}",
+                    status,
+                    err_body.chars().take(300).collect::<String>()
+                ),
             ));
         }
 
         let mut headers = HeaderMap::new();
         if is_streaming {
-            headers.insert("content-type", HeaderValue::from_static("text/event-stream"));
+            headers.insert(
+                "content-type",
+                HeaderValue::from_static("text/event-stream"),
+            );
             headers.insert("cache-control", HeaderValue::from_static("no-cache"));
             headers.insert("connection", HeaderValue::from_static("keep-alive"));
         } else {
@@ -1689,7 +1957,9 @@ impl GatewayState {
                     text = text.replace(crate::intent_routing::FALLBACK_TAG, "");
                 }
             }
-            let Some(kept) = usage.observe_frame(&text) else { return };
+            let Some(kept) = usage.observe_frame(&text) else {
+                return;
+            };
             if let Some(normalized) = normalize_event_json(&kept, model_name) {
                 out.extend_from_slice(normalized.as_bytes());
                 out.extend_from_slice(b"\n\n");
@@ -1759,8 +2029,9 @@ impl GatewayState {
         if is_streaming {
             let confidence_threshold = self.runtime.read().await.confidence_threshold;
             let monitor_fallback = opts.monitor_fallback;
-            let lp_monitor =
-                crate::intent_routing::LogprobMonitor::with_confidence_threshold(confidence_threshold);
+            let lp_monitor = crate::intent_routing::LogprobMonitor::with_confidence_threshold(
+                confidence_threshold,
+            );
             let usage = ChatUsageTracker::new(
                 self.usage.clone(),
                 usage_base.clone(),
@@ -1769,7 +2040,10 @@ impl GatewayState {
                 client_wants_usage,
             );
             let upstream_stream: std::pin::Pin<
-                Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send>,
+                Box<
+                    dyn futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>>
+                        + Send,
+                >,
             > = if is_anthropic {
                 Box::pin(crate::anthropic::stream_anthropic_to_openai(
                     backend_response.bytes_stream(),
@@ -1820,7 +2094,10 @@ impl GatewayState {
                                 false,
                             );
                             if !ready.is_empty() {
-                                return Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(ready)), st));
+                                return Some((
+                                    Ok::<_, std::io::Error>(axum::body::Bytes::from(ready)),
+                                    st,
+                                ));
                             }
                         }
                         Some(Err(e)) => {
@@ -1838,7 +2115,10 @@ impl GatewayState {
                                 true,
                             );
                             if !ready.is_empty() {
-                                return Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(ready)), st));
+                                return Some((
+                                    Ok::<_, std::io::Error>(axum::body::Bytes::from(ready)),
+                                    st,
+                                ));
                             }
                             return None;
                         }
@@ -1849,16 +2129,22 @@ impl GatewayState {
             return Ok((headers, body));
         }
 
-        let raw_bytes = backend_response
-            .bytes()
-            .await
-            .map_err(|_| ProxyError::unreachable(StatusCode::SERVICE_UNAVAILABLE, url, "failed to read backend response"))?;
+        let raw_bytes = backend_response.bytes().await.map_err(|_| {
+            ProxyError::unreachable(
+                StatusCode::SERVICE_UNAVAILABLE,
+                url,
+                "failed to read backend response",
+            )
+        })?;
 
         let body_bytes = if is_anthropic {
             match serde_json::from_slice::<serde_json::Value>(&raw_bytes) {
                 Ok(ant) => {
-                    let oai = crate::anthropic::anthropic_to_openai_response(&ant, &cascade_model_name);
-                    axum::body::Bytes::from(serde_json::to_vec(&oai).unwrap_or_else(|_| raw_bytes.to_vec()))
+                    let oai =
+                        crate::anthropic::anthropic_to_openai_response(&ant, &cascade_model_name);
+                    axum::body::Bytes::from(
+                        serde_json::to_vec(&oai).unwrap_or_else(|_| raw_bytes.to_vec()),
+                    )
                 }
                 Err(_) => raw_bytes,
             }
@@ -1933,7 +2219,10 @@ impl GatewayState {
         }
     }
 
-    async fn read_image_body_capped(resp: reqwest::Response, label: &str) -> Option<(String, Vec<u8>)> {
+    async fn read_image_body_capped(
+        resp: reqwest::Response,
+        label: &str,
+    ) -> Option<(String, Vec<u8>)> {
         let status = resp.status();
         let content_type = resp
             .headers()
@@ -1942,7 +2231,11 @@ impl GatewayState {
             .unwrap_or("")
             .to_string();
         if !status.is_success() {
-            warn!("IMAGE_FETCH: {} -> HTTP {}", truncate_str(label, 80), status);
+            warn!(
+                "IMAGE_FETCH: {} -> HTTP {}",
+                truncate_str(label, 80),
+                status
+            );
             return None;
         }
         if !content_type.starts_with("image/") {
@@ -2002,7 +2295,11 @@ impl GatewayState {
             let resp = match self.image_http_client.get(current.clone()).send().await {
                 Ok(r) => r,
                 Err(e) => {
-                    warn!("IMAGE_FETCH: {} -> {}", truncate_str(current.as_str(), 80), e);
+                    warn!(
+                        "IMAGE_FETCH: {} -> {}",
+                        truncate_str(current.as_str(), 80),
+                        e
+                    );
                     return Ok(None);
                 }
             };
@@ -2070,7 +2367,10 @@ impl GatewayState {
             return self.fetch_file_base_image(url).await.map(encode);
         }
 
-        match self.fetch_validated_external_image(url, allow_private).await {
+        match self
+            .fetch_validated_external_image(url, allow_private)
+            .await
+        {
             Ok(Some(res)) => return Some(encode(res)),
             Ok(None) => {
                 // Validated external URL failed (e.g. forward_auth on public
@@ -2181,6 +2481,139 @@ impl GatewayState {
         urls
     }
 
+    pub async fn build_guard_eval_context(&self) -> crate::guardrails::EvalContext {
+        build_guard_eval_context(self).await
+    }
+
+    pub async fn has_tier2_ner_configured(&self) -> bool {
+        if self
+            .config
+            .pii_ner_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+        {
+            return true;
+        }
+        self.registry.read().await.pick("pii_ner").is_some()
+    }
+
+    pub async fn detect_tier2_ner(&self, text: &str) -> Result<Vec<crate::pii::PiiSpan>, String> {
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (base_url, bearer) = {
+            let reg = self.registry.read().await;
+            match reg.pick("pii_ner") {
+                Some(node) => (node.endpoint_url.clone(), node.bearer_token.clone()),
+                None => match self
+                    .config
+                    .pii_ner_url
+                    .as_deref()
+                    .filter(|u| !u.trim().is_empty())
+                {
+                    Some(u) => (u.to_string(), self.config.pii_ner_api_key.clone()),
+                    None => return Ok(Vec::new()),
+                },
+            }
+        };
+        let trimmed = base_url.trim().trim_end_matches('/');
+        let url = if trimmed.ends_with("/detect") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}/detect")
+        };
+        let mut req = self
+            .http_client
+            .post(&url)
+            .timeout(Duration::from_millis(1500))
+            .json(&serde_json::json!({"text": text, "language": "de"}));
+        if let Some(token) = bearer.as_deref().filter(|t| !t.is_empty()) {
+            req = req.bearer_auth(token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("pii_ner request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("pii_ner returned {}", resp.status()));
+        }
+        let value: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("pii_ner invalid JSON: {e}"))?;
+        let entities = value
+            .get("entities")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        // Python/Presidio returns character offsets; Rust spans use UTF-8
+        // byte offsets. Precompute char-index -> byte-index mapping.
+        let char_to_byte: Vec<usize> = text
+            .char_indices()
+            .map(|(byte_idx, _)| byte_idx)
+            .chain(std::iter::once(text.len()))
+            .collect();
+        let mut spans = Vec::new();
+        for ent in &entities {
+            let entity_type = ent
+                .get("entity_type")
+                .or_else(|| ent.get("type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if entity_type.is_empty() {
+                continue;
+            }
+            let raw_start = ent.get("start").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let raw_end = ent.get("end").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            if raw_end <= raw_start {
+                continue;
+            }
+            let ent_text = ent.get("text").and_then(|v| v.as_str());
+            let (start, end) = if ent_text.is_some_and(|t| text.get(raw_start..raw_end) == Some(t))
+            {
+                (raw_start, raw_end)
+            } else {
+                let Some(&byte_start) = char_to_byte.get(raw_start) else {
+                    continue;
+                };
+                let Some(&byte_end) = char_to_byte.get(raw_end) else {
+                    continue;
+                };
+                (byte_start, byte_end)
+            };
+            if end <= start
+                || end > text.len()
+                || !text.is_char_boundary(start)
+                || !text.is_char_boundary(end)
+            {
+                continue;
+            }
+            if let Some(t) = ent_text {
+                if text.get(start..end) != Some(t) {
+                    continue;
+                }
+            }
+            let score = ent
+                .get("score")
+                .or_else(|| ent.get("confidence"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.85);
+            let span_text = ent_text
+                .map(str::to_string)
+                .unwrap_or_else(|| text[start..end].to_string());
+            spans.push(crate::pii::PiiSpan {
+                entity_type,
+                start,
+                end,
+                score,
+                text: span_text,
+                source: crate::pii::SpanSource::Tier2Ner,
+            });
+        }
+        Ok(spans)
+    }
+
     // --------------------------------------------------------------------------
     // Main entry point: three-condition routing dispatch
     // --------------------------------------------------------------------------
@@ -2194,6 +2627,205 @@ impl GatewayState {
         _origin: &str,
     ) -> Result<(HeaderMap, Body), ProxyError> {
         clamp_request_max_output_tokens(&mut payload, self.config.max_output_tokens);
+
+        // ---- Governance resolution ----
+        let request_id = new_governance_request_id();
+        let resolved = self
+            .governance
+            .resolve_for_request(headers, self.config.proxy_secret.as_deref());
+        let gov_settings = self.governance.get_settings();
+
+        // Fast passthrough: no guardrail, no cloak, no ZDR and no declared
+        // residency region -> dispatch below stays completely untouched.
+        let fast_passthrough = resolved.guardrail.is_none()
+            && !resolved.effective_cloak
+            && !resolved.cloak_override_refused
+            && !gov_settings.zdr_enabled
+            && gov_settings.declared_region.is_none();
+
+        // Parse guardrail policy config once for both input and output stages.
+        let policy_cfg: crate::guardrails::GuardrailPolicyConfig = if fast_passthrough {
+            crate::guardrails::GuardrailPolicyConfig::default()
+        } else {
+            resolved
+                .guardrail
+                .as_ref()
+                .map(|row| serde_json::from_str(&row.config_json).unwrap_or_default())
+                .unwrap_or_default()
+        };
+        let output_guard_active = policy_cfg.rules.iter().any(|r| {
+            r.enabled
+                && matches!(
+                    r.stage,
+                    crate::guardrails::RuleStage::Output | crate::guardrails::RuleStage::Both
+                )
+        });
+        let mut cloak_ctx: Option<crate::cloaking::CloakContext> = None;
+        let mut cloaked_count: usize = 0;
+
+        if !fast_passthrough {
+            // ---- Input-stage Guardrails ----
+            if let Some(policy_row) = &resolved.guardrail {
+                // Extract guardrail data early to avoid lifetime issues with spawn.
+                let policy_id = policy_row.id.clone();
+                let policy_name = policy_row.name.clone();
+                let observe_mode = resolved.observe_mode;
+                let allowlist = &crate::pii::DEFAULT_ALLOWLIST;
+                let eval_ctx = self.build_guard_eval_context().await;
+                let guardrail_decision = crate::guardrails::evaluate_chat_request(
+                    &policy_cfg,
+                    &mut payload,
+                    allowlist,
+                    observe_mode,
+                    &eval_ctx,
+                )
+                .await;
+                // Record metrics and persist matches asynchronously.
+                self.metrics
+                    .record_guardrail_decision(match guardrail_decision.action {
+                        crate::guardrails::RuleAction::Block => "block",
+                        crate::guardrails::RuleAction::Mask => "mask",
+                        crate::guardrails::RuleAction::Flag => "flag",
+                    });
+                for m in &guardrail_decision.matches {
+                    if m.rule_type == "pii" {
+                        if let Some(entity_type) = &m.entity_type {
+                            self.metrics.record_pii_detection(entity_type);
+                        }
+                    } else if m.rule_type == "secret" {
+                        self.metrics.record_pii_detection("SECRET");
+                    }
+                }
+                tokio::spawn({
+                    let db = self.db.clone();
+                    let policy_id_owned = policy_id;
+                    let request_id_owned = request_id.clone();
+                    let log_raw = policy_row.log_raw_content;
+                    let matches = guardrail_decision.matches.clone();
+                    async move {
+                        crate::guardrails::record_matches_to_db(
+                            &db,
+                            log_raw,
+                            Some(&request_id_owned),
+                            Some(&policy_id_owned),
+                            &matches,
+                        )
+                        .await;
+                    }
+                });
+                // Fail-closed: if blocked, return immediately with governance error.
+                if guardrail_decision.blocked {
+                    let guard_meta = serde_json::json!({
+                        "guardrail": policy_name,
+                        "rule_id": guardrail_decision.triggered_rule_id,
+                        "categories": guardrail_decision.triggered_categories,
+                    });
+                    return Err(crate::types::ProxyError::governance(
+                        400,
+                        "guardrail_blocked",
+                        guardrail_decision
+                            .block_reason
+                            .clone()
+                            .unwrap_or_else(|| "blocked by guardrail".to_string()),
+                        Some(guard_meta),
+                    ));
+                }
+            }
+
+            // ---- Input-stage Data Cloaking ----
+            if resolved.effective_cloak {
+                let (session_key, _) = crate::cloaking::session_key_from_headers(headers);
+                let detector_cfg = pii_detector_config_from_db(&self.db);
+                let coverage = resolved.cloak_coverage;
+                let mut tier2_arg: Option<Result<Tier2SpanGroups, String>> = None;
+                if matches!(
+                    coverage,
+                    crate::governance::CloakCoverage::Recommended
+                        | crate::governance::CloakCoverage::Strict
+                ) && self.has_tier2_ner_configured().await
+                {
+                    let mut groups: Tier2SpanGroups = Vec::new();
+                    let mut tier2_error: Option<String> = None;
+                    'tier2_loop: for (idx, message) in payload.messages.iter().enumerate() {
+                        let role = message.role.as_str();
+                        if coverage != crate::governance::CloakCoverage::Strict
+                            && (role == "system" || role == "developer")
+                        {
+                            continue;
+                        }
+                        let texts: Vec<String> = match &message.content {
+                            Some(crate::types::MessageContent::Text(t)) => vec![t.clone()],
+                            Some(crate::types::MessageContent::Parts(parts)) => parts
+                                .iter()
+                                .filter_map(|part| match part {
+                                    crate::types::MessageContentPart::Text { text } => {
+                                        Some(text.clone())
+                                    }
+                                    _ => None,
+                                })
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        let mut spans_for_msg: Vec<crate::pii::PiiSpan> = Vec::new();
+                        for text in &texts {
+                            if text.is_empty() {
+                                continue;
+                            }
+                            match tokio::time::timeout(
+                                Duration::from_millis(1500),
+                                self.detect_tier2_ner(text),
+                            )
+                            .await
+                            {
+                                Ok(Ok(spans)) => spans_for_msg.extend(spans),
+                                Ok(Err(e)) => {
+                                    if coverage == crate::governance::CloakCoverage::Strict {
+                                        tier2_error = Some(e);
+                                        break 'tier2_loop;
+                                    }
+                                    warn!("governance: Tier-2 NER failed (Recommended, continuing Tier-1 only): {e}");
+                                }
+                                Err(_) => {
+                                    let msg =
+                                        "pii_ner detection timed out after 1500ms".to_string();
+                                    if coverage == crate::governance::CloakCoverage::Strict {
+                                        tier2_error = Some(msg);
+                                        break 'tier2_loop;
+                                    }
+                                    warn!("governance: Tier-2 NER timed out (Recommended, continuing Tier-1 only)");
+                                }
+                            }
+                        }
+                        groups.push((idx, spans_for_msg));
+                    }
+                    tier2_arg = Some(match tier2_error {
+                        Some(e) => Err(e),
+                        None => Ok(groups),
+                    });
+                }
+                match self.governance.cloak_vault.cloak_chat_request(
+                    &mut payload,
+                    &session_key,
+                    coverage,
+                    &detector_cfg,
+                    tier2_arg,
+                ) {
+                    Ok(res) => {
+                        cloaked_count = res.cloaked_count;
+                        cloak_ctx = Some(res.context);
+                    }
+                    Err(e) => {
+                        return Err(crate::types::ProxyError::governance(
+                            e.status_code().as_u16(),
+                            e.error_code(),
+                            e.to_string(),
+                            None,
+                        ));
+                    }
+                }
+            }
+        } // !fast_passthrough
+
         let mut decision = self.inspect_route(&payload, headers).await;
         // Explicit aux header OR explicit `default_route = "auxiliary"` pin
         // (when not overridden by a header) must not be silently hijacked back
@@ -2240,12 +2872,209 @@ impl GatewayState {
             is_streaming
         );
 
-        match decision {
+        let dispatch = match decision {
             RouteDecision::Ocr => self.route_ocr(&payload, is_streaming, headers).await,
             RouteDecision::Auxiliary => self.route_auxiliary(&payload, is_streaming, headers).await,
             RouteDecision::Inference => self.route_inference(&payload, is_streaming, headers).await,
             RouteDecision::Auto => self.route_auto(payload, is_streaming, tier, headers).await,
+        };
+        let (mut resp_headers, resp_body) = dispatch?;
+        if fast_passthrough {
+            return Ok((resp_headers, resp_body));
         }
+
+        let mut sec_headers =
+            crate::governance::SecurityResponseHeaders::from_policy(&resolved, request_id.clone());
+        if resolved.effective_cloak {
+            sec_headers.cloaked_entities = cloaked_count as u32;
+        }
+        sec_headers.zdr_active = resolved.zdr_required || gov_settings.zdr_enabled;
+        if sec_headers.residency_region.is_none() {
+            sec_headers.residency_region = gov_settings.declared_region.clone();
+        }
+        let guardrail_name = resolved.guardrail.as_ref().map(|g| g.name.clone());
+        let observe_mode = resolved.observe_mode;
+
+        if is_streaming {
+            sec_headers.apply_to_headers(&mut resp_headers);
+            let wrapped = guard_and_restore_sse_stream(
+                resp_body,
+                cloak_ctx,
+                policy_cfg,
+                output_guard_active,
+                observe_mode,
+            );
+            return Ok((resp_headers, wrapped));
+        }
+
+        // ---- Output stage (non-streaming) ----
+        let bytes = resp_body
+            .collect()
+            .await
+            .map(|c| c.to_bytes())
+            .map_err(|e| {
+                ProxyError::new(
+                    502u16,
+                    "cascade-governance",
+                    format!("failed to read upstream body: {e}"),
+                )
+            })?;
+        let mut restored: usize = 0;
+        let mut out_bytes = bytes.to_vec();
+        if let Ok(mut json_val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if output_guard_active {
+                let eval_ctx = self.build_guard_eval_context().await;
+                let allowlist = &crate::pii::DEFAULT_ALLOWLIST;
+                // Collect targets: (kind, tool_index, text)
+                let mut targets: Vec<(String, usize, String)> = Vec::new();
+                if let Some(choice) = json_val
+                    .get("choices")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                {
+                    if let Some(msg) = choice.get("message") {
+                        match msg.get("content") {
+                            Some(serde_json::Value::String(s)) => {
+                                targets.push(("content".to_string(), 0, s.clone()));
+                            }
+                            Some(serde_json::Value::Array(parts)) => {
+                                let joined: Vec<String> = parts
+                                    .iter()
+                                    .filter_map(|p| {
+                                        p.get("text").and_then(|t| t.as_str()).map(str::to_string)
+                                    })
+                                    .collect();
+                                if !joined.is_empty() {
+                                    targets.push(("content".to_string(), 0, joined.join("\n")));
+                                }
+                            }
+                            _ => {}
+                        }
+                        if let Some(calls) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                            for (i, call) in calls.iter().enumerate() {
+                                if let Some(args) = call
+                                    .get("function")
+                                    .and_then(|f| f.get("arguments"))
+                                    .and_then(|a| a.as_str())
+                                {
+                                    if !args.is_empty() {
+                                        targets.push((
+                                            "tool_arguments".to_string(),
+                                            i,
+                                            args.to_string(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for (kind, idx, text) in &targets {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let decision = crate::guardrails::evaluate_output_text(
+                        &policy_cfg,
+                        text,
+                        allowlist,
+                        observe_mode,
+                        &eval_ctx,
+                    )
+                    .await;
+                    self.metrics
+                        .record_guardrail_decision(match decision.action {
+                            crate::guardrails::RuleAction::Block => "block",
+                            crate::guardrails::RuleAction::Mask => "mask",
+                            crate::guardrails::RuleAction::Flag => "flag",
+                        });
+                    for m in &decision.matches {
+                        if m.rule_type == "pii" {
+                            if let Some(entity_type) = &m.entity_type {
+                                self.metrics.record_pii_detection(entity_type);
+                            }
+                        } else if m.rule_type == "secret" {
+                            self.metrics.record_pii_detection("SECRET");
+                        }
+                    }
+                    if let Some(policy_row) = &resolved.guardrail {
+                        let db = self.db.clone();
+                        let pid = policy_row.id.clone();
+                        let log_raw = policy_row.log_raw_content;
+                        let rid = request_id.clone();
+                        let matches = decision.matches.clone();
+                        tokio::spawn(async move {
+                            crate::guardrails::record_matches_to_db(
+                                &db,
+                                log_raw,
+                                Some(&rid),
+                                Some(&pid),
+                                &matches,
+                            )
+                            .await;
+                        });
+                    }
+                    if decision.blocked {
+                        let guard_meta = serde_json::json!({
+                            "guardrail": guardrail_name,
+                            "rule_id": decision.triggered_rule_id,
+                            "categories": decision.triggered_categories,
+                            "stage": "output",
+                        });
+                        return Err(crate::types::ProxyError::governance(
+                            400,
+                            "guardrail_blocked",
+                            decision
+                                .block_reason
+                                .clone()
+                                .unwrap_or_else(|| "blocked by output guardrail".to_string()),
+                            Some(guard_meta),
+                        ));
+                    }
+                    if let Some(masked) = &decision.masked_text {
+                        if let Some(choice) = json_val
+                            .get_mut("choices")
+                            .and_then(|v| v.as_array_mut())
+                            .and_then(|a| a.first_mut())
+                        {
+                            if let Some(msg) = choice.get_mut("message") {
+                                if kind == "content" {
+                                    if let Some(c) = msg.get_mut("content") {
+                                        if c.is_string() {
+                                            *c = serde_json::Value::String(masked.clone());
+                                        }
+                                    }
+                                } else if let Some(calls) =
+                                    msg.get_mut("tool_calls").and_then(|v| v.as_array_mut())
+                                {
+                                    if let Some(call) = calls.get_mut(*idx) {
+                                        if let Some(args) = call
+                                            .get_mut("function")
+                                            .and_then(|f| f.get_mut("arguments"))
+                                        {
+                                            *args = serde_json::Value::String(masked.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ctx) = &cloak_ctx {
+                restored = ctx.restore_json_value(&mut json_val);
+            }
+            out_bytes = serde_json::to_vec(&json_val).unwrap_or_else(|_| bytes.to_vec());
+        }
+        if restored > 0 || cloak_ctx.is_some() {
+            sec_headers.restored_entities = Some(restored as u32);
+        }
+        sec_headers.apply_to_headers(&mut resp_headers);
+        if restored > 0 {
+            if let Ok(v) = HeaderValue::from_str(&restored.to_string()) {
+                resp_headers.insert("x-cascade-restored", v);
+            }
+        }
+        Ok((resp_headers, Body::from(out_bytes)))
     }
 
     #[allow(dead_code)]
@@ -2322,13 +3151,20 @@ impl GatewayState {
         };
 
         if self.circuit_breaker.is_open(url).await {
-            warn!("Circuit breaker OPEN for {}, refusing {}", url, backend_name);
+            warn!(
+                "Circuit breaker OPEN for {}, refusing {}",
+                url, backend_name
+            );
             self.metrics.record_fallback("backend_unavailable");
             return Err(ProxyError::unreachable(
                 StatusCode::SERVICE_UNAVAILABLE,
                 backend_name,
-                format!("{} circuit breaker open (too many recent failures)", backend_name),
-            ).with_service_action(action));
+                format!(
+                    "{} circuit breaker open (too many recent failures)",
+                    backend_name
+                ),
+            )
+            .with_service_action(action));
         }
 
         let effective_metric = metric_override.unwrap_or(metric_name);
@@ -2367,6 +3203,10 @@ impl GatewayState {
                 Ok(parts)
             }
             Err(e) => {
+                if e.skip_retry || e.code.is_some() {
+                    self.metrics.record_request(effective_metric);
+                    return Err(e);
+                }
                 // Only transport failures and 5xx indicate a sick backend; a
                 // 4xx is a client error and must not open the breaker.
                 if e.unreachable || e.status >= 500 {
@@ -2378,7 +3218,8 @@ impl GatewayState {
                         StatusCode::SERVICE_UNAVAILABLE,
                         backend_name,
                         format!("{} server unavailable: {}", backend_name, e.context),
-                    ).with_service_action(action))
+                    )
+                    .with_service_action(action))
                 } else {
                     Err(ProxyError::new(
                         e.status,
@@ -2441,6 +3282,7 @@ impl GatewayState {
                 .await
             {
                 Ok(res) => return Ok(res),
+                Err(e) if e.skip_retry => return Err(e),
                 Err(e) if e.unreachable || e.status >= 500 => {
                     warn!(
                         "FAILOVER: role={} node={} failed ({}), trying next peer",
@@ -2507,12 +3349,23 @@ impl GatewayState {
 
     /// Resolve the effective upstream for a role, skipping circuit-open nodes.
     /// Returns (url, bearer, node_id).
-    async fn resolve_upstream(&self, role: &str, default_url: &str) -> (String, Option<String>, Option<String>) {
+    async fn resolve_upstream(
+        &self,
+        role: &str,
+        default_url: &str,
+    ) -> (String, Option<String>, Option<String>) {
         let candidates = self.registry.read().await.pick_candidates(role);
         for node in candidates {
             if !self.circuit_breaker.is_open(&node.endpoint_url).await {
-                info!("UPSTREAM_NODE: {} -> {} ({})", role, node.endpoint_url, node.id);
-                return (node.endpoint_url.clone(), node.bearer_token.clone(), Some(node.id));
+                info!(
+                    "UPSTREAM_NODE: {} -> {} ({})",
+                    role, node.endpoint_url, node.id
+                );
+                return (
+                    node.endpoint_url.clone(),
+                    node.bearer_token.clone(),
+                    Some(node.id),
+                );
             }
         }
 
@@ -2534,13 +3387,20 @@ impl GatewayState {
                             "UPSTREAM_FALLBACK: auxiliary -> main {} ({})",
                             node.endpoint_url, node.id
                         );
-                        return (node.endpoint_url.clone(), node.bearer_token.clone(), Some(node.id));
+                        return (
+                            node.endpoint_url.clone(),
+                            node.bearer_token.clone(),
+                            Some(node.id),
+                        );
                     }
                 }
                 let static_main = self.config.large_text_url.trim();
                 let standalone_empty = self.config.standalone && static_main.is_empty();
                 if !static_main.is_empty() && !standalone_empty {
-                    info!("UPSTREAM_FALLBACK: auxiliary -> static main {}", static_main);
+                    info!(
+                        "UPSTREAM_FALLBACK: auxiliary -> static main {}",
+                        static_main
+                    );
                     return (
                         self.config.large_text_url.clone(),
                         self.config.llama_api_key.clone(),
@@ -2550,12 +3410,19 @@ impl GatewayState {
             }
         }
 
-        (default_url.to_string(), self.config.llama_api_key.clone(), None)
+        (
+            default_url.to_string(),
+            self.config.llama_api_key.clone(),
+            None,
+        )
     }
 
     /// Bearer, node id, role, and health/active status for an endpoint URL
     /// (used by the session-affinity path).
-    async fn resolve_target(&self, url: &str) -> (Option<String>, Option<String>, Option<String>, bool) {
+    async fn resolve_target(
+        &self,
+        url: &str,
+    ) -> (Option<String>, Option<String>, Option<String>, bool) {
         {
             let registry = self.registry.read().await;
             for node in registry.nodes() {
@@ -2570,10 +3437,20 @@ impl GatewayState {
             }
         }
         if url == self.config.large_text_url || url == self.config.large_mllm_url {
-            return (self.config.llama_api_key.clone(), None, Some("main".to_string()), true);
+            return (
+                self.config.llama_api_key.clone(),
+                None,
+                Some("main".to_string()),
+                true,
+            );
         }
         if url == self.config.small_mllm_url {
-            return (self.config.llama_api_key.clone(), None, Some("auxiliary".to_string()), true);
+            return (
+                self.config.llama_api_key.clone(),
+                None,
+                Some("auxiliary".to_string()),
+                true,
+            );
         }
         (None, None, None, false)
     }
@@ -2591,9 +3468,18 @@ impl GatewayState {
 
     /// Hosted APIs (Pollinations etc.) don't know client model ids — when the
     /// target node declares a `model`, force it onto the outgoing payload.
-    async fn apply_node_model(&self, payload: &mut ChatCompletionRequest, node_id: &Option<String>) {
+    async fn apply_node_model(
+        &self,
+        payload: &mut ChatCompletionRequest,
+        node_id: &Option<String>,
+    ) {
         let Some(id) = node_id else { return };
-        let model = self.registry.read().await.get(id).and_then(|n| n.model.clone());
+        let model = self
+            .registry
+            .read()
+            .await
+            .get(id)
+            .and_then(|n| n.model.clone());
         if let Some(m) = model {
             if !m.is_empty() && payload.model != m {
                 info!("NODE_MODEL_OVERRIDE: {} -> {}", payload.model, m);
@@ -2613,7 +3499,10 @@ impl GatewayState {
         if main.is_empty() || aux.is_empty() || aux == main || payload.model != main {
             return;
         }
-        info!("AUX_MODEL_RETARGET: {} -> {} (aux route)", payload.model, aux);
+        info!(
+            "AUX_MODEL_RETARGET: {} -> {} (aux route)",
+            payload.model, aux
+        );
         payload.model = aux.to_string();
     }
 
@@ -2654,7 +3543,10 @@ impl GatewayState {
         Self::reorder_image_parts_first(&mut payload);
         // If a remote image slipped in, inline it before forwarding.
         self.inline_all_images(&mut payload).await;
-        info!("ROUTE_B: Auxiliary(compression) ({} messages)", payload.messages.len());
+        info!(
+            "ROUTE_B: Auxiliary(compression) ({} messages)",
+            payload.messages.len()
+        );
         self.proxy_role_with_failover(
             "auxiliary",
             &payload,
@@ -2677,7 +3569,9 @@ impl GatewayState {
         headers: &HeaderMap,
     ) -> Result<(HeaderMap, Body), ProxyError> {
         let mut payload = payload.clone();
-        if (self.has_image(&payload) || self.has_audio(&payload)) && !self.config.large_model_multimodal {
+        if (self.has_image(&payload) || self.has_audio(&payload))
+            && !self.config.large_model_multimodal
+        {
             let wants_tools = payload.tools.is_some() || payload.functions.is_some();
             if wants_tools && self.config.vision_prepass {
                 let is_german = language::detect_language(&payload.messages) == "de";
@@ -2791,7 +3685,10 @@ impl GatewayState {
             "[AUTO_REQ_START] has_image={}, has_tools={}, history_has_tools={}, session={:?}, cached={:?}, tier={}",
             has_image, has_tools, history_has_tools, session_key, cached_route, tier
         );
-        info!("AUTO: complexity={:.2}, threshold={:.2}", complexity_score, rt_threshold);
+        info!(
+            "AUTO: complexity={:.2}, threshold={:.2}",
+            complexity_score, rt_threshold
+        );
 
         let mut injected_payload = language::inject_language_prompt(language, payload);
         injected_payload.metadata = None;
@@ -2843,12 +3740,18 @@ impl GatewayState {
                 && !self.config.large_model_multimodal
                 && role.as_deref() != Some("auxiliary");
             if !alive || cb_open || invalid_vision_target {
-                warn!("SESSION AFFINITY INVALIDATED: target={} alive={} cb_open={}", target, alive, cb_open);
+                warn!(
+                    "SESSION AFFINITY INVALIDATED: target={} alive={} cb_open={}",
+                    target, alive, cb_open
+                );
                 if let Some(ref key) = session_key {
                     self.session_cache.remove(key).await;
                 }
             } else {
-                info!("SESSION AFFINITY ROUTE: target={} (role={:?})", target, role);
+                info!(
+                    "SESSION AFFINITY ROUTE: target={} (role={:?})",
+                    target, role
+                );
                 let backend = if role.as_deref() == Some("auxiliary") {
                     RouteBackend::AuxiliaryServer
                 } else {
@@ -2915,7 +3818,8 @@ impl GatewayState {
             self.resolve_upstream("auxiliary", &static_target).await;
         info!("AUTO SMALL_MODEL_PATH: target_url={}", target_url);
         let mut small_payload = injected_payload.clone();
-        self.apply_node_model(&mut small_payload, &target_node).await;
+        self.apply_node_model(&mut small_payload, &target_node)
+            .await;
         self.retarget_aux_model(&mut small_payload).await;
         if small_payload.max_tokens.is_none()
             && !small_payload.extra.contains_key("max_completion_tokens")
@@ -2947,7 +3851,9 @@ impl GatewayState {
             }
             if result.is_ok() {
                 if let Some(ref key) = session_key {
-                    self.session_cache.insert(key.clone(), target_url.clone()).await;
+                    self.session_cache
+                        .insert(key.clone(), target_url.clone())
+                        .await;
                 }
             }
             return result;
@@ -2990,7 +3896,10 @@ impl GatewayState {
         };
 
         if self.circuit_breaker.is_open(&target_url).await {
-            warn!("AUTO_SMALL: circuit breaker open for {}, rerouting to large", target_url);
+            warn!(
+                "AUTO_SMALL: circuit breaker open for {}, rerouting to large",
+                target_url
+            );
             return reroute_large("backend_unavailable").await;
         }
 
@@ -3018,7 +3927,8 @@ impl GatewayState {
         let sent_at = Instant::now();
         let small_request = if is_anthropic {
             let eff_url = anthropic_endpoint_url(&target_url);
-            let ant_body = crate::anthropic::openai_to_anthropic_request(&small_payload, None, None);
+            let ant_body =
+                crate::anthropic::openai_to_anthropic_request(&small_payload, None, None);
             let mut req = self
                 .http_client
                 .post(&eff_url)
@@ -3029,7 +3939,8 @@ impl GatewayState {
             }
             req
         } else {
-            let mut small_json = serde_json::to_value(&small_payload).unwrap_or_else(|_| serde_json::json!({}));
+            let mut small_json =
+                serde_json::to_value(&small_payload).unwrap_or_else(|_| serde_json::json!({}));
             clamp_max_output_tokens(&mut small_json, self.config.max_output_tokens);
             let mut req = self.http_client.post(&target_url).json(&small_json);
             if let Some(token) = target_bearer.as_deref().filter(|t| !t.trim().is_empty()) {
@@ -3041,7 +3952,10 @@ impl GatewayState {
         let backend_response = match small_request.send().await {
             Ok(r) => r,
             Err(e) => {
-                warn!("AUTO_SMALL: {} unreachable ({}), rerouting to large", target_url, e);
+                warn!(
+                    "AUTO_SMALL: {} unreachable ({}), rerouting to large",
+                    target_url, e
+                );
                 self.circuit_breaker.record_failure(&target_url).await;
                 return reroute_large("primary_failed").await;
             }
@@ -3051,14 +3965,20 @@ impl GatewayState {
         let raw_bytes = match backend_response.bytes().await {
             Ok(b) => b,
             Err(e) => {
-                warn!("AUTO_SMALL: failed reading body from {} ({}), rerouting to large", target_url, e);
+                warn!(
+                    "AUTO_SMALL: failed reading body from {} ({}), rerouting to large",
+                    target_url, e
+                );
                 self.circuit_breaker.record_failure(&target_url).await;
                 return reroute_large("primary_failed").await;
             }
         };
 
         if !status.is_success() {
-            info!("Small model returned HTTP {}, rerouting original request to large model", status);
+            info!(
+                "Small model returned HTTP {}, rerouting original request to large model",
+                status
+            );
             if status.as_u16() >= 500 {
                 self.circuit_breaker.record_failure(&target_url).await;
             }
@@ -3067,15 +3987,21 @@ impl GatewayState {
 
         self.circuit_breaker.record_success(&target_url).await;
         if let Some(ref id) = target_node {
-            self.registry.write().await.record_request_latency(id, header_latency_ms);
+            self.registry
+                .write()
+                .await
+                .record_request_latency(id, header_latency_ms);
         }
 
         let cascade_model_name = self.config.cascade_model_name.clone();
         let body_bytes = if is_anthropic {
             match serde_json::from_slice::<serde_json::Value>(&raw_bytes) {
                 Ok(ant) => {
-                    let oai = crate::anthropic::anthropic_to_openai_response(&ant, &cascade_model_name);
-                    axum::body::Bytes::from(serde_json::to_vec(&oai).unwrap_or_else(|_| raw_bytes.to_vec()))
+                    let oai =
+                        crate::anthropic::anthropic_to_openai_response(&ant, &cascade_model_name);
+                    axum::body::Bytes::from(
+                        serde_json::to_vec(&oai).unwrap_or_else(|_| raw_bytes.to_vec()),
+                    )
                 }
                 Err(_) => raw_bytes,
             }
@@ -3099,7 +4025,10 @@ impl GatewayState {
                 true
             }
             Some(c) => {
-                info!("SMALL MODEL CONFIDENCE: {:.4} < threshold, rerouting to large", c);
+                info!(
+                    "SMALL MODEL CONFIDENCE: {:.4} < threshold, rerouting to large",
+                    c
+                );
                 false
             }
             None => {
@@ -3110,7 +4039,9 @@ impl GatewayState {
 
         if keep_small {
             if let Some(ref key) = session_key {
-                self.session_cache.insert(key.clone(), target_url.clone()).await;
+                self.session_cache
+                    .insert(key.clone(), target_url.clone())
+                    .await;
             }
             // Meter usage, record node latency, and rewrite model id cleanly.
             let usage_base = UsageEvent::from_headers(headers, "chat", "small");
@@ -3121,17 +4052,20 @@ impl GatewayState {
                 sent_at,
                 small_payload.client_wants_stream_usage(),
             );
-            let out_bytes = if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
-                usage.observe_value(&v);
-                if let Some(m) = v.get_mut("model") {
-                    if m.as_str() != Some(cascade_model_name.as_str()) {
-                        *m = serde_json::Value::String(cascade_model_name.clone());
+            let out_bytes =
+                if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+                    usage.observe_value(&v);
+                    if let Some(m) = v.get_mut("model") {
+                        if m.as_str() != Some(cascade_model_name.as_str()) {
+                            *m = serde_json::Value::String(cascade_model_name.clone());
+                        }
                     }
-                }
-                axum::body::Bytes::from(serde_json::to_vec(&v).unwrap_or_else(|_| body_bytes.to_vec()))
-            } else {
-                body_bytes
-            };
+                    axum::body::Bytes::from(
+                        serde_json::to_vec(&v).unwrap_or_else(|_| body_bytes.to_vec()),
+                    )
+                } else {
+                    body_bytes
+                };
 
             let mut hdrs = HeaderMap::new();
             hdrs.insert("content-type", HeaderValue::from_static("application/json"));
@@ -3237,9 +4171,15 @@ impl GatewayState {
         let mut backends = self.extraction_backends.write().await;
         if let Some(existing) = backends.iter_mut().find(|b| b.id == entry.id) {
             *existing = entry.clone();
-            info!("EXTRACT_REGISTER: updated backend '{}' (priority {})", entry.id, entry.priority);
+            info!(
+                "EXTRACT_REGISTER: updated backend '{}' (priority {})",
+                entry.id, entry.priority
+            );
         } else {
-            info!("EXTRACT_REGISTER: added backend '{}' (priority {})", entry.id, entry.priority);
+            info!(
+                "EXTRACT_REGISTER: added backend '{}' (priority {})",
+                entry.id, entry.priority
+            );
             backends.push(entry);
         }
     }
@@ -3350,16 +4290,13 @@ impl GatewayState {
             if let Some(model) = cand.model.as_deref().filter(|m| !m.is_empty()) {
                 clean.model = model.to_string();
             }
-            let mut body_json = prepare_openai_upstream_body(
-                &clean,
-                top_p,
-                top_k,
-                self.config.max_output_tokens,
-            );
+            let mut body_json =
+                prepare_openai_upstream_body(&clean, top_p, top_k, self.config.max_output_tokens);
             let send_extract = |json_body: &serde_json::Value| {
                 let mut req_builder = self.http_client.post(&cand.url).json(json_body);
                 if let Some(api_key) = cand.api_key.as_deref().filter(|k| !k.is_empty()) {
-                    req_builder = req_builder.header("Authorization", format!("Bearer {}", api_key));
+                    req_builder =
+                        req_builder.header("Authorization", format!("Bearer {}", api_key));
                 }
                 req_builder.send()
             };
@@ -3454,7 +4391,10 @@ impl GatewayState {
 
             let mut headers = HeaderMap::new();
             if is_streaming {
-                headers.insert("content-type", HeaderValue::from_static("text/event-stream"));
+                headers.insert(
+                    "content-type",
+                    HeaderValue::from_static("text/event-stream"),
+                );
                 headers.insert("cache-control", HeaderValue::from_static("no-cache"));
                 headers.insert("connection", HeaderValue::from_static("keep-alive"));
             } else {
@@ -3518,9 +4458,13 @@ impl GatewayState {
                         match st.inner.next().await {
                             Some(Ok(chunk)) => {
                                 st.pending.extend_from_slice(&chunk);
-                                let out = flush_extract_frames(&mut st.pending, &mut st.usage, false);
+                                let out =
+                                    flush_extract_frames(&mut st.pending, &mut st.usage, false);
                                 if !out.is_empty() {
-                                    return Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(out)), st));
+                                    return Some((
+                                        Ok::<_, std::io::Error>(axum::body::Bytes::from(out)),
+                                        st,
+                                    ));
                                 }
                             }
                             Some(Err(e)) => {
@@ -3529,9 +4473,13 @@ impl GatewayState {
                             }
                             None => {
                                 st.done = true;
-                                let out = flush_extract_frames(&mut st.pending, &mut st.usage, true);
+                                let out =
+                                    flush_extract_frames(&mut st.pending, &mut st.usage, true);
                                 if !out.is_empty() {
-                                    return Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(out)), st));
+                                    return Some((
+                                        Ok::<_, std::io::Error>(axum::body::Bytes::from(out)),
+                                        st,
+                                    ));
                                 }
                                 return None;
                             }
@@ -3541,16 +4489,13 @@ impl GatewayState {
                 return Ok((headers, Body::from_stream(stream)));
             }
 
-            let body_bytes = backend_response
-                .bytes()
-                .await
-                .map_err(|_| {
-                    ProxyError::unreachable(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        &cand.id,
-                        "failed to read extraction response",
-                    )
-                })?;
+            let body_bytes = backend_response.bytes().await.map_err(|_| {
+                ProxyError::unreachable(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &cand.id,
+                    "failed to read extraction response",
+                )
+            })?;
 
             let mut usage = ChatUsageTracker::new(
                 self.usage.clone(),
@@ -3631,17 +4576,27 @@ impl GatewayState {
         let status = backend_response.status();
         if !status.is_success() {
             if status.as_u16() >= 500 {
-                self.circuit_breaker.record_failure(&node.endpoint_url).await;
+                self.circuit_breaker
+                    .record_failure(&node.endpoint_url)
+                    .await;
             }
             let err_body = backend_response.text().await.unwrap_or_default();
             return Err(ProxyError::new(
-                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY).as_u16(),
+                StatusCode::from_u16(status.as_u16())
+                    .unwrap_or(StatusCode::BAD_GATEWAY)
+                    .as_u16(),
                 "rag_worker",
-                format!("rag_worker returned HTTP {}: {}", status, err_body.chars().take(300).collect::<String>()),
+                format!(
+                    "rag_worker returned HTTP {}: {}",
+                    status,
+                    err_body.chars().take(300).collect::<String>()
+                ),
             ));
         }
 
-        self.circuit_breaker.record_success(&node.endpoint_url).await;
+        self.circuit_breaker
+            .record_success(&node.endpoint_url)
+            .await;
         self.registry
             .write()
             .await
@@ -3670,7 +4625,6 @@ impl GatewayState {
             .map(|item| item.map_err(std::io::Error::other));
         Ok((headers, Body::from_stream(stream), node.id))
     }
-
 }
 
 /// Normalize a single SSE chunk forwarded to the client:
@@ -3711,7 +4665,10 @@ fn normalize_event_json(raw: &str, model_name: &str) -> Option<String> {
         .and_then(|c| c.get_mut(0))
         .and_then(|c| c.get_mut("delta"))
     else {
-        return Some(format!("data: {}", serde_json::to_string(&event).unwrap_or_default()));
+        return Some(format!(
+            "data: {}",
+            serde_json::to_string(&event).unwrap_or_default()
+        ));
     };
 
     // Keep the NORMALIZE trace log minimal: log shapes, never reasoning
@@ -3734,7 +4691,10 @@ fn normalize_event_json(raw: &str, model_name: &str) -> Option<String> {
     }
 
     if delta.get("tool_calls").is_some() || delta.get("function_call").is_some() {
-        return Some(format!("data: {}", serde_json::to_string(&event).unwrap_or_default()));
+        return Some(format!(
+            "data: {}",
+            serde_json::to_string(&event).unwrap_or_default()
+        ));
     }
     // Reasoning/thinking is deliberately NOT merged into `content`.  The small
     // and large backends surface chain-of-thought via `reasoning_content`
@@ -3742,7 +4702,10 @@ fn normalize_event_json(raw: &str, model_name: &str) -> Option<String> {
     // render only `content` and optionally expose reasoning separately
     // (show_reasoning).  Merging here leaks the whole CoT into the visible
     // answer (regression 2026-09-10: Hermes "Opencode ssh" session).
-    Some(format!("data: {}", serde_json::to_string(&event).unwrap_or_default()))
+    Some(format!(
+        "data: {}",
+        serde_json::to_string(&event).unwrap_or_default()
+    ))
 }
 
 /// Usage event skeleton for a non-chat call proxied by a handler (embeddings,
@@ -3931,7 +4894,10 @@ mod normalize_tests {
     fn rewrites_model_and_preserves_reasoning_content() {
         let chunk = r#"data: {"choices":[{"finish_reason":null,"index":0,"delta":{"reasoning_content":"\nThe"}}],"created":1788978989,"id":"chatcmpl-x","model":"/models/gguf.backend.gguf","object":"chat.completion.chunk"}"#;
         let out = normalize_event_json(chunk, "cascade-hybrid-v1").unwrap();
-        assert!(out.contains("\"model\":\"cascade-hybrid-v1\""), "model rewritten: {out}");
+        assert!(
+            out.contains("\"model\":\"cascade-hybrid-v1\""),
+            "model rewritten: {out}"
+        );
         assert!(
             out.contains("reasoning_content"),
             "reasoning must stay separate (NOT merged into content): {out}"
@@ -4028,8 +4994,10 @@ mod vision_refusal_tests {
             "Ich kann das Bild nicht beschreiben, da mir kein Bild zur Verfügung gestellt wurde."
         ));
         assert!(GatewayState::is_vision_refusal("Kein Bild."));
-        assert!(GatewayState::is_vision_refusal("I cannot describe the image."));
-        assert!(GatewayState::is_vision_refusal("Kein Bild", ));
+        assert!(GatewayState::is_vision_refusal(
+            "I cannot describe the image."
+        ));
+        assert!(GatewayState::is_vision_refusal("Kein Bild",));
     }
 
     #[test]
@@ -4130,8 +5098,14 @@ mod extraction_routing_tests {
 
     #[test]
     fn strategy_parses_aliases() {
-        assert_eq!(ExtractionStrategy::parse("round_robin"), Some(ExtractionStrategy::RoundRobin));
-        assert_eq!(ExtractionStrategy::parse("priority"), Some(ExtractionStrategy::Priority));
+        assert_eq!(
+            ExtractionStrategy::parse("round_robin"),
+            Some(ExtractionStrategy::RoundRobin)
+        );
+        assert_eq!(
+            ExtractionStrategy::parse("priority"),
+            Some(ExtractionStrategy::Priority)
+        );
         assert_eq!(ExtractionStrategy::parse("bogus"), None);
         assert_eq!(ExtractionStrategy::default(), ExtractionStrategy::Priority);
     }
@@ -4139,24 +5113,36 @@ mod extraction_routing_tests {
     #[tokio::test]
     async fn priority_mode_always_prefers_lower_priority() {
         let state = state_with(ExtractionStrategy::Priority);
-        state.register_extraction_backend(backend("gpu", 10, 1)).await;
-        state.register_extraction_backend(backend("local", 99, 1)).await;
+        state
+            .register_extraction_backend(backend("gpu", 10, 1))
+            .await;
+        state
+            .register_extraction_backend(backend("local", 99, 1))
+            .await;
         assert_eq!(picks(&state, 4).await, vec!["gpu", "gpu", "gpu", "gpu"]);
     }
 
     #[tokio::test]
     async fn round_robin_alternates_local_and_gpu() {
         let state = state_with(ExtractionStrategy::RoundRobin);
-        state.register_extraction_backend(backend("gpu", 10, 1)).await;
-        state.register_extraction_backend(backend("local", 99, 1)).await;
+        state
+            .register_extraction_backend(backend("gpu", 10, 1))
+            .await;
+        state
+            .register_extraction_backend(backend("local", 99, 1))
+            .await;
         assert_eq!(picks(&state, 4).await, vec!["gpu", "local", "gpu", "local"]);
     }
 
     #[tokio::test]
     async fn round_robin_honours_weight() {
         let state = state_with(ExtractionStrategy::RoundRobin);
-        state.register_extraction_backend(backend("gpu", 10, 2)).await;
-        state.register_extraction_backend(backend("local", 99, 1)).await;
+        state
+            .register_extraction_backend(backend("gpu", 10, 2))
+            .await;
+        state
+            .register_extraction_backend(backend("local", 99, 1))
+            .await;
         let got = picks(&state, 6).await;
         assert_eq!(got.iter().filter(|p| *p == "gpu").count(), 4);
         assert_eq!(got.iter().filter(|p| *p == "local").count(), 2);
@@ -4165,7 +5151,9 @@ mod extraction_routing_tests {
     #[tokio::test]
     async fn round_robin_skips_unhealthy_backend() {
         let state = state_with(ExtractionStrategy::RoundRobin);
-        state.register_extraction_backend(backend("gpu", 10, 1)).await;
+        state
+            .register_extraction_backend(backend("gpu", 10, 1))
+            .await;
         let mut local = backend("local", 99, 1);
         local.healthy = false;
         state.register_extraction_backend(local).await;
@@ -4195,7 +5183,10 @@ mod usage_stream_tests {
 
     fn tracker(
         wants: bool,
-    ) -> (ChatUsageTracker, tokio::sync::mpsc::UnboundedReceiver<UsageEvent>) {
+    ) -> (
+        ChatUsageTracker,
+        tokio::sync::mpsc::UnboundedReceiver<UsageEvent>,
+    ) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let t = ChatUsageTracker::new(
             UsageRecorder::with_sender(tx),
@@ -4222,7 +5213,9 @@ mod usage_stream_tests {
     #[test]
     fn usage_only_frame_is_passed_through_for_client_that_opted_in() {
         let (mut t, _rx) = tracker(true);
-        let kept = t.observe_frame(USAGE_ONLY).expect("opted-in client keeps usage frame");
+        let kept = t
+            .observe_frame(USAGE_ONLY)
+            .expect("opted-in client keeps usage frame");
         assert_eq!(kept, USAGE_ONLY);
         let normalized = normalize_event_json(&kept, "cascade-hybrid-v1").unwrap();
         assert!(normalized.contains("\"model\":\"cascade-hybrid-v1\""));
@@ -4235,7 +5228,10 @@ mod usage_stream_tests {
         let frame = r#"data: {"model":"m","choices":[{"index":0,"delta":{"content":"end"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#;
         let (mut t, _rx) = tracker(false);
         let kept = t.observe_frame(frame).expect("content frame must survive");
-        assert!(!kept.contains("usage"), "usage removed for old clients: {kept}");
+        assert!(
+            !kept.contains("usage"),
+            "usage removed for old clients: {kept}"
+        );
         assert!(kept.contains("\"content\":\"end\""));
         assert_eq!(t.usage_completion, Some(1));
     }
@@ -4250,9 +5246,18 @@ mod usage_stream_tests {
     #[test]
     fn malformed_and_done_frames_pass_through_unchanged() {
         let (mut t, _rx) = tracker(false);
-        assert_eq!(t.observe_frame("data: not json at all").as_deref(), Some("data: not json at all"));
-        assert_eq!(t.observe_frame(": keepalive").as_deref(), Some(": keepalive"));
-        assert_eq!(t.observe_frame("data: [DONE]").as_deref(), Some("data: [DONE]"));
+        assert_eq!(
+            t.observe_frame("data: not json at all").as_deref(),
+            Some("data: not json at all")
+        );
+        assert_eq!(
+            t.observe_frame(": keepalive").as_deref(),
+            Some(": keepalive")
+        );
+        assert_eq!(
+            t.observe_frame("data: [DONE]").as_deref(),
+            Some("data: [DONE]")
+        );
     }
 
     #[test]
@@ -4277,7 +5282,9 @@ mod usage_stream_tests {
         let mut t = t;
         // "abcdefgh" = 8 prompt chars -> 2 tokens; "Hi" + "there" = 7 chars -> 1 token.
         t.observe_frame(CONTENT);
-        t.observe_frame(r#"data: {"model":"m","choices":[{"index":0,"delta":{"content":"there"}}]}"#);
+        t.observe_frame(
+            r#"data: {"model":"m","choices":[{"index":0,"delta":{"content":"there"}}]}"#,
+        );
         drop(t);
         let ev = rx.try_recv().unwrap();
         assert!(ev.estimated);
@@ -4297,7 +5304,10 @@ mod usage_stream_tests {
         }));
         drop(t);
         let ev = rx.try_recv().unwrap();
-        assert_eq!((ev.prompt_tokens, ev.completion_tokens, ev.estimated), (7, 2, false));
+        assert_eq!(
+            (ev.prompt_tokens, ev.completion_tokens, ev.estimated),
+            (7, 2, false)
+        );
     }
 
     #[test]
@@ -4317,7 +5327,7 @@ mod extraction_usage_tests {
     use super::*;
     use crate::cascade_features::MetricsRegistry;
     use crate::db::Db;
-    use crate::types::{ExtractionBackendType, ExtractionBackendEntry};
+    use crate::types::{ExtractionBackendEntry, ExtractionBackendType};
     use crate::usage::{UsageEvent, UsageRecorder};
     use axum::http::HeaderValue;
     use axum::response::IntoResponse;
@@ -4359,7 +5369,12 @@ data: [DONE]\n\n";
         format!("http://{addr}")
     }
 
-    async fn state_with_backend(url: String) -> (GatewayState, tokio::sync::mpsc::UnboundedReceiver<UsageEvent>) {
+    async fn state_with_backend(
+        url: String,
+    ) -> (
+        GatewayState,
+        tokio::sync::mpsc::UnboundedReceiver<UsageEvent>,
+    ) {
         let mut cfg = AppConfig::from_env();
         cfg.extraction_strategy = ExtractionStrategy::Priority;
         let mut state = GatewayState::new(
@@ -4392,7 +5407,10 @@ data: [DONE]\n\n";
         let mut h = HeaderMap::new();
         h.insert("x-billing-user-id", HeaderValue::from_static("user-42"));
         h.insert("x-billing-tenant", HeaderValue::from_static("tenant-a"));
-        h.insert("x-billing-source", HeaderValue::from_static("knowledge-engine"));
+        h.insert(
+            "x-billing-source",
+            HeaderValue::from_static("knowledge-engine"),
+        );
         h
     }
 
@@ -4432,7 +5450,11 @@ data: [DONE]\n\n";
         let ev = rx.recv().await.expect("one usage event");
         assert_attribution(&ev);
         assert!(rx.try_recv().is_err(), "exactly one event");
-        assert_eq!(seen.lock().unwrap().as_slice(), &[None], "no stream_options on non-stream");
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[None],
+            "no stream_options on non-stream"
+        );
     }
 
     #[tokio::test]
@@ -4450,7 +5472,10 @@ data: [DONE]\n\n";
         // Client did not opt in: the usage-only chunk is stripped, content and DONE kept.
         assert!(out.contains("\"content\":\"Hi\""), "{out}");
         assert!(out.contains("[DONE]"), "{out}");
-        assert!(!out.contains("prompt_tokens"), "usage chunk must be stripped: {out}");
+        assert!(
+            !out.contains("prompt_tokens"),
+            "usage chunk must be stripped: {out}"
+        );
 
         let ev = rx.recv().await.expect("one usage event");
         assert_attribution(&ev);
@@ -4504,7 +5529,10 @@ mod explicit_aux_header_tests {
         let state = state_with_default_route(Some("inference"));
         let payload = payload_with_image_and_tools();
         let mut headers = HeaderMap::new();
-        headers.insert("x-cascade-route", HeaderValue::from_static("auxiliary-server"));
+        headers.insert(
+            "x-cascade-route",
+            HeaderValue::from_static("auxiliary-server"),
+        );
         let decision = state.inspect_route(&payload, &headers).await;
         assert_eq!(decision, RouteDecision::Auxiliary);
     }
@@ -4550,11 +5578,15 @@ mod aux_image_ordering_tests {
         assert_eq!(parts.len(), 5);
         // images first, relative order preserved
         match &parts[0] {
-            MessageContentPart::ImageUrl { image_url } => assert_eq!(image_url.url, "data:image/png;base64,IMG1"),
+            MessageContentPart::ImageUrl { image_url } => {
+                assert_eq!(image_url.url, "data:image/png;base64,IMG1")
+            }
             _ => panic!("expected image first"),
         }
         match &parts[1] {
-            MessageContentPart::ImageUrl { image_url } => assert_eq!(image_url.url, "data:image/png;base64,IMG2"),
+            MessageContentPart::ImageUrl { image_url } => {
+                assert_eq!(image_url.url, "data:image/png;base64,IMG2")
+            }
             _ => panic!("expected image second"),
         }
         match &parts[2] {
@@ -4589,7 +5621,10 @@ mod aux_image_ordering_tests {
         GatewayState::reorder_image_parts_first(&mut payload);
 
         // system message stays text
-        assert!(matches!(&payload.messages[0].content, Some(MessageContent::Text(_))));
+        assert!(matches!(
+            &payload.messages[0].content,
+            Some(MessageContent::Text(_))
+        ));
         let parts = match &payload.messages[1].content {
             Some(MessageContent::Parts(p)) => p,
             _ => panic!("expected parts"),
@@ -4834,12 +5869,13 @@ mod p0_p1_remediation_tests {
     async fn main_stream_never_strips_cascade_fallback_and_handles_crlf_eof() {
         let state = test_state();
         let sse = "data: {\"id\":\"1\",\"model\":\"raw\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"literal <CASCADE_FALLBACK> text\"},\"logprobs\":{\"content\":[{\"token\":\"a\",\"logprob\":-5.0},{\"token\":\"b\",\"logprob\":-5.0},{\"token\":\"c\",\"logprob\":-5.0}]}}]}\r\n\r\ndata: {\"id\":\"1\",\"model\":\"raw\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\ndata: [DONE]";
-        let app = Router::new().route(
-            "/v1/chat/completions",
-            post(move || async move {
-                ([("content-type", "text/event-stream")], sse).into_response()
-            }),
-        );
+        let app =
+            Router::new().route(
+                "/v1/chat/completions",
+                post(move || async move {
+                    ([("content-type", "text/event-stream")], sse).into_response()
+                }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -4862,9 +5898,18 @@ mod p0_p1_remediation_tests {
             .unwrap();
         let bytes = body.collect().await.unwrap().to_bytes();
         let text = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(text.contains("<CASCADE_FALLBACK>"), "main must not strip literal tag: {text}");
-        assert!(text.contains("\"finish_reason\":\"stop\""), "adjacent frame must survive: {text}");
-        assert!(text.contains("data: [DONE]"), "EOF [DONE] must flush: {text}");
+        assert!(
+            text.contains("<CASCADE_FALLBACK>"),
+            "main must not strip literal tag: {text}"
+        );
+        assert!(
+            text.contains("\"finish_reason\":\"stop\""),
+            "adjacent frame must survive: {text}"
+        );
+        assert!(
+            text.contains("data: [DONE]"),
+            "EOF [DONE] must flush: {text}"
+        );
     }
 
     #[tokio::test]
@@ -4888,20 +5933,30 @@ mod p0_p1_remediation_tests {
 
         let ant_app = Router::new().route(
             "/v1/messages",
-            post(|headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
-                assert_eq!(headers.get("x-api-key").and_then(|v| v.to_str().ok()), Some("ant-key"));
-                assert_eq!(headers.get("anthropic-version").and_then(|v| v.to_str().ok()), Some("2023-06-01"));
-                assert!(headers.get("authorization").is_none());
-                assert_eq!(body["system"], "sys");
-                Json(json!({
-                    "id": "msg_1",
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "text", "text": "hello from claude"}],
-                    "stop_reason": "end_turn",
-                    "usage": {"input_tokens": 5, "output_tokens": 3}
-                }))
-            }),
+            post(
+                |headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                    assert_eq!(
+                        headers.get("x-api-key").and_then(|v| v.to_str().ok()),
+                        Some("ant-key")
+                    );
+                    assert_eq!(
+                        headers
+                            .get("anthropic-version")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("2023-06-01")
+                    );
+                    assert!(headers.get("authorization").is_none());
+                    assert_eq!(body["system"], "sys");
+                    Json(json!({
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "hello from claude"}],
+                        "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 5, "output_tokens": 3}
+                    }))
+                },
+            ),
         );
         let l_ant = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr_ant = l_ant.local_addr().unwrap();
@@ -5012,23 +6067,40 @@ mod p0_p1_remediation_tests {
         .unwrap();
 
         // 2x 400 errors must NOT trip circuit breaker.
-        assert!(state.route_extraction(req.clone(), false, &HeaderMap::new()).await.is_err());
-        assert!(state.route_extraction(req.clone(), false, &HeaderMap::new()).await.is_err());
+        assert!(state
+            .route_extraction(req.clone(), false, &HeaderMap::new())
+            .await
+            .is_err());
+        assert!(state
+            .route_extraction(req.clone(), false, &HeaderMap::new())
+            .await
+            .is_err());
         assert!(!state.circuit_breaker.is_open(&url).await);
 
         // 2x 500 errors MUST trip circuit breaker using identical base-URL key.
         status_code.store(500, AtomicOrdering::SeqCst);
-        assert!(state.route_extraction(req.clone(), false, &HeaderMap::new()).await.is_err());
-        assert!(state.route_extraction(req.clone(), false, &HeaderMap::new()).await.is_err());
+        assert!(state
+            .route_extraction(req.clone(), false, &HeaderMap::new())
+            .await
+            .is_err());
+        assert!(state
+            .route_extraction(req.clone(), false, &HeaderMap::new())
+            .await
+            .is_err());
         assert!(state.circuit_breaker.is_open(&url).await);
         assert!(state.select_extraction_backend().await.is_none());
 
         // Verify backend.model was forwarded upstream.
-        assert!(seen_models.lock().unwrap().iter().all(|m| m == "cloud-extract-model"));
+        assert!(seen_models
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|m| m == "cloud-extract-model"));
     }
 
     #[tokio::test]
-    async fn route_auto_non_stream_small_meters_usage_retargets_and_falls_back_on_transport_error() {
+    async fn route_auto_non_stream_small_meters_usage_retargets_and_falls_back_on_transport_error()
+    {
         let mut cfg = AppConfig::from_env();
         cfg.main_model_name = "netai-hybrid".into();
         cfg.small_model_name = "netai-aux".into();
@@ -5143,13 +6215,372 @@ mod p0_p1_remediation_tests {
     }
 }
 
+pub async fn build_guard_eval_context(
+    state: &crate::state::GatewayState,
+) -> crate::guardrails::EvalContext {
+    let reg = state.registry.read().await;
+    // Prefer an active "auxiliary" node, then "main".
+    let node = reg.pick("auxiliary").or_else(|| reg.pick("main"));
+    let (endpoint_url, bearer_token) = match node {
+        Some(n) => (n.endpoint_url.clone(), n.bearer_token.clone()),
+        None => {
+            // Fallback: small MLLM URL + llama API key, or large text URL + llama API key.
+            let url = if !state.config.small_mllm_url.is_empty() {
+                &state.config.small_mllm_url
+            } else {
+                &state.config.large_text_url
+            };
+            let token = state.config.llama_api_key.clone();
+            (url.to_string(), token)
+        }
+    };
+    crate::guardrails::EvalContext {
+        judge_url: Some(endpoint_url),
+        judge_bearer: bearer_token,
+        judge_model: None,
+        master_key: Some((*state.governance.master_key).clone()),
+        allow_private_webhooks: false,
+        client: reqwest::Client::default(),
+    }
+}
+
+struct SseGuardState {
+    inner: std::pin::Pin<
+        Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>,
+    >,
+    buffer: Vec<u8>,
+    pending: VecDeque<Result<axum::body::Bytes, axum::Error>>,
+    cloak_ctx: Option<crate::cloaking::CloakContext>,
+    content_restorer: Option<crate::cloaking::StreamCloakRestorer>,
+    reasoning_restorer: Option<crate::cloaking::StreamCloakRestorer>,
+    args_restorers: HashMap<usize, crate::cloaking::StreamCloakRestorer>,
+    policy_cfg: crate::guardrails::GuardrailPolicyConfig,
+    output_active: bool,
+    observe: bool,
+    output_accum: String,
+    blocked: bool,
+    done_sent: bool,
+    input_eof: bool,
+    last_template: Option<serde_json::Value>,
+}
+
+fn sse_bytes(text: String) -> Result<axum::body::Bytes, axum::Error> {
+    Ok(axum::body::Bytes::from(text))
+}
+
+fn sse_flush_frames(st: &mut SseGuardState) -> Vec<Result<axum::body::Bytes, axum::Error>> {
+    let mut out = Vec::new();
+    let template = st.last_template.clone();
+    let make_frame = |delta: serde_json::Value, template: &Option<serde_json::Value>| {
+        let mut frame = template.clone().unwrap_or_else(
+            || serde_json::json!({"choices": [{"index": 0, "delta": {}, "finish_reason": null}]}),
+        );
+        if let Some(choice) = frame
+            .get_mut("choices")
+            .and_then(|v| v.as_array_mut())
+            .and_then(|a| a.first_mut())
+        {
+            if let Some(obj) = choice.as_object_mut() {
+                obj.insert("delta".to_string(), delta);
+                obj.insert("finish_reason".to_string(), serde_json::Value::Null);
+            }
+        }
+        sse_bytes(format!("data: {frame}\n\n"))
+    };
+    let content_flush = st
+        .content_restorer
+        .as_mut()
+        .map(|r| r.flush())
+        .unwrap_or_default();
+    if !content_flush.is_empty() {
+        out.push(make_frame(
+            serde_json::json!({"role": "assistant", "content": content_flush}),
+            &template,
+        ));
+    }
+    let reasoning_flush = st
+        .reasoning_restorer
+        .as_mut()
+        .map(|r| r.flush())
+        .unwrap_or_default();
+    if !reasoning_flush.is_empty() {
+        out.push(make_frame(
+            serde_json::json!({"role": "assistant", "reasoning_content": reasoning_flush}),
+            &template,
+        ));
+    }
+    let mut arg_keys: Vec<usize> = st.args_restorers.keys().cloned().collect();
+    arg_keys.sort_unstable();
+    for idx in arg_keys {
+        let flushed = st
+            .args_restorers
+            .get_mut(&idx)
+            .map(|r| r.flush())
+            .unwrap_or_default();
+        if !flushed.is_empty() {
+            out.push(make_frame(
+                serde_json::json!({"role": "assistant", "tool_calls": [{"index": idx, "type": "function", "function": {"arguments": flushed}}]}),
+                &template,
+            ));
+        }
+    }
+    out
+}
+
+fn sse_blocked_frames() -> Vec<Result<axum::body::Bytes, axum::Error>> {
+    let blocked = serde_json::json!({
+        "choices": [{
+            "index": 0,
+            "delta": {"content": "\n[Response blocked by output guardrail]"},
+            "finish_reason": "content_filter"
+        }]
+    });
+    vec![
+        sse_bytes(format!("data: {blocked}\n\n")),
+        sse_bytes("data: [DONE]\n\n".to_string()),
+    ]
+}
+
+fn sse_process_frame(st: &mut SseGuardState, frame: &str) {
+    if st.done_sent || st.blocked {
+        return;
+    }
+    let trimmed = frame.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let payload = trimmed
+        .strip_prefix("data:")
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    if payload == "[DONE]" {
+        let flushed = sse_flush_frames(st);
+        st.pending.extend(flushed);
+        st.pending
+            .push_back(sse_bytes("data: [DONE]\n\n".to_string()));
+        st.done_sent = true;
+        return;
+    }
+    let Ok(mut json) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return;
+    };
+    st.last_template = Some(json.clone());
+    let mut frame_content = String::new();
+    if let Some(choices) = json.get_mut("choices").and_then(|v| v.as_array_mut()) {
+        for choice in choices.iter_mut() {
+            let Some(choice_obj) = choice.as_object_mut() else {
+                continue;
+            };
+            let Some(delta) = choice_obj.get_mut("delta") else {
+                continue;
+            };
+            let Some(delta_obj) = delta.as_object_mut() else {
+                continue;
+            };
+            if !delta_obj.contains_key("role") {
+                delta_obj.insert(
+                    "role".to_string(),
+                    serde_json::Value::String("assistant".to_string()),
+                );
+            }
+            if let Some(content) = delta_obj
+                .get("content")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            {
+                let restored = match st.content_restorer.as_mut() {
+                    Some(r) => r.push(&content),
+                    None => content,
+                };
+                frame_content.push_str(&restored);
+                delta_obj.insert("content".to_string(), serde_json::Value::String(restored));
+            }
+            if let Some(reasoning) = delta_obj
+                .get("reasoning_content")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            {
+                let restored = match st.reasoning_restorer.as_mut() {
+                    Some(r) => r.push(&reasoning),
+                    None => reasoning,
+                };
+                delta_obj.insert(
+                    "reasoning_content".to_string(),
+                    serde_json::Value::String(restored),
+                );
+            }
+            let tool_payload: Vec<(usize, String)> = delta_obj
+                .get("tool_calls")
+                .and_then(|v| v.as_array())
+                .map(|calls| {
+                    calls
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(pos, tc)| {
+                            let idx = tc
+                                .get("index")
+                                .and_then(|v| v.as_u64())
+                                .map(|n| n as usize)
+                                .unwrap_or(pos);
+                            let args = tc
+                                .get("function")
+                                .and_then(|f| f.get("arguments"))
+                                .and_then(|a| a.as_str())?;
+                            Some((idx, args.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (idx, args) in tool_payload {
+                if !st.args_restorers.contains_key(&idx) {
+                    let r = st
+                        .cloak_ctx
+                        .as_ref()
+                        .map(|c| c.new_stream_restorer())
+                        .unwrap_or_default();
+                    st.args_restorers.insert(idx, r);
+                }
+                let restored = match st.args_restorers.get_mut(&idx) {
+                    Some(r) if st.cloak_ctx.is_some() => r.push(&args),
+                    _ => args,
+                };
+                if let Some(calls) = delta_obj
+                    .get_mut("tool_calls")
+                    .and_then(|v| v.as_array_mut())
+                {
+                    for call in calls.iter_mut() {
+                        let call_idx = call
+                            .get("index")
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n as usize);
+                        let matches_idx = call_idx.is_none() || call_idx == Some(idx);
+                        if matches_idx {
+                            if let Some(args_val) = call
+                                .get_mut("function")
+                                .and_then(|f| f.get_mut("arguments"))
+                            {
+                                *args_val = serde_json::Value::String(restored.clone());
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !frame_content.is_empty() {
+        st.output_accum.push_str(&frame_content);
+        if st.output_accum.len() > 32 * 1024 {
+            let excess = st.output_accum.len() - 32 * 1024;
+            let mut cut = excess;
+            while cut < st.output_accum.len() && !st.output_accum.is_char_boundary(cut) {
+                cut += 1;
+            }
+            st.output_accum.drain(..cut);
+        }
+    }
+    if st.output_active && !st.output_accum.is_empty() {
+        let decision = crate::guardrails::evaluate_text_sync(
+            &st.policy_cfg,
+            crate::guardrails::RuleStage::Output,
+            &st.output_accum,
+            &crate::pii::DEFAULT_ALLOWLIST,
+            st.observe,
+        );
+        if decision.blocked {
+            st.pending.extend(sse_blocked_frames());
+            st.blocked = true;
+            st.done_sent = true;
+            return;
+        }
+    }
+    st.pending.push_back(sse_bytes(format!("data: {json}\n\n")));
+}
+
+fn guard_and_restore_sse_stream(
+    body: Body,
+    cloak_ctx: Option<crate::cloaking::CloakContext>,
+    policy_cfg: crate::guardrails::GuardrailPolicyConfig,
+    output_active: bool,
+    observe: bool,
+) -> Body {
+    let (content_restorer, reasoning_restorer) = match &cloak_ctx {
+        Some(ctx) => (
+            Some(ctx.new_stream_restorer()),
+            Some(ctx.new_stream_restorer()),
+        ),
+        None => (None, None),
+    };
+    let state = SseGuardState {
+        inner: Box::pin(body.into_data_stream()),
+        buffer: Vec::new(),
+        pending: VecDeque::new(),
+        cloak_ctx,
+        content_restorer,
+        reasoning_restorer,
+        args_restorers: HashMap::new(),
+        policy_cfg,
+        output_active,
+        observe,
+        output_accum: String::new(),
+        blocked: false,
+        done_sent: false,
+        input_eof: false,
+        last_template: None,
+    };
+    let stream = futures_util::stream::unfold(state, |mut st| async move {
+        loop {
+            if let Some(item) = st.pending.pop_front() {
+                return Some((item, st));
+            }
+            if st.done_sent {
+                return None;
+            }
+            if st.input_eof {
+                if !st.buffer.is_empty() {
+                    let frame = String::from_utf8_lossy(&st.buffer).to_string();
+                    st.buffer.clear();
+                    sse_process_frame(&mut st, &frame);
+                    continue;
+                }
+                let flushed = sse_flush_frames(&mut st);
+                st.pending.extend(flushed);
+                st.pending
+                    .push_back(sse_bytes("data: [DONE]\n\n".to_string()));
+                st.done_sent = true;
+                continue;
+            }
+            match futures_util::StreamExt::next(&mut st.inner).await {
+                Some(Ok(chunk)) => {
+                    st.buffer.extend_from_slice(&chunk);
+                    while let Some(frame) = crate::anthropic::pop_sse_frame(&mut st.buffer) {
+                        sse_process_frame(&mut st, &frame);
+                        if st.done_sent {
+                            break;
+                        }
+                    }
+                }
+                Some(Err(e)) => return Some((Err(e), st)),
+                None => {
+                    st.input_eof = true;
+                }
+            }
+        }
+    });
+    Body::from_stream(stream)
+}
 #[cfg(test)]
 mod p2_core_routing_tests {
     use super::*;
     use crate::cascade_features::MetricsRegistry;
     use crate::db::Db;
     use crate::registry::RegisterUpstreamRequest;
-    use axum::{http::HeaderMap, response::IntoResponse, routing::{get, post}, Json, Router};
+    use axum::{
+        http::HeaderMap,
+        response::IntoResponse,
+        routing::{get, post},
+        Json, Router,
+    };
     use http_body_util::BodyExt;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -5299,7 +6730,11 @@ mod p2_core_routing_tests {
         assert_eq!(descs.len(), 2);
         assert_eq!(aux_calls.load(AtomicOrdering::SeqCst), 2);
         assert!(
-            seen_prompts.lock().unwrap().iter().all(|p| p == GatewayState::VISION_PROMPT_EN),
+            seen_prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|p| p == GatewayState::VISION_PROMPT_EN),
             "English default VISION_PROMPT must be injected"
         );
 
@@ -5320,14 +6755,26 @@ mod p2_core_routing_tests {
             },
             other => panic!("unexpected content {other:?}"),
         };
-        assert!(msg1_text.contains("red bridge"), "first image must keep its own description: {msg1_text}");
-        assert!(msg3_text.contains("blue train"), "second image must keep its own description: {msg3_text}");
+        assert!(
+            msg1_text.contains("red bridge"),
+            "first image must keep its own description: {msg1_text}"
+        );
+        assert!(
+            msg3_text.contains("blue train"),
+            "second image must keep its own description: {msg3_text}"
+        );
         assert_ne!(msg1_text, msg3_text);
 
         // Cache key differs by prompt and second pass hits cache with 0 new aux calls.
         assert_ne!(
-            GatewayState::vision_cache_key("data:image/png;base64,IMG_ONE", GatewayState::VISION_PROMPT_EN),
-            GatewayState::vision_cache_key("data:image/png;base64,IMG_ONE", GatewayState::VISION_PROMPT_DE),
+            GatewayState::vision_cache_key(
+                "data:image/png;base64,IMG_ONE",
+                GatewayState::VISION_PROMPT_EN
+            ),
+            GatewayState::vision_cache_key(
+                "data:image/png;base64,IMG_ONE",
+                GatewayState::VISION_PROMPT_DE
+            ),
         );
         let _ = state.vision_prepass(&payload).await;
         assert_eq!(aux_calls.load(AtomicOrdering::SeqCst), 2);
@@ -5423,7 +6870,10 @@ mod p2_core_routing_tests {
         let v: serde_json::Value =
             serde_json::from_slice(&body2.collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(v["model"], "cascade-hybrid-v1");
-        assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "ping");
+        assert_eq!(
+            v["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "ping"
+        );
     }
 
     #[test]
@@ -5515,7 +6965,10 @@ mod p2_core_routing_tests {
             .await
             .unwrap();
         state
-            .route_rag_extract(Some("application/json"), axum::body::Bytes::from_static(b"{}"))
+            .route_rag_extract(
+                Some("application/json"),
+                axum::body::Bytes::from_static(b"{}"),
+            )
             .await
             .unwrap();
 

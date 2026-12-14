@@ -76,10 +76,6 @@ pub async fn chat_completions(
     };
 
     let is_streaming = json.stream.unwrap_or(false);
-    let tier = headers
-        .get("x-tier")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("standard");
 
     let permit = match state.tenant_limiter.acquire(&headers).await {
         Ok(permit) => permit,
@@ -145,10 +141,30 @@ pub async fn chat_completions(
         }
         Err(e) => {
             let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_GATEWAY);
+            if let Some(code) = &e.code {
+                return json_response(
+                    serde_json::json!({
+                        "error": {
+                            "message": e.context,
+                            "type": code,
+                            "code": code,
+                            "skip_retry": e.skip_retry,
+                            "guard": e.guard_meta,
+                        }
+                    }),
+                    status,
+                );
+            }
             let (err_type, details) = if e.unreachable {
-                ("cascade_backend_unavailable".to_string(), format!("{} is unreachable: {}", e.backend, e.context))
+                (
+                    "cascade_backend_unavailable".to_string(),
+                    format!("{} is unreachable: {}", e.backend, e.context),
+                )
             } else {
-                ("cascade_backend_error".to_string(), format!("{}: {}", e.backend, e.context))
+                (
+                    "cascade_backend_error".to_string(),
+                    format!("{}: {}", e.backend, e.context),
+                )
             };
             json_response(
                 serde_json::json!({
@@ -289,9 +305,7 @@ async fn fetch_models_spec(
     let timeout = Duration::from_secs(3);
     let mut models = Vec::new();
     for cand in &spec.candidates {
-        let req = cand
-            .auth
-            .apply(client.get(&cand.url).timeout(timeout));
+        let req = cand.auth.apply(client.get(&cand.url).timeout(timeout));
         match tokio::time::timeout(timeout, req.send()).await {
             Ok(Ok(resp)) if resp.status().is_success() => {
                 match resp.json::<serde_json::Value>().await {
@@ -307,7 +321,11 @@ async fn fetch_models_spec(
                 }
             }
             Ok(Ok(resp)) => {
-                tracing::warn!("Models fetch from {} returned HTTP {}", cand.url, resp.status());
+                tracing::warn!(
+                    "Models fetch from {} returned HTTP {}",
+                    cand.url,
+                    resp.status()
+                );
             }
             Ok(Err(e)) => {
                 tracing::warn!("Failed to connect to {}: {}", cand.url, e);
@@ -323,11 +341,15 @@ async fn fetch_models_spec(
 fn provider_model_probe_candidates(p: &ProviderConfig) -> (String, Vec<ModelProbeCandidate>) {
     let probe_base = resolve_provider_url(&p.base_url);
     let probe_lower = probe_base.to_ascii_lowercase();
-    let key = p.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
+    let key = p
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty());
     let bearer = ModelProbeAuth::from_bearer(key);
 
-    let is_anthropic = p.provider_type == ProviderType::Anthropic
-        || probe_lower.contains("api.anthropic.com");
+    let is_anthropic =
+        p.provider_type == ProviderType::Anthropic || probe_lower.contains("api.anthropic.com");
     let is_gemini = p.provider_type == ProviderType::Gemini
         || probe_lower.contains("generativelanguage.googleapis.com");
 
@@ -408,7 +430,12 @@ async fn collect_discovered_models(state: &Arc<GatewayState>) -> Vec<serde_json:
     let policy = state.config.capability_policy();
     let active_nodes: Vec<UpstreamNode> = {
         let registry = state.registry.read().await;
-        registry.nodes().into_iter().filter(|n| n.active).cloned().collect()
+        registry
+            .nodes()
+            .into_iter()
+            .filter(|n| n.active)
+            .cloned()
+            .collect()
     };
     let enabled_providers: Vec<ProviderConfig> = {
         let rt = state.runtime.read().await;
@@ -433,10 +460,8 @@ async fn collect_discovered_models(state: &Arc<GatewayState>) -> Vec<serde_json:
         &state.config.embeddings_url,
         &["/v1/embeddings", "/embeddings", "/v1"],
     );
-    let rerank_base = static_models_base(
-        &state.config.rerank_url,
-        &["/v1/rerank", "/rerank", "/v1"],
-    );
+    let rerank_base =
+        static_models_base(&state.config.rerank_url, &["/v1/rerank", "/rerank", "/v1"]);
 
     // Build all probe targets first so registry nodes, providers, embeddings,
     // rerank, and static upstreams execute in parallel via `join_all`.
@@ -462,7 +487,11 @@ async fn collect_discovered_models(state: &Arc<GatewayState>) -> Vec<serde_json:
             vec![ModelProbeCandidate {
                 url: anthropic_models_url(&origin),
                 auth: ModelProbeAuth::Anthropic(
-                    node.bearer_token.as_deref().unwrap_or("").trim().to_string(),
+                    node.bearer_token
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string(),
                 ),
             }]
         } else {
@@ -543,9 +572,7 @@ async fn collect_discovered_models(state: &Arc<GatewayState>) -> Vec<serde_json:
             ModelProbeAuth::from_bearer(state.config.embeddings_api_key.as_deref()),
         ),
     });
-    if rerank_base != emb_base
-        || state.config.rerank_api_key != state.config.embeddings_api_key
-    {
+    if rerank_base != emb_base || state.config.rerank_api_key != state.config.embeddings_api_key {
         static_specs.push(ModelProbeSpec {
             role: "Rerank",
             discovered_via: rerank_base.clone(),
@@ -558,9 +585,8 @@ async fn collect_discovered_models(state: &Arc<GatewayState>) -> Vec<serde_json:
 
     let node_count = node_specs.len();
     let provider_count = provider_specs.len();
-    let mut all_specs: Vec<ModelProbeSpec> = Vec::with_capacity(
-        node_count + provider_count + static_specs.len(),
-    );
+    let mut all_specs: Vec<ModelProbeSpec> =
+        Vec::with_capacity(node_count + provider_count + static_specs.len());
     all_specs.extend(node_specs.iter().map(|(_, s)| s.clone()));
     all_specs.extend(provider_specs.iter().map(|(_, s)| s.clone()));
     all_specs.extend(static_specs);
@@ -599,7 +625,11 @@ async fn collect_discovered_models(state: &Arc<GatewayState>) -> Vec<serde_json:
             if let Some(obj) = m.as_object_mut() {
                 obj.insert("discovered_via".into(), serde_json::json!(origin));
             }
-            let id = m.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            let id = m
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
             if id.is_empty() || !seen.insert(id.clone()) {
                 continue;
             }
@@ -627,9 +657,21 @@ async fn collect_discovered_models(state: &Arc<GatewayState>) -> Vec<serde_json:
     let mut iter = results.into_iter();
     for (configured_model, _) in &node_specs {
         if let Some((spec, models)) = iter.next() {
-            append(models, &spec.discovered_via, spec.role, &mut seen, &mut all_models);
+            append(
+                models,
+                &spec.discovered_via,
+                spec.role,
+                &mut seen,
+                &mut all_models,
+            );
             if let Some(m) = configured_model {
-                push_static(m, spec.role, &spec.discovered_via, &mut seen, &mut all_models);
+                push_static(
+                    m,
+                    spec.role,
+                    &spec.discovered_via,
+                    &mut seen,
+                    &mut all_models,
+                );
             }
         }
     }
@@ -639,9 +681,21 @@ async fn collect_discovered_models(state: &Arc<GatewayState>) -> Vec<serde_json:
 
     for (configured_models, _) in &provider_specs {
         if let Some((spec, models)) = iter.next() {
-            append(models, &spec.discovered_via, spec.role, &mut seen, &mut all_models);
+            append(
+                models,
+                &spec.discovered_via,
+                spec.role,
+                &mut seen,
+                &mut all_models,
+            );
             for m in configured_models {
-                push_static(m, spec.role, &spec.discovered_via, &mut seen, &mut all_models);
+                push_static(
+                    m,
+                    spec.role,
+                    &spec.discovered_via,
+                    &mut seen,
+                    &mut all_models,
+                );
             }
         }
     }
@@ -657,7 +711,13 @@ async fn collect_discovered_models(state: &Arc<GatewayState>) -> Vec<serde_json:
             "Transcription" => stt_found |= non_empty,
             _ => {}
         }
-        append(models, &spec.discovered_via, spec.role, &mut seen, &mut all_models);
+        append(
+            models,
+            &spec.discovered_via,
+            spec.role,
+            &mut seen,
+            &mut all_models,
+        );
     }
 
     // In NetAI Stack SE (`!standalone`), keep advertising configured static
@@ -752,8 +812,16 @@ fn anthropic_model_page(state: &GatewayState) -> serde_json::Value {
             })
         })
         .collect();
-    let first = data.first().and_then(|m| m.get("id")).cloned().unwrap_or_default();
-    let last = data.last().and_then(|m| m.get("id")).cloned().unwrap_or_default();
+    let first = data
+        .first()
+        .and_then(|m| m.get("id"))
+        .cloned()
+        .unwrap_or_default();
+    let last = data
+        .last()
+        .and_then(|m| m.get("id"))
+        .cloned()
+        .unwrap_or_default();
     serde_json::json!({"data": data, "has_more": false, "first_id": first, "last_id": last})
 }
 
@@ -851,21 +919,22 @@ pub async fn active_models(State(state): State<Arc<GatewayState>>) -> Response {
         let registry = state.registry.read().await;
         crate::registry::ROLES
             .iter()
-            .map(|r| (*r, registry.get_by_role_active(r).and_then(|n| n.model.clone())))
+            .map(|r| {
+                (
+                    *r,
+                    registry.get_by_role_active(r).and_then(|n| n.model.clone()),
+                )
+            })
             .collect()
     };
 
-    let main_preferred = declared
-        .get("main")
-        .cloned()
-        .flatten()
-        .unwrap_or_else(|| {
-            if state.config.standalone {
-                String::new()
-            } else {
-                state.config.main_model_name.clone()
-            }
-        });
+    let main_preferred = declared.get("main").cloned().flatten().unwrap_or_else(|| {
+        if state.config.standalone {
+            String::new()
+        } else {
+            state.config.main_model_name.clone()
+        }
+    });
     let aux_preferred = declared
         .get("auxiliary")
         .cloned()
@@ -894,7 +963,11 @@ pub async fn active_models(State(state): State<Arc<GatewayState>>) -> Response {
         &providers,
         "main",
         &state.config.large_text_url,
-        if state.config.standalone { None } else { Some(state.config.main_model_name.as_str()) },
+        if state.config.standalone {
+            None
+        } else {
+            Some(state.config.main_model_name.as_str())
+        },
         &main_preferred,
         state.config.llama_api_key.as_deref(),
         state.config.standalone,
@@ -905,7 +978,11 @@ pub async fn active_models(State(state): State<Arc<GatewayState>>) -> Response {
         &providers,
         "auxiliary",
         &state.config.small_mllm_url,
-        if state.config.standalone { None } else { Some(state.config.small_model_name.as_str()) },
+        if state.config.standalone {
+            None
+        } else {
+            Some(state.config.small_model_name.as_str())
+        },
         &aux_preferred,
         state.config.llama_api_key.as_deref(),
         state.config.standalone,
@@ -918,15 +995,7 @@ pub async fn active_models(State(state): State<Arc<GatewayState>>) -> Response {
         let standalone = state.config.standalone;
         async move {
             let status = role_active_status(
-                client,
-                nodes,
-                providers,
-                role,
-                "",
-                None,
-                &preferred,
-                None,
-                standalone,
+                client, nodes, providers, role, "", None, &preferred, None, standalone,
             )
             .await;
             (role, status)
@@ -1187,17 +1256,47 @@ pub async fn health_check(
     });
     if is_admin || !state.config.standalone {
         if let Some(obj) = payload.as_object_mut() {
-            obj.insert("large_model_multimodal".into(), serde_json::json!(state.config.large_model_multimodal));
-            obj.insert("router_threshold".into(), serde_json::json!(state.config.router_threshold));
-            obj.insert("confidence_threshold".into(), serde_json::json!(state.config.confidence_threshold));
-            obj.insert("session_cache_entries".into(), serde_json::json!(state.session_cache.entry_count()));
-            obj.insert("providers".into(), serde_json::json!(state.runtime.read().await.providers.len()));
-            obj.insert("extraction_backends".into(), serde_json::json!(extract_summary));
+            obj.insert(
+                "large_model_multimodal".into(),
+                serde_json::json!(state.config.large_model_multimodal),
+            );
+            obj.insert(
+                "router_threshold".into(),
+                serde_json::json!(state.config.router_threshold),
+            );
+            obj.insert(
+                "confidence_threshold".into(),
+                serde_json::json!(state.config.confidence_threshold),
+            );
+            obj.insert(
+                "session_cache_entries".into(),
+                serde_json::json!(state.session_cache.entry_count()),
+            );
+            obj.insert(
+                "providers".into(),
+                serde_json::json!(state.runtime.read().await.providers.len()),
+            );
+            obj.insert(
+                "extraction_backends".into(),
+                serde_json::json!(extract_summary),
+            );
             if is_admin {
-                obj.insert("ocr_server_url".into(), serde_json::json!(state.config.ocr_server_url));
-                obj.insert("auxiliary_server_url".into(), serde_json::json!(state.config.small_mllm_url));
-                obj.insert("inference_server_url".into(), serde_json::json!(state.config.large_text_url));
-                obj.insert("extract_fallback_url".into(), serde_json::json!(state.config.extract_fallback_url));
+                obj.insert(
+                    "ocr_server_url".into(),
+                    serde_json::json!(state.config.ocr_server_url),
+                );
+                obj.insert(
+                    "auxiliary_server_url".into(),
+                    serde_json::json!(state.config.small_mllm_url),
+                );
+                obj.insert(
+                    "inference_server_url".into(),
+                    serde_json::json!(state.config.large_text_url),
+                );
+                obj.insert(
+                    "extract_fallback_url".into(),
+                    serde_json::json!(state.config.extract_fallback_url),
+                );
             }
         }
     }
@@ -1258,8 +1357,13 @@ fn strip_marker_block(input: &str, start_marker: &str, end_marker: &str) -> Stri
 pub async fn dashboard(State(state): State<Arc<GatewayState>>) -> Response {
     let raw = include_str!("web/app.html");
     let html: std::borrow::Cow<'static, str> = if state.config.standalone {
-        let stripped = strip_marker_block(raw, "<!--NETAI_THEME_START-->", "<!--NETAI_THEME_END-->");
-        let stripped = strip_marker_block(&stripped, "<!--NETAI_LOGO_START-->", "<!--NETAI_LOGO_END-->");
+        let stripped =
+            strip_marker_block(raw, "<!--NETAI_THEME_START-->", "<!--NETAI_THEME_END-->");
+        let stripped = strip_marker_block(
+            &stripped,
+            "<!--NETAI_LOGO_START-->",
+            "<!--NETAI_LOGO_END-->",
+        );
         std::borrow::Cow::Owned(stripped)
     } else {
         std::borrow::Cow::Borrowed(raw)
@@ -1299,18 +1403,9 @@ const DOCS: &[(&str, &str)] = &[
         "dynamic-upstreams.md",
         include_str!("../docs/dynamic-upstreams.md"),
     ),
-    (
-        "anthropic-api.md",
-        include_str!("../docs/anthropic-api.md"),
-    ),
-    (
-        "notebooks-mcp.md",
-        include_str!("../docs/notebooks-mcp.md"),
-    ),
-    (
-        "configuration.md",
-        include_str!("../docs/configuration.md"),
-    ),
+    ("anthropic-api.md", include_str!("../docs/anthropic-api.md")),
+    ("notebooks-mcp.md", include_str!("../docs/notebooks-mcp.md")),
+    ("configuration.md", include_str!("../docs/configuration.md")),
     ("guide.md", include_str!("../docs/en/guide.md")),
     ("help.md", include_str!("../docs/en/help.md")),
 ];
@@ -1520,7 +1615,10 @@ fn normalize_api_key_input(raw: &str) -> Result<Option<String>, &'static str> {
     }
     if t.len() >= 7 && t[..7].eq_ignore_ascii_case("bearer ") {
         t = t[7..].trim().to_string();
-    } else if t.len() >= 6 && t[..6].eq_ignore_ascii_case("bearer") && t.as_bytes().get(6) == Some(&b' ') {
+    } else if t.len() >= 6
+        && t[..6].eq_ignore_ascii_case("bearer")
+        && t.as_bytes().get(6) == Some(&b' ')
+    {
         t = t[6..].trim().to_string();
     }
     if t.is_empty() {
@@ -1569,7 +1667,10 @@ pub async fn update_settings(
     Json(body): Json<serde_json::Value>,
 ) -> Response {
     if admin_forbidden(&state, &headers) {
-        return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
+        return json_response(
+            serde_json::json!({"error": "forbidden"}),
+            StatusCode::FORBIDDEN,
+        );
     }
     let Some(obj) = body.as_object() else {
         return json_response(
@@ -1811,10 +1912,7 @@ pub async fn update_settings(
         "routing": persisted_routing,
         "audio": persisted_audio,
     });
-    if let Err(e) = state
-        .db
-        .save_config("settings", &persisted.to_string())
-    {
+    if let Err(e) = state.db.save_config("settings", &persisted.to_string()) {
         return json_response(
             serde_json::json!({"error": format!("Failed to save: {}", e)}),
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1875,8 +1973,8 @@ fn normalize_provider_base_url(raw: &str) -> String {
 
 fn resolve_provider_url(raw: &str) -> String {
     let normalized = normalize_provider_base_url(raw);
-    let host_gateway = std::env::var("CASCADE_HOST_GATEWAY")
-        .is_ok_and(|v| v.eq_ignore_ascii_case("true"));
+    let host_gateway =
+        std::env::var("CASCADE_HOST_GATEWAY").is_ok_and(|v| v.eq_ignore_ascii_case("true"));
     crate::registry::resolve_host_gateway_url(&normalized, host_gateway)
 }
 
@@ -1971,7 +2069,10 @@ pub async fn add_provider(
     Json(mut provider): Json<ProviderConfig>,
 ) -> Response {
     if admin_forbidden(&state, &headers) {
-        return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
+        return json_response(
+            serde_json::json!({"error": "forbidden"}),
+            StatusCode::FORBIDDEN,
+        );
     }
     let role = match provider
         .use_as
@@ -2013,10 +2114,7 @@ pub async fn add_provider(
         Some(k) => match normalize_api_key_input(&k) {
             Ok(v) => v,
             Err(msg) => {
-                return json_response(
-                    serde_json::json!({"error": msg}),
-                    StatusCode::BAD_REQUEST,
-                );
+                return json_response(serde_json::json!({"error": msg}), StatusCode::BAD_REQUEST);
             }
         },
         None => None,
@@ -2060,7 +2158,14 @@ pub async fn get_provider(
     State(state): State<Arc<GatewayState>>,
     Path(id): Path<String>,
 ) -> Response {
-    match state.runtime.read().await.providers.iter().find(|p| p.id == id) {
+    match state
+        .runtime
+        .read()
+        .await
+        .providers
+        .iter()
+        .find(|p| p.id == id)
+    {
         Some(p) => json_response(provider_view(p), StatusCode::OK),
         None => json_response(
             serde_json::json!({"error": "Provider not found"}),
@@ -2211,13 +2316,11 @@ async fn probe_provider(
     }
 
     let endpoint = provider_endpoint_url(&provider.provider_type, &resolved_base);
-    let mut request = client
-        .post(&endpoint)
-        .json(&serde_json::json!({
-            "model": model,
-            "messages": [{"role": "user", "content": "Hello, are you there? respond with yes"}],
-            "max_tokens": 64
-        }));
+    let mut request = client.post(&endpoint).json(&serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "Hello, are you there? respond with yes"}],
+        "max_tokens": 64
+    }));
     if let Some(key) = key_opt {
         request = request.bearer_auth(key);
     }
@@ -2308,7 +2411,10 @@ async fn probe_provider(
 pub struct ProviderTestBody {
     #[serde(default)]
     pub model: Option<String>,
-    #[serde(default, deserialize_with = "crate::types::deserialize_optional_provider_type")]
+    #[serde(
+        default,
+        deserialize_with = "crate::types::deserialize_optional_provider_type"
+    )]
     pub provider_type: Option<ProviderType>,
     #[serde(default)]
     pub base_url: Option<String>,
@@ -2325,7 +2431,10 @@ pub async fn test_provider(
     body: Option<Json<ProviderTestBody>>,
 ) -> Response {
     if admin_forbidden(&state, &headers) {
-        return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
+        return json_response(
+            serde_json::json!({"error": "forbidden"}),
+            StatusCode::FORBIDDEN,
+        );
     }
     let body = body.map(|Json(b)| b).unwrap_or_default();
     let stored = state
@@ -2379,7 +2488,11 @@ pub async fn test_provider(
             }
             p
         }
-        None if body.base_url.as_deref().is_some_and(|u| !u.trim().is_empty()) => {
+        None if body
+            .base_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty()) =>
+        {
             let raw_url = body.base_url.as_deref().unwrap_or_default().trim();
             if !is_http_url(raw_url) {
                 return json_response(
@@ -2453,7 +2566,10 @@ pub async fn update_provider(
     Json(update): Json<ProviderUpdate>,
 ) -> Response {
     if admin_forbidden(&state, &headers) {
-        return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
+        return json_response(
+            serde_json::json!({"error": "forbidden"}),
+            StatusCode::FORBIDDEN,
+        );
     }
     let Some(mut provider) = state
         .runtime
@@ -2490,10 +2606,7 @@ pub async fn update_provider(
             Ok(Some(v)) => provider.api_key = Some(v),
             Ok(None) => provider.api_key = None,
             Err(msg) => {
-                return json_response(
-                    serde_json::json!({"error": msg}),
-                    StatusCode::BAD_REQUEST,
-                );
+                return json_response(serde_json::json!({"error": msg}), StatusCode::BAD_REQUEST);
             }
         }
     }
@@ -2565,7 +2678,11 @@ pub async fn update_provider(
 /// until the next gateway restart put it back into the pool.
 pub async fn sync_provider_node(state: &Arc<GatewayState>, provider: &ProviderConfig) {
     let node_id = format!("provider-{}", provider.id);
-    let role = match provider.use_as.as_deref().and_then(crate::registry::canonical_role) {
+    let role = match provider
+        .use_as
+        .as_deref()
+        .and_then(crate::registry::canonical_role)
+    {
         Some(r) => r.to_string(),
         None => {
             let mut reg = state.registry.write().await;
@@ -2612,7 +2729,10 @@ pub async fn delete_provider(
     Path(id): Path<String>,
 ) -> Response {
     if admin_forbidden(&state, &headers) {
-        return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
+        return json_response(
+            serde_json::json!({"error": "forbidden"}),
+            StatusCode::FORBIDDEN,
+        );
     }
     let existed = {
         let mut rt = state.runtime.write().await;
@@ -2680,7 +2800,10 @@ pub async fn extraction_completions(
 
     let is_streaming = json.stream.unwrap_or(false);
 
-    match state.route_extraction(json, is_streaming, &request_headers).await {
+    match state
+        .route_extraction(json, is_streaming, &request_headers)
+        .await
+    {
         Ok((hdrs, body)) => {
             let mut response = Response::new(body);
             *response.headers_mut() = hdrs;
@@ -2704,9 +2827,7 @@ pub async fn extraction_completions(
     }
 }
 
-pub async fn list_extraction_backends(
-    State(state): State<Arc<GatewayState>>,
-) -> Response {
+pub async fn list_extraction_backends(State(state): State<Arc<GatewayState>>) -> Response {
     let backends = state.extraction_backends.read().await;
     // Redact secrets: never echo full API keys back out.
     let masked: Vec<serde_json::Value> = backends
@@ -2715,17 +2836,24 @@ pub async fn list_extraction_backends(
             let mut v = serde_json::to_value(b).unwrap_or(serde_json::Value::Null);
             if let Some(obj) = v.as_object_mut() {
                 if let Some(Some(key)) = obj.get("api_key").map(|k| k.as_str().map(String::from)) {
-                    let tail: String = key.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
-                    obj.insert("api_key".to_string(), serde_json::Value::String(format!("***{tail}")));
+                    let tail: String = key
+                        .chars()
+                        .rev()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    obj.insert(
+                        "api_key".to_string(),
+                        serde_json::Value::String(format!("***{tail}")),
+                    );
                 }
             }
             v
         })
         .collect();
-    json_response(
-        serde_json::json!({ "backends": masked }),
-        StatusCode::OK,
-    )
+    json_response(serde_json::json!({ "backends": masked }), StatusCode::OK)
 }
 
 // ---------------------------------------------------------------------------
@@ -2766,7 +2894,10 @@ pub async fn require_admin(
     next: axum::middleware::Next,
 ) -> Response {
     if admin_forbidden(&state, req.headers()) {
-        return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
+        return json_response(
+            serde_json::json!({"error": "forbidden"}),
+            StatusCode::FORBIDDEN,
+        );
     }
     next.run(req).await
 }
@@ -2884,20 +3015,24 @@ pub async fn auth_status(
     headers: axum::http::HeaderMap,
 ) -> Response {
     let session_user = state.admin_sessions.validate_headers(&headers);
-    let key_authed = state
-        .config
-        .admin_key
-        .as_deref()
-        .is_some_and(|expected| {
-            headers
-                .get("x-cascade-admin-key")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| crate::auth::ct_eq(v.as_bytes(), expected.as_bytes()))
-        });
+    let key_authed = state.config.admin_key.as_deref().is_some_and(|expected| {
+        headers
+            .get("x-cascade-admin-key")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| crate::auth::ct_eq(v.as_bytes(), expected.as_bytes()))
+    });
     let (authenticated, username, auth_method) = if let Some(user) = session_user {
-        (true, serde_json::Value::String(user), serde_json::json!("session"))
+        (
+            true,
+            serde_json::Value::String(user),
+            serde_json::json!("session"),
+        )
     } else if key_authed {
-        (true, serde_json::json!("admin-key"), serde_json::json!("admin_key"))
+        (
+            true,
+            serde_json::json!("admin-key"),
+            serde_json::json!("admin_key"),
+        )
     } else {
         (false, serde_json::Value::Null, serde_json::Value::Null)
     };
@@ -2949,10 +3084,8 @@ pub async fn auth_login(
     if let Some(password) = body.password.as_deref() {
         if let Some(expected_md5) = state.config.admin_password_md5.as_deref() {
             let username = body.username.as_deref().unwrap_or("").trim();
-            let user_ok = crate::auth::ct_eq(
-                username.as_bytes(),
-                state.config.admin_user.as_bytes(),
-            );
+            let user_ok =
+                crate::auth::ct_eq(username.as_bytes(), state.config.admin_user.as_bytes());
             let digest = crate::auth::md5_hex(password.as_bytes());
             let pass_ok = crate::auth::ct_eq(digest.as_bytes(), expected_md5.as_bytes());
             if user_ok && pass_ok {
@@ -2973,7 +3106,8 @@ pub async fn auth_login(
                     StatusCode::OK,
                 );
                 if let Ok(val) = HeaderValue::from_str(&cookie) {
-                    resp.headers_mut().insert(axum::http::header::SET_COOKIE, val);
+                    resp.headers_mut()
+                        .insert(axum::http::header::SET_COOKIE, val);
                 }
                 return resp;
             }
@@ -2993,10 +3127,9 @@ pub async fn auth_login(
     {
         if let Some(expected_key) = state.config.admin_key.as_deref() {
             if crate::auth::ct_eq(provided_key.as_bytes(), expected_key.as_bytes()) {
-                let token = state.admin_sessions.create(
-                    "admin",
-                    Duration::from_secs(state.config.session_ttl_secs),
-                );
+                let token = state
+                    .admin_sessions
+                    .create("admin", Duration::from_secs(state.config.session_ttl_secs));
                 let cookie = crate::auth::session_cookie_header(
                     &token,
                     state.config.session_ttl_secs,
@@ -3010,7 +3143,8 @@ pub async fn auth_login(
                     StatusCode::OK,
                 );
                 if let Ok(val) = HeaderValue::from_str(&cookie) {
-                    resp.headers_mut().insert(axum::http::header::SET_COOKIE, val);
+                    resp.headers_mut()
+                        .insert(axum::http::header::SET_COOKIE, val);
                 }
                 return resp;
             }
@@ -3040,7 +3174,8 @@ pub async fn auth_logout(
     let cookie = crate::auth::clear_cookie_header(request_is_https(&headers));
     let mut resp = json_response(serde_json::json!({"ok": true}), StatusCode::OK);
     if let Ok(val) = HeaderValue::from_str(&cookie) {
-        resp.headers_mut().insert(axum::http::header::SET_COOKIE, val);
+        resp.headers_mut()
+            .insert(axum::http::header::SET_COOKIE, val);
     }
     resp
 }
@@ -3050,7 +3185,10 @@ pub struct DiscoverProviderBody {
     pub base_url: String,
     #[serde(default)]
     pub api_key: Option<String>,
-    #[serde(default, deserialize_with = "crate::types::deserialize_optional_provider_type")]
+    #[serde(
+        default,
+        deserialize_with = "crate::types::deserialize_optional_provider_type"
+    )]
     pub provider_type: Option<ProviderType>,
 }
 
@@ -3069,7 +3207,10 @@ pub async fn discover_provider_models(
     Json(body): Json<DiscoverProviderBody>,
 ) -> Response {
     if admin_forbidden(&state, &headers) {
-        return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
+        return json_response(
+            serde_json::json!({"error": "forbidden"}),
+            StatusCode::FORBIDDEN,
+        );
     }
     let raw = body.base_url.trim().trim_end_matches('/');
     if !is_http_url(raw) {
@@ -3094,11 +3235,20 @@ pub async fn discover_provider_models(
         if probe_lower.ends_with("/openai") {
             candidates.push((format!("{}/models", probe_base), DiscoverAuth::Bearer));
         } else if probe_lower.ends_with("/v1beta") || probe_lower.ends_with("/v1") {
-            candidates.push((format!("{}/openai/models", probe_base), DiscoverAuth::Bearer));
+            candidates.push((
+                format!("{}/openai/models", probe_base),
+                DiscoverAuth::Bearer,
+            ));
             candidates.push((format!("{}/models", probe_base), DiscoverAuth::GeminiNative));
         } else {
-            candidates.push((format!("{}/v1beta/openai/models", probe_base), DiscoverAuth::Bearer));
-            candidates.push((format!("{}/v1beta/models", probe_base), DiscoverAuth::GeminiNative));
+            candidates.push((
+                format!("{}/v1beta/openai/models", probe_base),
+                DiscoverAuth::Bearer,
+            ));
+            candidates.push((
+                format!("{}/v1beta/models", probe_base),
+                DiscoverAuth::GeminiNative,
+            ));
         }
     } else if probe_lower.ends_with("/v1") || probe_lower.ends_with("/openai") {
         candidates.push((format!("{}/models", probe_base), DiscoverAuth::Bearer));
@@ -3147,7 +3297,9 @@ pub async fn discover_provider_models(
                             .and_then(|d| d.as_array())
                             .map(|arr| {
                                 arr.iter()
-                                    .filter_map(|item| item.get("id").and_then(|v| v.as_str()).map(String::from))
+                                    .filter_map(|item| {
+                                        item.get("id").and_then(|v| v.as_str()).map(String::from)
+                                    })
                                     .collect()
                             })
                             .unwrap_or_default();
@@ -3162,7 +3314,11 @@ pub async fn discover_provider_models(
                                                 .or_else(|| item.get("name"))
                                                 .or_else(|| item.get("model"))
                                                 .and_then(|v| v.as_str())
-                                                .map(|s| s.strip_prefix("models/").unwrap_or(s).to_string())
+                                                .map(|s| {
+                                                    s.strip_prefix("models/")
+                                                        .unwrap_or(s)
+                                                        .to_string()
+                                                })
                                         })
                                         .collect()
                                 })
@@ -3205,12 +3361,17 @@ pub async fn discover_provider_models(
 }
 
 fn mask_bearer(b: &Option<String>) -> Option<String> {
-    b.as_deref()
-        .filter(|k| !k.is_empty())
-        .map(|k| {
-            let tail: String = k.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
-            format!("***{tail}")
-        })
+    b.as_deref().filter(|k| !k.is_empty()).map(|k| {
+        let tail: String = k
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("***{tail}")
+    })
 }
 
 async fn persist_upstream_registry(state: &Arc<GatewayState>) {
@@ -3236,7 +3397,10 @@ fn node_view(node: &crate::registry::UpstreamNode) -> serde_json::Value {
     if let Some(obj) = v.as_object_mut() {
         let has_token = node.bearer_token.as_deref().is_some_and(|t| !t.is_empty());
         obj.insert("bearer_set".into(), serde_json::json!(has_token));
-        obj.insert("bearer_masked".into(), serde_json::json!(mask_bearer(&node.bearer_token)));
+        obj.insert(
+            "bearer_masked".into(),
+            serde_json::json!(mask_bearer(&node.bearer_token)),
+        );
     }
     v
 }
@@ -3246,7 +3410,10 @@ pub async fn list_upstreams(
     headers: axum::http::HeaderMap,
 ) -> Response {
     if !admin_authorized(&state, &headers) {
-        return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
+        return json_response(
+            serde_json::json!({"error": "forbidden"}),
+            StatusCode::FORBIDDEN,
+        );
     }
     let registry = state.registry.read().await;
     // Backward-compatible flat view (first node per role) alongside the pool.
@@ -3288,7 +3455,10 @@ pub async fn put_upstream(
     Json(body): Json<serde_json::Value>,
 ) -> Response {
     if !admin_authorized(&state, &headers) {
-        return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
+        return json_response(
+            serde_json::json!({"error": "forbidden"}),
+            StatusCode::FORBIDDEN,
+        );
     }
     let role = match crate::registry::canonical_role(&role) {
         Some(r) => r.to_string(),
@@ -3317,16 +3487,26 @@ pub async fn put_upstream(
             )
         }
     };
-    let host_gateway = std::env::var("CASCADE_HOST_GATEWAY").is_ok_and(|v| v.eq_ignore_ascii_case("true"));
+    let host_gateway =
+        std::env::var("CASCADE_HOST_GATEWAY").is_ok_and(|v| v.eq_ignore_ascii_case("true"));
     let url = crate::registry::resolve_host_gateway_url(&url, host_gateway);
     let url = crate::registry::normalize_endpoint_url(&role, &url);
-    let health_url = req.health_url.as_deref()
+    let health_url = req
+        .health_url
+        .as_deref()
         .map(|u| crate::registry::resolve_host_gateway_url(u, host_gateway));
-    let req = RegisterUpstreamRequest { endpoint_url: Some(url), health_url, ..req };
+    let req = RegisterUpstreamRequest {
+        endpoint_url: Some(url),
+        health_url,
+        ..req
+    };
 
     let result = state.registry.write().await.upsert(&role, req);
     persist_upstream_registry(&state).await;
-    info!("UPSTREAM_PUT: role={} id={} created={}", role, result.node.id, result.created);
+    info!(
+        "UPSTREAM_PUT: role={} id={} created={}",
+        role, result.node.id, result.created
+    );
     json_response(
         serde_json::json!({
             "status": "ok",
@@ -3334,7 +3514,11 @@ pub async fn put_upstream(
             "created": result.created,
             "node": node_view(&result.node),
         }),
-        if result.created { StatusCode::CREATED } else { StatusCode::OK },
+        if result.created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
     )
 }
 
@@ -3345,7 +3529,10 @@ pub async fn delete_upstream(
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     if !admin_authorized(&state, &headers) {
-        return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
+        return json_response(
+            serde_json::json!({"error": "forbidden"}),
+            StatusCode::FORBIDDEN,
+        );
     }
     let role = match crate::registry::canonical_role(&role) {
         Some(r) => r.to_string(),
@@ -3358,9 +3545,17 @@ pub async fn delete_upstream(
     };
     // `?id=` targets a single node; without it the whole role pool is cleared.
     if let Some(id) = query.get("id") {
-        let belongs = state.registry.read().await.get(id).is_some_and(|n| n.role == role);
+        let belongs = state
+            .registry
+            .read()
+            .await
+            .get(id)
+            .is_some_and(|n| n.role == role);
         if !belongs {
-            return json_response(serde_json::json!({"error": "node not found for this role"}), StatusCode::NOT_FOUND);
+            return json_response(
+                serde_json::json!({"error": "node not found for this role"}),
+                StatusCode::NOT_FOUND,
+            );
         }
         let removed = state.registry.write().await.remove_id(id);
         persist_upstream_registry(&state).await;
@@ -3391,7 +3586,10 @@ async fn set_node_active(
     active: bool,
 ) -> Response {
     if !admin_authorized(&state, &headers) {
-        return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
+        return json_response(
+            serde_json::json!({"error": "forbidden"}),
+            StatusCode::FORBIDDEN,
+        );
     }
     let found = state.registry.read().await.get(&id).is_some();
     if !found {
@@ -3432,7 +3630,10 @@ pub async fn admin_upstreams(
     headers: axum::http::HeaderMap,
 ) -> Response {
     if !admin_authorized(&state, &headers) {
-        return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
+        return json_response(
+            serde_json::json!({"error": "forbidden"}),
+            StatusCode::FORBIDDEN,
+        );
     }
     let registry = state.registry.read().await;
     let mut active_roles = serde_json::Map::new();
@@ -3474,10 +3675,15 @@ pub async fn probe_upstreams(
     headers: axum::http::HeaderMap,
 ) -> Response {
     if !admin_authorized(&state, &headers) {
-        return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
+        return json_response(
+            serde_json::json!({"error": "forbidden"}),
+            StatusCode::FORBIDDEN,
+        );
     }
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(state.config.health_timeout_secs))
+        .timeout(std::time::Duration::from_secs(
+            state.config.health_timeout_secs,
+        ))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
     crate::registry::run_health_sweep(&state, &client).await;
@@ -3498,10 +3704,15 @@ pub async fn refresh_models_upstreams(
     headers: axum::http::HeaderMap,
 ) -> Response {
     if !admin_authorized(&state, &headers) {
-        return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
+        return json_response(
+            serde_json::json!({"error": "forbidden"}),
+            StatusCode::FORBIDDEN,
+        );
     }
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(state.config.health_timeout_secs))
+        .timeout(std::time::Duration::from_secs(
+            state.config.health_timeout_secs,
+        ))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -3533,19 +3744,32 @@ pub async fn refresh_models_upstreams(
                 req = req.bearer_auth(token);
             }
             let res = match req.send().await {
-                Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
-                    Ok(val) => {
-                        let ids = extract_raw_model_ids(&val);
-                        if ids.is_empty() {
-                            Err(format!("{} ({}): no model id in response", node.id, node.role))
-                        } else {
-                            Ok(ids)
+                Ok(resp) if resp.status().is_success() => {
+                    match resp.json::<serde_json::Value>().await {
+                        Ok(val) => {
+                            let ids = extract_raw_model_ids(&val);
+                            if ids.is_empty() {
+                                Err(format!(
+                                    "{} ({}): no model id in response",
+                                    node.id, node.role
+                                ))
+                            } else {
+                                Ok(ids)
+                            }
                         }
+                        Err(e) => Err(format!("{} ({}): parse error: {}", node.id, node.role, e)),
                     }
-                    Err(e) => Err(format!("{} ({}): parse error: {}", node.id, node.role, e)),
-                },
-                Ok(resp) => Err(format!("{} ({}): HTTP {}", node.id, node.role, resp.status())),
-                Err(e) => Err(format!("{} ({}): connection error: {}", node.id, node.role, e)),
+                }
+                Ok(resp) => Err(format!(
+                    "{} ({}): HTTP {}",
+                    node.id,
+                    node.role,
+                    resp.status()
+                )),
+                Err(e) => Err(format!(
+                    "{} ({}): connection error: {}",
+                    node.id, node.role, e
+                )),
             };
             (node, res)
         }
@@ -3559,7 +3783,12 @@ pub async fn refresh_models_upstreams(
         match res {
             Ok(ids) if ids.is_empty() => {}
             Ok(ids) => {
-                let target_model: Option<String> = match node.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                let target_model: Option<String> = match node
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                {
                     None => Some(ids[0].clone()),
                     Some(existing) => {
                         if ids.iter().any(|id| id == existing) {
@@ -3624,7 +3853,10 @@ pub async fn rag_extract(State(state): State<Arc<GatewayState>>, req: Request<Bo
         }
     };
 
-    match state.route_rag_extract(content_type.as_deref(), body_bytes).await {
+    match state
+        .route_rag_extract(content_type.as_deref(), body_bytes)
+        .await
+    {
         Ok((hdrs, body, _node_id)) => {
             let mut response = Response::new(body);
             *response.headers_mut() = hdrs;
@@ -3665,7 +3897,11 @@ pub async fn overview(
     let rt = state.runtime.read().await;
     let (providers_total, providers_enabled, providers_with_key) = {
         let p = &rt.providers;
-        (p.len(), p.iter().filter(|x| x.enabled).count(), p.iter().filter(|x| x.api_key.is_some()).count())
+        (
+            p.len(),
+            p.iter().filter(|x| x.enabled).count(),
+            p.iter().filter(|x| x.api_key.is_some()).count(),
+        )
     };
     let (routing_strategy, node_count, active_nodes, roles) = {
         let registry = state.registry.read().await;
@@ -3692,11 +3928,12 @@ pub async fn overview(
     };
     drop(rt);
 
-    let ocr_target = state
-        .config
-        .docling_url
-        .as_deref()
-        .or_else(|| state.config.ocr_discovery_enabled.then_some(state.config.ocr_server_url.as_str()));
+    let ocr_target = state.config.docling_url.as_deref().or_else(|| {
+        state
+            .config
+            .ocr_discovery_enabled
+            .then_some(state.config.ocr_server_url.as_str())
+    });
 
     let emb_target = (!state.config.embeddings_url.trim().is_empty()
         && (!state.config.standalone || state.config.embeddings_url != "http://embeddings:8801"))
@@ -3817,7 +4054,10 @@ pub async fn set_routing_strategy(
     Json(body): Json<StrategyBody>,
 ) -> Response {
     if admin_forbidden(&state, &headers) {
-        return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
+        return json_response(
+            serde_json::json!({"error": "forbidden"}),
+            StatusCode::FORBIDDEN,
+        );
     }
     match crate::registry::RoutingStrategy::parse(&body.strategy) {
         Some(s) => {
@@ -3846,7 +4086,10 @@ pub async fn register_extraction_backend_handler(
     Json(entry): Json<ExtractionBackendEntry>,
 ) -> Response {
     if admin_forbidden(&state, &headers) {
-        return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
+        return json_response(
+            serde_json::json!({"error": "forbidden"}),
+            StatusCode::FORBIDDEN,
+        );
     }
     state.register_extraction_backend(entry.clone()).await;
     json_response(
@@ -3861,11 +4104,17 @@ pub async fn remove_extraction_backend_handler(
     Path(id): Path<String>,
 ) -> Response {
     if admin_forbidden(&state, &headers) {
-        return json_response(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
+        return json_response(
+            serde_json::json!({"error": "forbidden"}),
+            StatusCode::FORBIDDEN,
+        );
     }
     let removed = state.remove_extraction_backend(&id).await;
     if removed {
-        json_response(serde_json::json!({ "status": "deleted", "id": id }), StatusCode::OK)
+        json_response(
+            serde_json::json!({ "status": "deleted", "id": id }),
+            StatusCode::OK,
+        )
     } else {
         json_response(
             serde_json::json!({ "error": "Backend not found" }),
@@ -4051,7 +4300,10 @@ mod tests {
         let client = reqwest::Client::new();
 
         let chat_query = client
-            .get(format!("{}/v1/chat/completions?api_key=svc%2Bkey%3D1", base))
+            .get(format!(
+                "{}/v1/chat/completions?api_key=svc%2Bkey%3D1",
+                base
+            ))
             .send()
             .await
             .unwrap();
@@ -4121,20 +4373,18 @@ mod tests {
         });
         let anon_resp = health_check(State(state.clone()), axum::http::HeaderMap::new()).await;
         assert_eq!(anon_resp.status(), StatusCode::OK);
-        let anon_json: serde_json::Value = serde_json::from_slice(
-            &anon_resp.into_body().collect().await.unwrap().to_bytes(),
-        )
-        .unwrap();
+        let anon_json: serde_json::Value =
+            serde_json::from_slice(&anon_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
         assert!(anon_json.get("inference_server_url").is_none());
         assert!(anon_json.get("auxiliary_server_url").is_none());
 
         let mut admin_h = axum::http::HeaderMap::new();
         admin_h.insert("x-cascade-admin-key", "adm".parse().unwrap());
         let admin_resp = health_check(State(state), admin_h).await;
-        let admin_json: serde_json::Value = serde_json::from_slice(
-            &admin_resp.into_body().collect().await.unwrap().to_bytes(),
-        )
-        .unwrap();
+        let admin_json: serde_json::Value =
+            serde_json::from_slice(&admin_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
         assert_eq!(
             admin_json["inference_server_url"],
             "http://secret-internal:8000/v1/chat/completions"
@@ -4184,7 +4434,10 @@ mod tests {
         .await;
         assert_eq!(set_audio.status(), StatusCode::OK);
         assert!(state.registry.read().await.get("manual-speech").is_some());
-        assert_eq!(state.runtime.read().await.tts_url, "http://custom-tts:8800/v1/audio");
+        assert_eq!(
+            state.runtime.read().await.tts_url,
+            "http://custom-tts:8800/v1/audio"
+        );
 
         let clear_audio = update_settings(
             State(state.clone()),
@@ -4196,7 +4449,10 @@ mod tests {
         .await;
         assert_eq!(clear_audio.status(), StatusCode::OK);
         assert!(state.registry.read().await.get("manual-speech").is_none());
-        assert_eq!(state.runtime.read().await.tts_url, "http://default-tts:8800/v1/audio");
+        assert_eq!(
+            state.runtime.read().await.tts_url,
+            "http://default-tts:8800/v1/audio"
+        );
     }
 
     #[tokio::test]
@@ -4238,7 +4494,12 @@ mod tests {
         )
         .await;
         assert_eq!(res.status(), StatusCode::CREATED);
-        assert!(state.registry.read().await.get("provider-p_ollama").is_none());
+        assert!(state
+            .registry
+            .read()
+            .await
+            .get("provider-p_ollama")
+            .is_none());
         assert!(state.runtime.read().await.providers[0].api_key.is_none());
 
         // Enable on main with key, then move to auxiliary and clear key.
@@ -4282,7 +4543,11 @@ mod tests {
                 .into_iter()
                 .filter(|n| n.id == "provider-p_ollama")
                 .collect();
-            assert_eq!(matches.len(), 1, "role change must not leave ghost duplicate");
+            assert_eq!(
+                matches.len(),
+                1,
+                "role change must not leave ghost duplicate"
+            );
             assert_eq!(matches[0].role, "auxiliary");
             assert!(matches[0].bearer_token.as_deref().unwrap_or("").is_empty());
         }
@@ -4300,14 +4565,14 @@ mod tests {
         )
         .await;
         assert_eq!(del.status(), StatusCode::OK);
-        assert!(state.registry.read().await.get("provider-p_ollama").is_none());
+        assert!(state
+            .registry
+            .read()
+            .await
+            .get("provider-p_ollama")
+            .is_none());
 
-        let del_missing = delete_provider(
-            State(state),
-            admin_h,
-            Path("p_ollama".into()),
-        )
-        .await;
+        let del_missing = delete_provider(State(state), admin_h, Path("p_ollama".into())).await;
         assert_eq!(del_missing.status(), StatusCode::NOT_FOUND);
     }
 
@@ -4351,8 +4616,14 @@ mod tests {
             .route(
                 "/v1/models",
                 get(|headers: axum::http::HeaderMap| async move {
-                    let key = headers.get("x-api-key").and_then(|v| v.to_str().ok()).unwrap_or("");
-                    let ver = headers.get("anthropic-version").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    let key = headers
+                        .get("x-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let ver = headers
+                        .get("anthropic-version")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
                     assert_eq!(key, "sk-ant-test");
                     assert_eq!(ver, "2023-06-01");
                     axum::Json(serde_json::json!({
@@ -4363,8 +4634,14 @@ mod tests {
             .route(
                 "/v1/messages",
                 post(|headers: axum::http::HeaderMap| async move {
-                    let key = headers.get("x-api-key").and_then(|v| v.to_str().ok()).unwrap_or("");
-                    let ver = headers.get("anthropic-version").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    let key = headers
+                        .get("x-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let ver = headers
+                        .get("anthropic-version")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
                     assert_eq!(key, "sk-ant-test");
                     assert_eq!(ver, "2023-06-01");
                     axum::Json(serde_json::json!({
@@ -4395,10 +4672,8 @@ mod tests {
         )
         .await;
         assert_eq!(disc.status(), StatusCode::OK);
-        let disc_json: serde_json::Value = serde_json::from_slice(
-            &disc.into_body().collect().await.unwrap().to_bytes(),
-        )
-        .unwrap();
+        let disc_json: serde_json::Value =
+            serde_json::from_slice(&disc.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(disc_json["models"][0]["id"], "claude-sonnet-4-5");
 
         let add = add_provider(
@@ -4430,7 +4705,9 @@ mod tests {
         use axum::routing::get;
         use std::sync::Mutex;
 
-        async fn spawn_auth_models_stub(ids: Vec<&'static str>) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+        async fn spawn_auth_models_stub(
+            ids: Vec<&'static str>,
+        ) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
             let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
             let cap = seen.clone();
             let app = axum::Router::new().route(
@@ -4471,10 +4748,8 @@ mod tests {
         });
         let resp = list_models(State(standalone_empty), axum::http::HeaderMap::new()).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        let body: serde_json::Value = serde_json::from_slice(
-            &resp.into_body().collect().await.unwrap().to_bytes(),
-        )
-        .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         let ids: Vec<&str> = body["data"]
             .as_array()
             .unwrap()
@@ -4538,24 +4813,43 @@ mod tests {
         });
 
         let resp = list_models(State(state.clone()), axum::http::HeaderMap::new()).await;
-        let body: serde_json::Value = serde_json::from_slice(
-            &resp.into_body().collect().await.unwrap().to_bytes(),
-        )
-        .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         let data = body["data"].as_array().unwrap();
         let find_id = |id: &str| data.iter().find(|m| m["id"] == id);
         assert!(find_id("node-model").is_some());
         assert!(find_id("prov-model").is_some());
         assert!(find_id("llama-static").is_some());
-        assert_eq!(find_id("custom-emb").unwrap()["capabilities"]["embeddings"], true);
-        assert_eq!(find_id("custom-rr").unwrap()["capabilities"]["rerank"], true);
+        assert_eq!(
+            find_id("custom-emb").unwrap()["capabilities"]["embeddings"],
+            true
+        );
+        assert_eq!(
+            find_id("custom-rr").unwrap()["capabilities"]["rerank"],
+            true
+        );
         assert!(find_id("denied-model").is_none());
 
-        assert_eq!(node_auth.lock().unwrap().first().unwrap().as_deref(), Some("Bearer node-secret"));
-        assert_eq!(prov_auth.lock().unwrap().first().unwrap().as_deref(), Some("Bearer prov-secret"));
-        assert_eq!(llama_auth.lock().unwrap().first().unwrap().as_deref(), Some("Bearer llama-secret"));
-        assert_eq!(emb_auth.lock().unwrap().first().unwrap().as_deref(), Some("Bearer emb-secret"));
-        assert_eq!(rr_auth.lock().unwrap().first().unwrap().as_deref(), Some("Bearer rr-secret"));
+        assert_eq!(
+            node_auth.lock().unwrap().first().unwrap().as_deref(),
+            Some("Bearer node-secret")
+        );
+        assert_eq!(
+            prov_auth.lock().unwrap().first().unwrap().as_deref(),
+            Some("Bearer prov-secret")
+        );
+        assert_eq!(
+            llama_auth.lock().unwrap().first().unwrap().as_deref(),
+            Some("Bearer llama-secret")
+        );
+        assert_eq!(
+            emb_auth.lock().unwrap().first().unwrap().as_deref(),
+            Some("Bearer emb-secret")
+        );
+        assert_eq!(
+            rr_auth.lock().unwrap().first().unwrap().as_deref(),
+            Some("Bearer rr-secret")
+        );
 
         // get_model_by_id returns 200 for discovered, 404 for denied or unknown.
         let ok_res = get_model_by_id(
@@ -4601,12 +4895,16 @@ mod tests {
         );
         let resp = active_models(State(state)).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        let body: serde_json::Value = serde_json::from_slice(
-            &resp.into_body().collect().await.unwrap().to_bytes(),
-        )
-        .unwrap();
-        assert!(body["main"]["model"].is_null(), "standalone must not fall back to Qwythos-9B-v2");
-        assert!(body["auxiliary"]["model"].is_null(), "standalone must not fall back to LFM2.5-2.6B");
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(
+            body["main"]["model"].is_null(),
+            "standalone must not fall back to Qwythos-9B-v2"
+        );
+        assert!(
+            body["auxiliary"]["model"].is_null(),
+            "standalone must not fall back to LFM2.5-2.6B"
+        );
         assert_eq!(body["roles"]["embeddings"]["model"], "bge-m3");
         assert_eq!(body["roles"]["embeddings"]["active"], true);
     }
@@ -4653,10 +4951,8 @@ mod tests {
         admin_h.insert("x-cascade-admin-key", "adm".parse().unwrap());
         let resp = refresh_models_upstreams(State(state.clone()), admin_h).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        let body: serde_json::Value = serde_json::from_slice(
-            &resp.into_body().collect().await.unwrap().to_bytes(),
-        )
-        .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(body["updated"], 1);
 
         let reg = state.registry.read().await;
@@ -4692,7 +4988,12 @@ mod tests {
             Some("text/markdown; charset=utf-8")
         );
         let text = String::from_utf8(
-            resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
         )
         .unwrap();
         assert!(text.contains("Anthropic-compatible Messages API"));
@@ -4742,7 +5043,12 @@ mod tests {
                 Some("text/markdown; charset=utf-8")
             );
             let text = String::from_utf8(
-                resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+                resp.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
             )
             .unwrap();
             assert!(
@@ -4761,7 +5067,12 @@ mod tests {
             let resp = docs_page_localized(Path((raw_lang.into(), "guide.md".into()))).await;
             assert_eq!(resp.status(), StatusCode::OK, "{raw_lang} should normalize");
             let text = String::from_utf8(
-                resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+                resp.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
             )
             .unwrap();
             assert!(text.contains(expected));
@@ -4772,7 +5083,12 @@ mod tests {
         let bad_doc = docs_page_localized(Path(("en".into(), "unknown.md".into()))).await;
         assert_eq!(bad_doc.status(), StatusCode::NOT_FOUND);
 
-        for name in ["configuration.md", "notebooks-mcp.md", "guide.md", "help.md"] {
+        for name in [
+            "configuration.md",
+            "notebooks-mcp.md",
+            "guide.md",
+            "help.md",
+        ] {
             let resp = docs_page(Path(name.into())).await;
             assert_eq!(resp.status(), StatusCode::OK, "{name} should be served");
         }

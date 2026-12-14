@@ -1,10 +1,10 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::info;
 
-use crate::types::ProviderConfig;
 use crate::registry::{RegisterUpstreamRequest, UpstreamNode};
+use crate::types::ProviderConfig;
 use crate::usage::UsageEvent;
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug)]
 pub struct Db {
     conn: Mutex<Connection>,
+    db_path: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -20,6 +21,7 @@ impl Db {
         let conn = Connection::open(db_path)?;
         let db = Self {
             conn: Mutex::new(conn),
+            db_path: Some(db_path.to_string()),
         };
         db.init_tables()?;
         Ok(db)
@@ -29,9 +31,14 @@ impl Db {
         let conn = Connection::open_in_memory()?;
         let db = Self {
             conn: Mutex::new(conn),
+            db_path: None,
         };
         db.init_tables()?;
         Ok(db)
+    }
+
+    pub fn db_path(&self) -> Option<&str> {
+        self.db_path.as_deref()
     }
 
     /// Acquires the SQLite connection lock, recovering from poison so a panic
@@ -109,6 +116,155 @@ impl Db {
             );
             CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_events(ts_ms);
             CREATE INDEX IF NOT EXISTS idx_usage_undelivered ON usage_events(delivered, ts_ms);
+            CREATE TABLE IF NOT EXISTS guardrail_policies (
+                id TEXT PRIMARY KEY,
+                name TEXT UNIQUE NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                log_raw_content INTEGER NOT NULL DEFAULT 0,
+                config_json TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS guardrail_versions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                policy_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                config_json TEXT NOT NULL,
+                changed_by TEXT,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_guardrail_versions_policy ON guardrail_versions(policy_id, version);
+            CREATE TABLE IF NOT EXISTS guardrail_matches (
+                id TEXT PRIMARY KEY,
+                ts_ms INTEGER NOT NULL,
+                request_id TEXT,
+                policy_id TEXT,
+                rule_id TEXT,
+                rule_type TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                action TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                matched_text TEXT,
+                false_positive INTEGER NOT NULL DEFAULT 0,
+                latency_ms INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_guardrail_matches_ts ON guardrail_matches(ts_ms);
+            CREATE TABLE IF NOT EXISTS firewall_policies (
+                id TEXT PRIMARY KEY,
+                name TEXT UNIQUE NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                default_verdict TEXT NOT NULL DEFAULT 'audit',
+                shadow_mode INTEGER NOT NULL DEFAULT 0,
+                config_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS firewall_rules (
+                id TEXT PRIMARY KEY,
+                policy_id TEXT NOT NULL,
+                priority INTEGER NOT NULL DEFAULT 100,
+                label TEXT NOT NULL,
+                stage TEXT,
+                tool_name_glob TEXT NOT NULL,
+                skill_name_glob TEXT,
+                verdict TEXT NOT NULL,
+                config_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_firewall_rules_policy ON firewall_rules(policy_id, priority, id);
+            CREATE TABLE IF NOT EXISTS firewall_events (
+                id TEXT PRIMARY KEY,
+                ts_ms INTEGER NOT NULL,
+                request_id TEXT,
+                run_id TEXT,
+                session_id TEXT,
+                policy_id TEXT,
+                rule_id TEXT,
+                surface TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                verdict TEXT NOT NULL,
+                reason TEXT,
+                metadata_json TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_firewall_events_ts ON firewall_events(ts_ms);
+            CREATE TABLE IF NOT EXISTS firewall_approvals (
+                id TEXT PRIMARY KEY,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                args_hash TEXT NOT NULL,
+                rule_id TEXT,
+                token_hash TEXT,
+                resolved_by TEXT,
+                resolved_at INTEGER,
+                note TEXT
+            );
+            CREATE TABLE IF NOT EXISTS mcp_servers (
+                id TEXT PRIMARY KEY,
+                name TEXT UNIQUE NOT NULL,
+                endpoint TEXT NOT NULL,
+                auth_mode TEXT NOT NULL DEFAULT 'none',
+                auth_encrypted TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'ok',
+                last_checked_at INTEGER,
+                tools_json TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS skill_manifests (
+                id TEXT PRIMARY KEY,
+                name TEXT UNIQUE NOT NULL,
+                kind TEXT NOT NULL,
+                source TEXT NOT NULL,
+                manifest_json TEXT NOT NULL,
+                risk_score INTEGER NOT NULL DEFAULT 0,
+                risk_band TEXT NOT NULL DEFAULT 'low',
+                mode TEXT NOT NULL DEFAULT 'allow',
+                findings_json TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS api_key_policies (
+                key_hash TEXT PRIMARY KEY,
+                label TEXT,
+                guardrail_id TEXT,
+                firewall_policy_id TEXT,
+                cloak_mode TEXT NOT NULL DEFAULT 'inherit',
+                allow_cloak_opt_out INTEGER NOT NULL DEFAULT 0,
+                allowed_models_json TEXT,
+                residency_region TEXT,
+                zdr_required INTEGER NOT NULL DEFAULT 0,
+                scope TEXT NOT NULL DEFAULT 'inference',
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS compliance_reports (
+                id TEXT PRIMARY KEY,
+                framework TEXT NOT NULL,
+                declared_region TEXT,
+                period_start INTEGER NOT NULL,
+                period_end INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                signature_b64 TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS admin_audit_log (
+                id TEXT PRIMARY KEY,
+                ts_ms INTEGER NOT NULL,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target_type TEXT NOT NULL,
+                target_id TEXT,
+                summary TEXT,
+                snapshot_json TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_admin_audit_ts ON admin_audit_log(ts_ms);
             ",
         )?;
         Ok(())
@@ -171,7 +327,10 @@ impl Db {
         let conn = self.conn();
         let now = Self::now_secs();
         let cutoff = now - retention_secs as i64;
-        let deleted = conn.execute("DELETE FROM metrics_history WHERE timestamp < ?1", params![cutoff])?;
+        let deleted = conn.execute(
+            "DELETE FROM metrics_history WHERE timestamp < ?1",
+            params![cutoff],
+        )?;
         if deleted > 0 {
             info!("Cleaned up {} old metric records (48h retention)", deleted);
         }
@@ -265,7 +424,8 @@ impl Db {
 
     pub fn load_local_launches(&self) -> Result<Vec<(String, StoredLocalLaunch)>, rusqlite::Error> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT id, config FROM local_launches ORDER BY updated_at DESC")?;
+        let mut stmt =
+            conn.prepare("SELECT id, config FROM local_launches ORDER BY updated_at DESC")?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -285,6 +445,554 @@ impl Db {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuardrailPolicyRow {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub is_default: bool,
+    pub log_raw_content: bool,
+    pub config_json: String,
+    pub version: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuardrailVersionRow {
+    pub id: i64,
+    pub policy_id: String,
+    pub version: i64,
+    pub config_json: String,
+    pub changed_by: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuardrailMatchRow {
+    pub id: String,
+    pub ts_ms: i64,
+    pub request_id: Option<String>,
+    pub policy_id: Option<String>,
+    pub rule_id: Option<String>,
+    pub rule_type: String,
+    pub stage: String,
+    pub action: String,
+    pub detail: String,
+    pub matched_text: Option<String>,
+    pub false_positive: bool,
+    pub latency_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GuardrailMatchFilter {
+    pub policy_id: Option<String>,
+    pub rule_type: Option<String>,
+    pub action: Option<String>,
+    pub stage: Option<String>,
+    pub since_ms: Option<i64>,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiKeyPolicyRow {
+    pub key_hash: String,
+    pub label: Option<String>,
+    pub guardrail_id: Option<String>,
+    pub firewall_policy_id: Option<String>,
+    pub cloak_mode: String,
+    pub allow_cloak_opt_out: bool,
+    pub allowed_models_json: Option<String>,
+    pub residency_region: Option<String>,
+    pub zdr_required: bool,
+    pub scope: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminAuditRow {
+    pub id: String,
+    pub ts_ms: i64,
+    pub actor: String,
+    pub action: String,
+    pub target_type: String,
+    pub target_id: Option<String>,
+    pub summary: Option<String>,
+    pub snapshot_json: Option<String>,
+}
+
+fn guardrail_policy_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GuardrailPolicyRow> {
+    Ok(GuardrailPolicyRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        enabled: row.get::<_, i64>(2)? != 0,
+        is_default: row.get::<_, i64>(3)? != 0,
+        log_raw_content: row.get::<_, i64>(4)? != 0,
+        config_json: row.get(5)?,
+        version: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
+}
+
+fn guardrail_version_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GuardrailVersionRow> {
+    Ok(GuardrailVersionRow {
+        id: row.get(0)?,
+        policy_id: row.get(1)?,
+        version: row.get(2)?,
+        config_json: row.get(3)?,
+        changed_by: row.get(4)?,
+        created_at: row.get(5)?,
+    })
+}
+
+fn guardrail_match_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GuardrailMatchRow> {
+    Ok(GuardrailMatchRow {
+        id: row.get(0)?,
+        ts_ms: row.get(1)?,
+        request_id: row.get(2)?,
+        policy_id: row.get(3)?,
+        rule_id: row.get(4)?,
+        rule_type: row.get(5)?,
+        stage: row.get(6)?,
+        action: row.get(7)?,
+        detail: row.get(8)?,
+        matched_text: row.get(9)?,
+        false_positive: row.get::<_, i64>(10)? != 0,
+        latency_ms: row.get(11)?,
+    })
+}
+
+fn api_key_policy_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApiKeyPolicyRow> {
+    Ok(ApiKeyPolicyRow {
+        key_hash: row.get(0)?,
+        label: row.get(1)?,
+        guardrail_id: row.get(2)?,
+        firewall_policy_id: row.get(3)?,
+        cloak_mode: row.get(4)?,
+        allow_cloak_opt_out: row.get::<_, i64>(5)? != 0,
+        allowed_models_json: row.get(6)?,
+        residency_region: row.get(7)?,
+        zdr_required: row.get::<_, i64>(8)? != 0,
+        scope: row.get(9)?,
+        updated_at: row.get(10)?,
+    })
+}
+
+fn admin_audit_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AdminAuditRow> {
+    Ok(AdminAuditRow {
+        id: row.get(0)?,
+        ts_ms: row.get(1)?,
+        actor: row.get(2)?,
+        action: row.get(3)?,
+        target_type: row.get(4)?,
+        target_id: row.get(5)?,
+        summary: row.get(6)?,
+        snapshot_json: row.get(7)?,
+    })
+}
+
+fn grouped_match_counts(
+    conn: &Connection,
+    column: &str,
+    since_ms: i64,
+) -> rusqlite::Result<serde_json::Value> {
+    let sql = format!(
+        "SELECT {column}, COUNT(*) FROM guardrail_matches WHERE ts_ms >= ?1 \
+         GROUP BY {column} ORDER BY {column}"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![since_ms], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    let mut counts = serde_json::Map::new();
+    for row in rows {
+        let (key, count) = row?;
+        counts.insert(key, serde_json::json!(count));
+    }
+    Ok(serde_json::Value::Object(counts))
+}
+
+/// Governance persistence for guardrails, API-key policy, and admin audit.
+#[allow(dead_code)]
+impl Db {
+    pub fn upsert_guardrail_policy(&self, row: &GuardrailPolicyRow) -> Result<(), rusqlite::Error> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if row.is_default {
+            tx.execute("UPDATE guardrail_policies SET is_default = 0", [])?;
+        }
+        tx.execute(
+            "INSERT INTO guardrail_policies (
+                id, name, enabled, is_default, log_raw_content, config_json,
+                version, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                enabled = excluded.enabled,
+                is_default = excluded.is_default,
+                log_raw_content = excluded.log_raw_content,
+                config_json = excluded.config_json,
+                version = excluded.version,
+                updated_at = excluded.updated_at",
+            params![
+                row.id,
+                row.name,
+                row.enabled as i64,
+                row.is_default as i64,
+                row.log_raw_content as i64,
+                row.config_json,
+                row.version,
+                row.created_at,
+                row.updated_at,
+            ],
+        )?;
+        tx.commit()
+    }
+
+    pub fn get_guardrail_policy(
+        &self,
+        id: &str,
+    ) -> Result<Option<GuardrailPolicyRow>, rusqlite::Error> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT id, name, enabled, is_default, log_raw_content, config_json,
+                    version, created_at, updated_at
+             FROM guardrail_policies WHERE id = ?1",
+            params![id],
+            guardrail_policy_from_row,
+        )
+        .optional()
+    }
+
+    pub fn get_guardrail_policy_by_name(
+        &self,
+        name: &str,
+    ) -> Result<Option<GuardrailPolicyRow>, rusqlite::Error> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT id, name, enabled, is_default, log_raw_content, config_json,
+                    version, created_at, updated_at
+             FROM guardrail_policies WHERE name = ?1",
+            params![name],
+            guardrail_policy_from_row,
+        )
+        .optional()
+    }
+
+    pub fn get_default_guardrail_policy(
+        &self,
+    ) -> Result<Option<GuardrailPolicyRow>, rusqlite::Error> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT id, name, enabled, is_default, log_raw_content, config_json,
+                    version, created_at, updated_at
+             FROM guardrail_policies WHERE is_default = 1 AND enabled = 1 LIMIT 1",
+            [],
+            guardrail_policy_from_row,
+        )
+        .optional()
+    }
+
+    pub fn list_guardrail_policies(&self) -> Result<Vec<GuardrailPolicyRow>, rusqlite::Error> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, enabled, is_default, log_raw_content, config_json,
+                    version, created_at, updated_at
+             FROM guardrail_policies ORDER BY name",
+        )?;
+        let rows = stmt.query_map([], guardrail_policy_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+    }
+
+    pub fn delete_guardrail_policy(&self, id: &str) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn();
+        let deleted = conn.execute("DELETE FROM guardrail_policies WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn set_default_guardrail_policy(&self, id: &str) -> Result<bool, rusqlite::Error> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE guardrail_policies SET is_default = 0", [])?;
+        let updated = tx.execute(
+            "UPDATE guardrail_policies SET is_default = 1 WHERE id = ?1",
+            params![id],
+        )?;
+        if updated > 0 {
+            tx.commit()?;
+            Ok(true)
+        } else {
+            tx.rollback()?;
+            Ok(false)
+        }
+    }
+
+    pub fn insert_guardrail_version(
+        &self,
+        policy_id: &str,
+        version: i64,
+        config_json: &str,
+        changed_by: Option<&str>,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO guardrail_versions (policy_id, version, config_json, changed_by, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![policy_id, version, config_json, changed_by, Self::now_secs()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_guardrail_versions(
+        &self,
+        policy_id: &str,
+    ) -> Result<Vec<GuardrailVersionRow>, rusqlite::Error> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, policy_id, version, config_json, changed_by, created_at
+             FROM guardrail_versions WHERE policy_id = ?1 ORDER BY version",
+        )?;
+        let rows = stmt.query_map(params![policy_id], guardrail_version_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+    }
+
+    pub fn get_guardrail_version(
+        &self,
+        policy_id: &str,
+        version: i64,
+    ) -> Result<Option<GuardrailVersionRow>, rusqlite::Error> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT id, policy_id, version, config_json, changed_by, created_at
+             FROM guardrail_versions WHERE policy_id = ?1 AND version = ?2",
+            params![policy_id, version],
+            guardrail_version_from_row,
+        )
+        .optional()
+    }
+
+    pub fn insert_guardrail_match(&self, row: &GuardrailMatchRow) -> Result<(), rusqlite::Error> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO guardrail_matches (
+                id, ts_ms, request_id, policy_id, rule_id, rule_type, stage, action,
+                detail, matched_text, false_positive, latency_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                row.id,
+                row.ts_ms,
+                row.request_id,
+                row.policy_id,
+                row.rule_id,
+                row.rule_type,
+                row.stage,
+                row.action,
+                row.detail,
+                row.matched_text,
+                row.false_positive as i64,
+                row.latency_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_guardrail_matches(
+        &self,
+        filter: &GuardrailMatchFilter,
+    ) -> Result<Vec<GuardrailMatchRow>, rusqlite::Error> {
+        let mut sql = String::from(
+            "SELECT id, ts_ms, request_id, policy_id, rule_id, rule_type, stage,
+                    action, detail, matched_text, false_positive, latency_ms
+             FROM guardrail_matches WHERE 1 = 1",
+        );
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if let Some(v) = &filter.policy_id {
+            sql.push_str(" AND policy_id = ?");
+            args.push(Box::new(v.clone()));
+        }
+        if let Some(v) = &filter.rule_type {
+            sql.push_str(" AND rule_type = ?");
+            args.push(Box::new(v.clone()));
+        }
+        if let Some(v) = &filter.action {
+            sql.push_str(" AND action = ?");
+            args.push(Box::new(v.clone()));
+        }
+        if let Some(v) = &filter.stage {
+            sql.push_str(" AND stage = ?");
+            args.push(Box::new(v.clone()));
+        }
+        if let Some(v) = filter.since_ms {
+            sql.push_str(" AND ts_ms >= ?");
+            args.push(Box::new(v));
+        }
+        sql.push_str(" ORDER BY ts_ms DESC, rowid DESC LIMIT ?");
+        let limit = if filter.limit == 0 { 100 } else { filter.limit };
+        args.push(Box::new(limit as i64));
+
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
+        let rows = stmt.query_map(params.as_slice(), guardrail_match_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+    }
+
+    pub fn mark_guardrail_match_fp(
+        &self,
+        id: &str,
+        false_positive: bool,
+    ) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn();
+        let updated = conn.execute(
+            "UPDATE guardrail_matches SET false_positive = ?2 WHERE id = ?1",
+            params![id, false_positive as i64],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn guardrail_match_stats(
+        &self,
+        since_ms: i64,
+    ) -> Result<serde_json::Value, rusqlite::Error> {
+        let conn = self.conn();
+        let total: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM guardrail_matches WHERE ts_ms >= ?1",
+            params![since_ms],
+            |row| row.get(0),
+        )?;
+        let fp_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM guardrail_matches
+             WHERE ts_ms >= ?1 AND false_positive = 1",
+            params![since_ms],
+            |row| row.get(0),
+        )?;
+        let by_action = grouped_match_counts(&conn, "action", since_ms)?;
+        let by_rule_type = grouped_match_counts(&conn, "rule_type", since_ms)?;
+        Ok(serde_json::json!({
+            "total": total,
+            "by_action": by_action,
+            "by_rule_type": by_rule_type,
+            "fp_count": fp_count,
+        }))
+    }
+
+    pub fn upsert_api_key_policy(&self, row: &ApiKeyPolicyRow) -> Result<(), rusqlite::Error> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO api_key_policies (
+                key_hash, label, guardrail_id, firewall_policy_id, cloak_mode,
+                allow_cloak_opt_out, allowed_models_json, residency_region,
+                zdr_required, scope, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(key_hash) DO UPDATE SET
+                label = excluded.label,
+                guardrail_id = excluded.guardrail_id,
+                firewall_policy_id = excluded.firewall_policy_id,
+                cloak_mode = excluded.cloak_mode,
+                allow_cloak_opt_out = excluded.allow_cloak_opt_out,
+                allowed_models_json = excluded.allowed_models_json,
+                residency_region = excluded.residency_region,
+                zdr_required = excluded.zdr_required,
+                scope = excluded.scope,
+                updated_at = excluded.updated_at",
+            params![
+                row.key_hash,
+                row.label,
+                row.guardrail_id,
+                row.firewall_policy_id,
+                row.cloak_mode,
+                row.allow_cloak_opt_out as i64,
+                row.allowed_models_json,
+                row.residency_region,
+                row.zdr_required as i64,
+                row.scope,
+                row.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_api_key_policy(
+        &self,
+        key_hash: &str,
+    ) -> Result<Option<ApiKeyPolicyRow>, rusqlite::Error> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT key_hash, label, guardrail_id, firewall_policy_id, cloak_mode,
+                    allow_cloak_opt_out, allowed_models_json, residency_region,
+                    zdr_required, scope, updated_at
+             FROM api_key_policies WHERE key_hash = ?1",
+            params![key_hash],
+            api_key_policy_from_row,
+        )
+        .optional()
+    }
+
+    pub fn list_api_key_policies(&self) -> Result<Vec<ApiKeyPolicyRow>, rusqlite::Error> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT key_hash, label, guardrail_id, firewall_policy_id, cloak_mode,
+                    allow_cloak_opt_out, allowed_models_json, residency_region,
+                    zdr_required, scope, updated_at
+             FROM api_key_policies ORDER BY key_hash",
+        )?;
+        let rows = stmt.query_map([], api_key_policy_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+    }
+
+    pub fn delete_api_key_policy(&self, key_hash: &str) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn();
+        let deleted = conn.execute(
+            "DELETE FROM api_key_policies WHERE key_hash = ?1",
+            params![key_hash],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    pub fn insert_admin_audit(&self, row: &AdminAuditRow) -> Result<(), rusqlite::Error> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO admin_audit_log (
+                id, ts_ms, actor, action, target_type, target_id, summary, snapshot_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                row.id,
+                row.ts_ms,
+                row.actor,
+                row.action,
+                row.target_type,
+                row.target_id,
+                row.summary,
+                row.snapshot_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_admin_audit(&self, id: &str) -> Result<Option<AdminAuditRow>, rusqlite::Error> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT id, ts_ms, actor, action, target_type, target_id, summary, snapshot_json
+             FROM admin_audit_log WHERE id = ?1",
+            params![id],
+            admin_audit_from_row,
+        )
+        .optional()
+    }
+
+    pub fn list_admin_audit(&self, limit: usize) -> Result<Vec<AdminAuditRow>, rusqlite::Error> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, ts_ms, actor, action, target_type, target_id, summary, snapshot_json
+             FROM admin_audit_log ORDER BY ts_ms DESC, rowid DESC LIMIT ?1",
+        )?;
+        let limit = if limit == 0 { 100 } else { limit };
+        let rows = stmt.query_map(params![limit as i64], admin_audit_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+    }
+}
+
 /// Usage metering persistence (see `usage.rs`).
 #[allow(dead_code)]
 impl Db {
@@ -295,7 +1003,10 @@ impl Db {
             .as_millis() as u64
     }
 
-    fn insert_usage_stmt(stmt: &mut rusqlite::Statement<'_>, ev: &UsageEvent) -> Result<(), rusqlite::Error> {
+    fn insert_usage_stmt(
+        stmt: &mut rusqlite::Statement<'_>,
+        ev: &UsageEvent,
+    ) -> Result<(), rusqlite::Error> {
         stmt.execute(params![
             ev.id,
             ev.ts_ms as i64,
@@ -457,7 +1168,11 @@ impl Db {
     /// Delete DELIVERED events older than `retention_ms`. Undelivered rows are
     /// never removed here unless `include_undelivered` is true (used when no
     /// webhook is configured).
-    pub fn cleanup_usage(&self, retention_ms: u64, include_undelivered: bool) -> Result<usize, rusqlite::Error> {
+    pub fn cleanup_usage(
+        &self,
+        retention_ms: u64,
+        include_undelivered: bool,
+    ) -> Result<usize, rusqlite::Error> {
         let conn = self.conn();
         let cutoff = Self::now_ms().saturating_sub(retention_ms) as i64;
         let sql = if include_undelivered {
@@ -534,11 +1249,15 @@ mod usage_tests {
     #[test]
     fn insert_and_summary_group_by_tenant_and_model() {
         let db = Db::new_in_memory().unwrap();
-        db.insert_usage(&event("a", 1_000, Some("acme"), "m1", "chat")).unwrap();
-        db.insert_usage(&event("b", 2_000, Some("acme"), "m2", "chat")).unwrap();
-        db.insert_usage(&event("c", 3_000, None, "m1", "embeddings")).unwrap();
+        db.insert_usage(&event("a", 1_000, Some("acme"), "m1", "chat"))
+            .unwrap();
+        db.insert_usage(&event("b", 2_000, Some("acme"), "m2", "chat"))
+            .unwrap();
+        db.insert_usage(&event("c", 3_000, None, "m1", "embeddings"))
+            .unwrap();
         // Duplicate id is ignored.
-        db.insert_usage(&event("a", 1_000, Some("acme"), "m1", "chat")).unwrap();
+        db.insert_usage(&event("a", 1_000, Some("acme"), "m1", "chat"))
+            .unwrap();
 
         let rows = db.usage_summary(0, "tenant").unwrap();
         assert_eq!(rows.len(), 2);
@@ -553,10 +1272,16 @@ mod usage_tests {
         assert_eq!(none["count"], 1);
 
         let by_model = db.usage_summary(0, "model").unwrap();
-        assert_eq!(by_model.iter().find(|r| r["key"] == "m1").unwrap()["count"], 2);
+        assert_eq!(
+            by_model.iter().find(|r| r["key"] == "m1").unwrap()["count"],
+            2
+        );
 
         let by_kind = db.usage_summary(0, "kind").unwrap();
-        assert_eq!(by_kind.iter().find(|r| r["key"] == "chat").unwrap()["count"], 2);
+        assert_eq!(
+            by_kind.iter().find(|r| r["key"] == "chat").unwrap()["count"],
+            2
+        );
 
         // since filter excludes older rows.
         let recent = db.usage_summary(2_500, "tenant").unwrap();
@@ -569,9 +1294,12 @@ mod usage_tests {
     #[test]
     fn undelivered_then_mark_delivered_then_cleanup() {
         let db = Db::new_in_memory().unwrap();
-        db.insert_usage(&event("a", 1_000, Some("t"), "m", "chat")).unwrap();
-        db.insert_usage(&event("b", 2_000, Some("t"), "m", "chat")).unwrap();
-        db.insert_usage(&event("c", 3_000, Some("t"), "m", "chat")).unwrap();
+        db.insert_usage(&event("a", 1_000, Some("t"), "m", "chat"))
+            .unwrap();
+        db.insert_usage(&event("b", 2_000, Some("t"), "m", "chat"))
+            .unwrap();
+        db.insert_usage(&event("c", 3_000, Some("t"), "m", "chat"))
+            .unwrap();
         assert_eq!(db.pending_usage_count().unwrap(), 3);
 
         let batch = db.undelivered_usage(2).unwrap();
@@ -704,11 +1432,17 @@ struct StoredUpstream {
 impl From<&UpstreamNode> for StoredUpstream {
     fn from(node: &UpstreamNode) -> Self {
         Self {
-            id: node.id.clone(), endpoint_url: node.endpoint_url.clone(),
-            engine: node.engine.clone(), bearer_token: node.bearer_token.clone(),
-            weight: node.weight, max_context_length: node.max_context_length,
-            active: node.active, label: node.label.clone(), provider: node.provider.clone(),
-            cost_per_hour: node.cost_per_hour, health_url: node.health_url.clone(),
+            id: node.id.clone(),
+            endpoint_url: node.endpoint_url.clone(),
+            engine: node.engine.clone(),
+            bearer_token: node.bearer_token.clone(),
+            weight: node.weight,
+            max_context_length: node.max_context_length,
+            active: node.active,
+            label: node.label.clone(),
+            provider: node.provider.clone(),
+            cost_per_hour: node.cost_per_hour,
+            health_url: node.health_url.clone(),
             model: node.model.clone(),
         }
     }
@@ -717,11 +1451,18 @@ impl From<&UpstreamNode> for StoredUpstream {
 impl StoredUpstream {
     fn into_request(self) -> RegisterUpstreamRequest {
         RegisterUpstreamRequest {
-            endpoint_url: Some(self.endpoint_url), engine: self.engine,
-            bearer_token: self.bearer_token, weight: Some(self.weight),
-            max_context_length: self.max_context_length, id: Some(self.id),
-            label: self.label, provider: self.provider, cost_per_hour: self.cost_per_hour,
-            health_url: self.health_url, enabled: Some(self.active), model: self.model,
+            endpoint_url: Some(self.endpoint_url),
+            engine: self.engine,
+            bearer_token: self.bearer_token,
+            weight: Some(self.weight),
+            max_context_length: self.max_context_length,
+            id: Some(self.id),
+            label: self.label,
+            provider: self.provider,
+            cost_per_hour: self.cost_per_hour,
+            health_url: self.health_url,
+            enabled: Some(self.active),
+            model: self.model,
         }
     }
 }
@@ -735,24 +1476,322 @@ mod upstream_tests {
     fn upstreams_round_trip_with_engine_credentials_and_disabled_state() {
         let db = Db::new_in_memory().unwrap();
         let mut registry = UpstreamRegistry::default();
-        let node = registry.upsert("main", RegisterUpstreamRequest {
-            endpoint_url: Some("http://host.docker.internal:8080/v1/chat/completions".into()),
-            engine: Some("vmlx".into()),
-            bearer_token: Some("secret-token".into()),
-            id: Some("mac-main".into()),
-            enabled: Some(false),
-            weight: Some(3),
-            ..Default::default()
-        }).node;
+        let node = registry
+            .upsert(
+                "main",
+                RegisterUpstreamRequest {
+                    endpoint_url: Some(
+                        "http://host.docker.internal:8080/v1/chat/completions".into(),
+                    ),
+                    engine: Some("vmlx".into()),
+                    bearer_token: Some("secret-token".into()),
+                    id: Some("mac-main".into()),
+                    enabled: Some(false),
+                    weight: Some(3),
+                    ..Default::default()
+                },
+            )
+            .node;
         db.save_upstreams(&[node]).unwrap();
         let rows = db.load_upstreams().unwrap();
         assert_eq!(rows.len(), 1);
         let (role, request) = &rows[0];
         assert_eq!(role, "main");
         assert_eq!(request.engine.as_deref(), Some("vmlx"));
-        assert_eq!(request.endpoint_url.as_deref(), Some("http://host.docker.internal:8080/v1/chat/completions"));
+        assert_eq!(
+            request.endpoint_url.as_deref(),
+            Some("http://host.docker.internal:8080/v1/chat/completions")
+        );
         assert_eq!(request.bearer_token.as_deref(), Some("secret-token"));
         assert_eq!(request.enabled, Some(false));
         assert_eq!(request.weight, Some(3));
+    }
+}
+
+#[cfg(test)]
+mod governance_tests {
+    use super::*;
+
+    fn policy(id: &str, name: &str, is_default: bool) -> GuardrailPolicyRow {
+        GuardrailPolicyRow {
+            id: id.into(),
+            name: name.into(),
+            enabled: true,
+            is_default,
+            log_raw_content: false,
+            config_json: "{}".into(),
+            version: 1,
+            created_at: 1_000,
+            updated_at: 1_000,
+        }
+    }
+
+    fn match_row(id: &str, ts_ms: i64, rule_type: &str, action: &str) -> GuardrailMatchRow {
+        GuardrailMatchRow {
+            id: id.into(),
+            ts_ms,
+            request_id: Some("req-1".into()),
+            policy_id: Some("p1".into()),
+            rule_id: Some("r1".into()),
+            rule_type: rule_type.into(),
+            stage: "input".into(),
+            action: action.into(),
+            detail: "matched".into(),
+            matched_text: Some("secret".into()),
+            false_positive: false,
+            latency_ms: 3,
+        }
+    }
+
+    #[test]
+    fn init_tables_creates_all_governance_tables() {
+        let db = Db::new_in_memory().unwrap();
+        let conn = db.conn();
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .unwrap();
+        let names: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+
+        for table in [
+            "guardrail_policies",
+            "guardrail_versions",
+            "guardrail_matches",
+            "firewall_policies",
+            "firewall_rules",
+            "firewall_events",
+            "firewall_approvals",
+            "mcp_servers",
+            "skill_manifests",
+            "api_key_policies",
+            "compliance_reports",
+            "admin_audit_log",
+        ] {
+            assert!(names.iter().any(|n| n == table), "missing table {table}");
+        }
+    }
+
+    #[test]
+    fn db_path_reports_file_and_in_memory_origins() {
+        assert!(Db::new_in_memory().unwrap().db_path().is_none());
+
+        let dir = std::env::temp_dir().join(format!(
+            "cascade_db_path_test_{}_{}",
+            std::process::id(),
+            Db::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.db");
+        let path_str = path.to_str().unwrap();
+        let db = Db::new(path_str).unwrap();
+        assert_eq!(db.db_path(), Some(path_str));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guardrail_policy_crud_and_default_switching() {
+        let db = Db::new_in_memory().unwrap();
+        db.upsert_guardrail_policy(&policy("p1", "Default", true))
+            .unwrap();
+
+        let by_id = db.get_guardrail_policy("p1").unwrap().unwrap();
+        assert_eq!(by_id.name, "Default");
+        assert!(by_id.is_default);
+        assert_eq!(
+            db.get_guardrail_policy_by_name("Default")
+                .unwrap()
+                .unwrap()
+                .id,
+            "p1"
+        );
+        assert_eq!(db.get_default_guardrail_policy().unwrap().unwrap().id, "p1");
+        assert_eq!(db.list_guardrail_policies().unwrap().len(), 1);
+
+        // A new default demotes the previous one atomically.
+        db.upsert_guardrail_policy(&policy("p2", "Strict", true))
+            .unwrap();
+        assert_eq!(db.get_default_guardrail_policy().unwrap().unwrap().id, "p2");
+        assert!(!db.get_guardrail_policy("p1").unwrap().unwrap().is_default);
+
+        // Explicit switch back, then a non-existent id must leave p1 intact.
+        assert!(db.set_default_guardrail_policy("p1").unwrap());
+        assert_eq!(db.get_default_guardrail_policy().unwrap().unwrap().id, "p1");
+        assert!(!db.set_default_guardrail_policy("missing").unwrap());
+        assert_eq!(db.get_default_guardrail_policy().unwrap().unwrap().id, "p1");
+
+        // A non-default upsert preserves the current default.
+        let mut updated = policy("p2", "Strict", false);
+        updated.version = 2;
+        db.upsert_guardrail_policy(&updated).unwrap();
+        assert_eq!(db.get_default_guardrail_policy().unwrap().unwrap().id, "p1");
+        assert_eq!(db.get_guardrail_policy("p2").unwrap().unwrap().version, 2);
+
+        assert!(db.delete_guardrail_policy("p2").unwrap());
+        assert!(!db.delete_guardrail_policy("p2").unwrap());
+        assert!(db.get_guardrail_policy("p2").unwrap().is_none());
+    }
+
+    #[test]
+    fn guardrail_versions_insert_list_and_get() {
+        let db = Db::new_in_memory().unwrap();
+        db.insert_guardrail_version("p1", 2, "{\"v\":2}", Some("admin"))
+            .unwrap();
+        db.insert_guardrail_version("p1", 1, "{\"v\":1}", None)
+            .unwrap();
+
+        let versions = db.list_guardrail_versions("p1").unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].version, 1);
+        assert_eq!(versions[1].version, 2);
+
+        let v2 = db.get_guardrail_version("p1", 2).unwrap().unwrap();
+        assert_eq!(v2.config_json, "{\"v\":2}");
+        assert_eq!(v2.changed_by.as_deref(), Some("admin"));
+        assert!(db.get_guardrail_version("p1", 99).unwrap().is_none());
+    }
+
+    #[test]
+    fn guardrail_matches_log_filter_mark_and_stats() {
+        let db = Db::new_in_memory().unwrap();
+        db.insert_guardrail_match(&match_row("m1", 100, "pii", "redact"))
+            .unwrap();
+        db.insert_guardrail_match(&match_row("m2", 200, "pii", "redact"))
+            .unwrap();
+        db.insert_guardrail_match(&match_row("m3", 300, "secret", "audit"))
+            .unwrap();
+
+        let all = db
+            .list_guardrail_matches(&GuardrailMatchFilter::default())
+            .unwrap();
+        assert_eq!(all.len(), 3);
+        // Newest first.
+        assert_eq!(all[0].id, "m3");
+
+        let redactions = db
+            .list_guardrail_matches(&GuardrailMatchFilter {
+                action: Some("redact".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(redactions.len(), 2);
+        assert!(redactions.iter().all(|m| m.action == "redact"));
+
+        let recent = db
+            .list_guardrail_matches(&GuardrailMatchFilter {
+                since_ms: Some(200),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(recent.len(), 2);
+
+        let unbounded = GuardrailMatchFilter {
+            policy_id: Some("p1".into()),
+            stage: Some("input".into()),
+            rule_type: Some("pii".into()),
+            limit: 1,
+            ..Default::default()
+        };
+        assert_eq!(db.list_guardrail_matches(&unbounded).unwrap().len(), 1);
+
+        assert!(db.mark_guardrail_match_fp("m1", true).unwrap());
+        assert!(!db.mark_guardrail_match_fp("missing", true).unwrap());
+        let marked = db
+            .list_guardrail_matches(&GuardrailMatchFilter::default())
+            .unwrap()
+            .into_iter()
+            .find(|m| m.id == "m1")
+            .unwrap();
+        assert!(marked.false_positive);
+
+        let stats = db.guardrail_match_stats(0).unwrap();
+        assert_eq!(stats["total"], 3);
+        assert_eq!(stats["fp_count"], 1);
+        assert_eq!(stats["by_action"]["redact"], 2);
+        assert_eq!(stats["by_action"]["audit"], 1);
+        assert_eq!(stats["by_rule_type"]["pii"], 2);
+        assert_eq!(stats["by_rule_type"]["secret"], 1);
+    }
+
+    #[test]
+    fn api_key_policy_crud() {
+        let db = Db::new_in_memory().unwrap();
+        let row = ApiKeyPolicyRow {
+            key_hash: "abc".into(),
+            label: Some("prod".into()),
+            guardrail_id: Some("p1".into()),
+            firewall_policy_id: Some("f1".into()),
+            cloak_mode: "inherit".into(),
+            allow_cloak_opt_out: false,
+            allowed_models_json: Some("[\"m1\"]".into()),
+            residency_region: Some("eu".into()),
+            zdr_required: true,
+            scope: "inference".into(),
+            updated_at: 10,
+        };
+        db.upsert_api_key_policy(&row).unwrap();
+
+        let fetched = db.get_api_key_policy("abc").unwrap().unwrap();
+        assert_eq!(fetched.label.as_deref(), Some("prod"));
+        assert!(fetched.zdr_required);
+
+        let mut updated = fetched;
+        updated.label = Some("prod-v2".into());
+        updated.updated_at = 20;
+        db.upsert_api_key_policy(&updated).unwrap();
+        assert_eq!(
+            db.get_api_key_policy("abc")
+                .unwrap()
+                .unwrap()
+                .label
+                .as_deref(),
+            Some("prod-v2")
+        );
+        assert_eq!(db.list_api_key_policies().unwrap().len(), 1);
+
+        assert!(db.delete_api_key_policy("abc").unwrap());
+        assert!(!db.delete_api_key_policy("abc").unwrap());
+        assert!(db.get_api_key_policy("abc").unwrap().is_none());
+    }
+
+    #[test]
+    fn admin_audit_insert_get_and_list() {
+        let db = Db::new_in_memory().unwrap();
+        let mut first = AdminAuditRow {
+            id: "a1".into(),
+            ts_ms: 100,
+            actor: "admin".into(),
+            action: "policy.create".into(),
+            target_type: "guardrail_policy".into(),
+            target_id: Some("p1".into()),
+            summary: Some("created".into()),
+            snapshot_json: None,
+        };
+        let second = AdminAuditRow {
+            id: "a2".into(),
+            ts_ms: 200,
+            target_id: None,
+            snapshot_json: Some("{}".into()),
+            ..first.clone()
+        };
+        db.insert_admin_audit(&first).unwrap();
+        db.insert_admin_audit(&second).unwrap();
+
+        let fetched = db.get_admin_audit("a1").unwrap().unwrap();
+        assert_eq!(fetched.actor, "admin");
+        assert_eq!(fetched.target_id.as_deref(), Some("p1"));
+
+        let latest = db.list_admin_audit(1).unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[0].id, "a2");
+        assert_eq!(db.list_admin_audit(10).unwrap().len(), 2);
+        assert!(db.get_admin_audit("missing").unwrap().is_none());
+
+        first.summary = None;
+        assert!(first.summary.is_none());
     }
 }

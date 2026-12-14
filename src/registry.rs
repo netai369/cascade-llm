@@ -6,17 +6,26 @@
 //! as fallback when no node is registered.
 
 use chrono::Utc;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
-use futures_util::StreamExt;
 
 /// Canonical upstream roles managed by the registry.
 pub const ROLES: &[&str] = &[
-    "main", "auxiliary", "ocr", "image", "embeddings", "rerank", "extraction",
-    "transcription", "speech", "rag_worker",
+    "main",
+    "auxiliary",
+    "ocr",
+    "image",
+    "embeddings",
+    "rerank",
+    "extraction",
+    "transcription",
+    "speech",
+    "rag_worker",
+    "pii_ner",
 ];
 
 /// Upstream path a role's node is called on (appended to the node's `/v1` base).
@@ -29,6 +38,7 @@ pub fn role_path(role: &str) -> &'static str {
         "rerank" => "/rerank",
         "transcription" => "/audio/transcriptions",
         "speech" => "/audio/speech",
+        "pii_ner" => "/detect",
         _ => "/chat/completions",
     }
 }
@@ -41,6 +51,7 @@ pub fn role_kinds(role: &str) -> &'static [&'static str] {
         "transcription" => &["audio-stt"],
         "speech" => &["audio-tts"],
         "image" => &["image"],
+        "pii_ner" => &["pii-ner"],
         _ => &["chat"],
     }
 }
@@ -97,6 +108,7 @@ pub fn canonical_role(role: &str) -> Option<&'static str> {
         "transcription" | "stt" => Some("transcription"),
         "speech" | "tts" => Some("speech"),
         "rag_worker" | "rag" => Some("rag_worker"),
+        "pii_ner" | "pii-ner" | "pii" | "ner" => Some("pii_ner"),
         _ => None,
     }
 }
@@ -126,7 +138,11 @@ pub fn resolve_host_gateway_url(url: &str, enabled: bool) -> String {
     // `Url::parse("http://localhost")` serializes with a trailing `/`; preserve
     // exact no-trailing-slash style when the input had no trailing slash and no path.
     let serialized = parsed.to_string();
-    if !trimmed.ends_with('/') && parsed.path() == "/" && parsed.query().is_none() && parsed.fragment().is_none() {
+    if !trimmed.ends_with('/')
+        && parsed.path() == "/"
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+    {
         serialized.trim_end_matches('/').to_string()
     } else {
         serialized
@@ -142,6 +158,15 @@ pub fn normalize_endpoint_url(role: &str, url: &str) -> String {
     let lower = trimmed.to_ascii_lowercase();
     if lower.ends_with("/v1") || lower.ends_with("/v1beta/openai") || lower.ends_with("/openai") {
         return format!("{}{}", trimmed, role_path(role));
+    }
+    // `pii_ner` mounts `/detect` directly on the origin (no `/v1` prefix).
+    if role == "pii_ner" {
+        if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+            if (parsed.path().is_empty() || parsed.path() == "/") && parsed.query().is_none() {
+                return format!("{}{}", trimmed, role_path(role));
+            }
+        }
+        return trimmed.to_string();
     }
     if !matches!(role, "rag_worker" | "image") {
         if let Ok(parsed) = reqwest::Url::parse(trimmed) {
@@ -284,6 +309,8 @@ pub enum ProbeKind {
 
 pub fn probe_kind(role: &str) -> ProbeKind {
     match role {
+        // PII NER has a real /health probe but no OpenAI-style model list.
+        "pii_ner" => ProbeKind::Health,
         "embeddings" | "rerank" | "transcription" | "speech" | "image" => ProbeKind::Models,
         _ => ProbeKind::Health,
     }
@@ -368,7 +395,10 @@ pub fn force_model_json(body: &[u8], model: &str) -> Option<Vec<u8>> {
     if obj.get("model").and_then(|m| m.as_str()) == Some(model) {
         return None;
     }
-    obj.insert("model".to_string(), serde_json::Value::String(model.to_string()));
+    obj.insert(
+        "model".to_string(),
+        serde_json::Value::String(model.to_string()),
+    );
     serde_json::to_vec(&value).ok()
 }
 
@@ -406,7 +436,11 @@ pub fn force_model_multipart(body: &[u8], content_type: &str, model: &str) -> Op
                 return part.to_vec();
             }
             let value = &part[head_end + 4..];
-            let trailer: &[u8] = if value.ends_with(b"\r\n") { b"\r\n" } else { b"" };
+            let trailer: &[u8] = if value.ends_with(b"\r\n") {
+                b"\r\n"
+            } else {
+                b""
+            };
             let mut out = part[..head_end + 4].to_vec();
             out.extend_from_slice(model.as_bytes());
             out.extend_from_slice(trailer);
@@ -597,7 +631,11 @@ impl UpstreamRegistry {
 
     /// Registers a gateway-managed local child process, keeping `127.0.0.1`
     /// intact even when `CASCADE_HOST_GATEWAY=true`.
-    pub fn upsert_local_managed(&mut self, role: &str, req: RegisterUpstreamRequest) -> UpsertResult {
+    pub fn upsert_local_managed(
+        &mut self,
+        role: &str,
+        req: RegisterUpstreamRequest,
+    ) -> UpsertResult {
         self.upsert_inner(role, req, true)
     }
 
@@ -607,8 +645,8 @@ impl UpstreamRegistry {
         req: RegisterUpstreamRequest,
         keep_loopback: bool,
     ) -> UpsertResult {
-        let host_gateway = std::env::var("CASCADE_HOST_GATEWAY")
-            .is_ok_and(|v| v.eq_ignore_ascii_case("true"));
+        let host_gateway =
+            std::env::var("CASCADE_HOST_GATEWAY").is_ok_and(|v| v.eq_ignore_ascii_case("true"));
 
         // Deduplicate explicit id across roles by moving any existing entry
         // into `role` before applying updates, so changing roles with
@@ -661,7 +699,8 @@ impl UpstreamRegistry {
             .position(|n| Some(&n.id) == req.id.as_ref())
             .or_else(|| {
                 normalized_url.as_ref().and_then(|u| {
-                    pool.iter().position(|n| n.role == role && &n.endpoint_url == u)
+                    pool.iter()
+                        .position(|n| n.role == role && &n.endpoint_url == u)
                 })
             });
 
@@ -683,7 +722,11 @@ impl UpstreamRegistry {
                     node.engine = req.engine;
                 }
                 if let Some(tok) = req.bearer_token {
-                    node.bearer_token = if tok.trim().is_empty() { None } else { Some(tok) };
+                    node.bearer_token = if tok.trim().is_empty() {
+                        None
+                    } else {
+                        Some(tok)
+                    };
                 }
                 if let Some(w) = req.weight {
                     node.weight = w.clamp(1, 64);
@@ -707,8 +750,14 @@ impl UpstreamRegistry {
                 if let Some(enabled) = req.enabled {
                     node.active = enabled;
                 }
-                info!("UPSTREAM_UPDATED: role={} id={} url={}", role, node.id, node.endpoint_url);
-                UpsertResult { node: node.clone(), created: false }
+                info!(
+                    "UPSTREAM_UPDATED: role={} id={} url={}",
+                    role, node.id, node.endpoint_url
+                );
+                UpsertResult {
+                    node: node.clone(),
+                    created: false,
+                }
             }
             None => {
                 let url = normalized_url.unwrap_or_default();
@@ -734,9 +783,15 @@ impl UpstreamRegistry {
                     model: req.model,
                     registered_at: now_ts(),
                 };
-                info!("UPSTREAM_REGISTERED: role={} id={} url={}", role, node.id, url);
+                info!(
+                    "UPSTREAM_REGISTERED: role={} id={} url={}",
+                    role, node.id, url
+                );
                 pool.push(node.clone());
-                UpsertResult { node, created: true }
+                UpsertResult {
+                    node,
+                    created: true,
+                }
             }
         }
     }
@@ -772,7 +827,11 @@ impl UpstreamRegistry {
         for pool in self.roles.values_mut() {
             if let Some(node) = pool.iter_mut().find(|n| n.id == id) {
                 node.active = active;
-                info!("UPSTREAM_{}: id={}", if active { "ACTIVATED" } else { "DEACTIVATED" }, id);
+                info!(
+                    "UPSTREAM_{}: id={}",
+                    if active { "ACTIVATED" } else { "DEACTIVATED" },
+                    id
+                );
                 return true;
             }
         }
@@ -821,9 +880,7 @@ impl UpstreamRegistry {
 
     fn next_role_counter(&self, role: &str, advance: bool) -> u64 {
         match self.counters.get(role) {
-            Some(counter) if advance => {
-                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            }
+            Some(counter) if advance => counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             Some(counter) => counter.load(std::sync::atomic::Ordering::Relaxed),
             None => 0,
         }
@@ -981,7 +1038,10 @@ impl UpstreamRegistry {
         if let Some(pool) = self.roles.get_mut(role) {
             if let Some(node) = pool.iter_mut().find(|n| n.id == id) {
                 node.model = Some(model.to_string());
-                info!("UPSTREAM_MODEL_UPDATED: role={} id={} model={}", role, id, model);
+                info!(
+                    "UPSTREAM_MODEL_UPDATED: role={} id={} model={}",
+                    role, id, model
+                );
                 return true;
             }
         }
@@ -1180,25 +1240,79 @@ mod tests {
         assert_eq!(canonical_role("tts"), Some("speech"));
         assert_eq!(canonical_role("stt"), Some("transcription"));
         assert_eq!(canonical_role("reranker"), Some("rerank"));
+        assert_eq!(canonical_role("pii_ner"), Some("pii_ner"));
+        assert_eq!(canonical_role("PII-NER"), Some("pii_ner"));
+        assert_eq!(canonical_role("ner"), Some("pii_ner"));
         assert_eq!(canonical_role("nope"), None);
     }
 
     #[test]
+    fn pii_ner_registers_detect_on_the_origin_without_v1() {
+        assert_eq!(role_path("pii_ner"), "/detect");
+        assert_eq!(role_kinds("pii_ner"), &["pii-ner"]);
+        assert!(ROLES.contains(&"pii_ner"));
+        for (input, want) in [
+            ("http://127.0.0.1:8777", "http://127.0.0.1:8777/detect"),
+            ("http://127.0.0.1:8777/", "http://127.0.0.1:8777/detect"),
+            (
+                "http://127.0.0.1:8777/detect",
+                "http://127.0.0.1:8777/detect",
+            ),
+            (
+                "https://pii.example.com/api/detect",
+                "https://pii.example.com/api/detect",
+            ),
+        ] {
+            assert_eq!(normalize_endpoint_url("pii_ner", input), want, "{input}");
+        }
+    }
+
+    #[test]
     fn localhost_is_rewritten_only_for_container_host_bridge_mode() {
-        assert_eq!(resolve_host_gateway_url("http://localhost:8080/v1", false), "http://localhost:8080/v1");
-        assert_eq!(resolve_host_gateway_url("http://localhost:8080/v1", true), "http://host.docker.internal:8080/v1");
-        assert_eq!(resolve_host_gateway_url("http://127.0.0.1:8081/v1", true), "http://host.docker.internal:8081/v1");
-        assert_eq!(resolve_host_gateway_url("http://ovms:18000/v1", true), "http://ovms:18000/v1");
+        assert_eq!(
+            resolve_host_gateway_url("http://localhost:8080/v1", false),
+            "http://localhost:8080/v1"
+        );
+        assert_eq!(
+            resolve_host_gateway_url("http://localhost:8080/v1", true),
+            "http://host.docker.internal:8080/v1"
+        );
+        assert_eq!(
+            resolve_host_gateway_url("http://127.0.0.1:8081/v1", true),
+            "http://host.docker.internal:8081/v1"
+        );
+        assert_eq!(
+            resolve_host_gateway_url("http://ovms:18000/v1", true),
+            "http://ovms:18000/v1"
+        );
     }
 
     #[test]
     fn v1_base_urls_are_expanded_for_chat_and_image_roles() {
-        assert_eq!(normalize_endpoint_url("main", "http://localhost:8080/v1"), "http://localhost:8080/v1/chat/completions");
-        assert_eq!(normalize_endpoint_url("ocr", "http://localhost:8081/v1/"), "http://localhost:8081/v1/chat/completions");
-        assert_eq!(normalize_endpoint_url("image", "http://localhost:8082/v1"), "http://localhost:8082/v1/images/generations");
-        assert_eq!(normalize_endpoint_url("embeddings", "http://localhost:8801/v1"), "http://localhost:8801/v1/embeddings");
-        assert_eq!(normalize_endpoint_url("rerank", "http://localhost:8801/v1"), "http://localhost:8801/v1/rerank");
-        assert_eq!(normalize_endpoint_url("speech", "http://localhost:8800/v1"), "http://localhost:8800/v1/audio/speech");
+        assert_eq!(
+            normalize_endpoint_url("main", "http://localhost:8080/v1"),
+            "http://localhost:8080/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_endpoint_url("ocr", "http://localhost:8081/v1/"),
+            "http://localhost:8081/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_endpoint_url("image", "http://localhost:8082/v1"),
+            "http://localhost:8082/v1/images/generations"
+        );
+        assert_eq!(
+            normalize_endpoint_url("embeddings", "http://localhost:8801/v1"),
+            "http://localhost:8801/v1/embeddings"
+        );
+        assert_eq!(
+            normalize_endpoint_url("rerank", "http://localhost:8801/v1"),
+            "http://localhost:8801/v1/rerank"
+        );
+        assert_eq!(
+            normalize_endpoint_url("speech", "http://localhost:8800/v1"),
+            "http://localhost:8800/v1/audio/speech"
+        );
     }
 
     #[test]
@@ -1212,7 +1326,10 @@ mod tests {
 
         let c = reg.upsert(
             "main",
-            RegisterUpstreamRequest { id: Some(a.node.id.clone()), ..req("http://b:8080/v1") },
+            RegisterUpstreamRequest {
+                id: Some(a.node.id.clone()),
+                ..req("http://b:8080/v1")
+            },
         );
         assert!(!c.created);
         assert_eq!(c.node.endpoint_url, "http://b:8080/v1/chat/completions");
@@ -1253,7 +1370,10 @@ mod tests {
             *counts.entry(node.endpoint_url.clone()).or_insert(0) += 1;
         }
         assert_eq!(*counts.get("http://h:8080/v1/chat/completions").unwrap(), 6);
-        assert_eq!(*counts.get("http://l:1234/v1/images/generations").unwrap(), 2);
+        assert_eq!(
+            *counts.get("http://l:1234/v1/images/generations").unwrap(),
+            2
+        );
     }
 
     #[test]
@@ -1264,7 +1384,9 @@ mod tests {
         assert_eq!(reg.remove_role("rag_worker"), 0);
         assert!(reg.get(&n.id).is_none());
 
-        let m = reg.upsert("image", req("http://i:1234/v1/images/generations")).node;
+        let m = reg
+            .upsert("image", req("http://i:1234/v1/images/generations"))
+            .node;
         assert!(reg.remove_id(&m.id).is_some());
         assert!(reg.remove_id(&m.id).is_none());
     }
@@ -1304,6 +1426,7 @@ mod tests {
     fn probe_kind_is_role_specific() {
         assert_eq!(probe_kind("main"), ProbeKind::Health);
         assert_eq!(probe_kind("extraction"), ProbeKind::Health);
+        assert_eq!(probe_kind("pii_ner"), ProbeKind::Health);
         for role in ["embeddings", "rerank", "transcription", "speech", "image"] {
             assert_eq!(probe_kind(role), ProbeKind::Models, "{role}");
         }
@@ -1312,18 +1435,32 @@ mod tests {
     #[test]
     fn probe_targets_follow_role_kind() {
         let mut reg = UpstreamRegistry::default();
-        let speech = reg.upsert("speech", req("http://tts:8800/v1/audio/speech")).node;
+        let speech = reg
+            .upsert("speech", req("http://tts:8800/v1/audio/speech"))
+            .node;
         assert_eq!(
             speech.probe_targets(),
-            ("http://tts:8800/v1/models".to_string(), "http://tts:8800/health".to_string())
+            (
+                "http://tts:8800/v1/models".to_string(),
+                "http://tts:8800/health".to_string()
+            )
         );
-        let embed = reg.upsert("embeddings", req("http://emb:8801/v1/embeddings")).node;
+        let embed = reg
+            .upsert("embeddings", req("http://emb:8801/v1/embeddings"))
+            .node;
         assert_eq!(embed.probe_targets().0, "http://emb:8801/v1/models");
-        let chat = reg.upsert("main", req("http://llm:8000/v1/chat/completions")).node;
+        let chat = reg
+            .upsert("main", req("http://llm:8000/v1/chat/completions"))
+            .node;
         assert_eq!(
             chat.probe_targets(),
-            ("http://llm:8000/health".to_string(), "http://llm:8000/v1/models".to_string())
+            (
+                "http://llm:8000/health".to_string(),
+                "http://llm:8000/v1/models".to_string()
+            )
         );
+        let pii = reg.upsert("pii_ner", req("http://pii:8777/detect")).node;
+        assert_eq!(pii.probe_targets().0, "http://pii:8777/health");
         let mut explicit = req("http://tts:8800/v1/audio/speech");
         explicit.health_url = Some("http://tts:9000/ready".to_string());
         let custom = reg.upsert("speech", explicit).node;
@@ -1332,7 +1469,10 @@ mod tests {
 
     #[test]
     fn origin_strips_embeddings_and_rerank_paths() {
-        assert_eq!(origin_of("http://emb:8801/v1/embeddings"), "http://emb:8801");
+        assert_eq!(
+            origin_of("http://emb:8801/v1/embeddings"),
+            "http://emb:8801"
+        );
         assert_eq!(origin_of("http://emb:8801/v1/rerank"), "http://emb:8801");
     }
 
@@ -1349,7 +1489,8 @@ mod tests {
     #[test]
     fn force_model_multipart_touches_only_the_model_part() {
         let body = b"--XB\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nold\r\n--XB\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nAUDIO\r\n--XB--\r\n";
-        let out = force_model_multipart(body, "multipart/form-data; boundary=XB", "new-model").unwrap();
+        let out =
+            force_model_multipart(body, "multipart/form-data; boundary=XB", "new-model").unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("name=\"model\"\r\n\r\nnew-model\r\n--XB"));
         assert!(text.contains("AUDIO\r\n--XB--"));
@@ -1361,14 +1502,34 @@ mod tests {
     fn audio_overrides_migrate_idempotently_to_speech_and_transcription_nodes() {
         let mut reg = UpstreamRegistry::default();
         // Both base forms are accepted and normalize to the same endpoints.
-        let n = migrate_audio_overrides(&mut reg, Some("http://speech-tts:8800"), Some("http://stt:5092/v1/audio"),
-                                       Some("pocket-key".into()), Some("stt-key".into()));
+        let n = migrate_audio_overrides(
+            &mut reg,
+            Some("http://speech-tts:8800"),
+            Some("http://stt:5092/v1/audio"),
+            Some("pocket-key".into()),
+            Some("stt-key".into()),
+        );
         assert_eq!(n, 2);
-        assert_eq!(migrate_audio_overrides(&mut reg, Some("http://speech-tts:8800"), Some("http://stt:5092/v1/audio"),
-                                           Some("pocket-key".into()), Some("stt-key".into())), 2);
-        assert_eq!(reg.nodes().len(), 2, "re-running the migration must not duplicate nodes");
+        assert_eq!(
+            migrate_audio_overrides(
+                &mut reg,
+                Some("http://speech-tts:8800"),
+                Some("http://stt:5092/v1/audio"),
+                Some("pocket-key".into()),
+                Some("stt-key".into())
+            ),
+            2
+        );
+        assert_eq!(
+            reg.nodes().len(),
+            2,
+            "re-running the migration must not duplicate nodes"
+        );
         let speech = reg.pick("speech").unwrap();
-        assert_eq!(speech.endpoint_url, "http://speech-tts:8800/v1/audio/speech");
+        assert_eq!(
+            speech.endpoint_url,
+            "http://speech-tts:8800/v1/audio/speech"
+        );
         assert_eq!(speech.id, "manual-speech");
         assert_eq!(speech.label.as_deref(), Some("manual-speech"));
         assert_eq!(speech.bearer_token.as_deref(), Some("pocket-key"));
@@ -1378,23 +1539,42 @@ mod tests {
         assert_eq!(stt.bearer_token.as_deref(), Some("stt-key"));
 
         // A changed URL updates the same node instead of adding one.
-        migrate_audio_overrides(&mut reg, Some("http://tts-new:8800"), None, Some("pocket-key".into()), Some("stt-key".into()));
-        assert_eq!(reg.pick("speech").unwrap().endpoint_url, "http://tts-new:8800/v1/audio/speech");
+        migrate_audio_overrides(
+            &mut reg,
+            Some("http://tts-new:8800"),
+            None,
+            Some("pocket-key".into()),
+            Some("stt-key".into()),
+        );
+        assert_eq!(
+            reg.pick("speech").unwrap().endpoint_url,
+            "http://tts-new:8800/v1/audio/speech"
+        );
         assert_eq!(reg.nodes().len(), 2);
 
         // A later migration WITHOUT a key must keep the stored one: upsert only
         // overwrites on Some, so a missing service key never logs the caller out.
         migrate_audio_overrides(&mut reg, Some("http://tts-new:8800"), None, None, None);
-        assert_eq!(reg.pick("speech").unwrap().bearer_token.as_deref(), Some("pocket-key"));
+        assert_eq!(
+            reg.pick("speech").unwrap().bearer_token.as_deref(),
+            Some("pocket-key")
+        );
 
         // Empty or non-http values migrate nothing.
-        assert_eq!(migrate_audio_overrides(&mut UpstreamRegistry::default(), Some(""), Some("ws://x"), None, None), 0);
+        assert_eq!(
+            migrate_audio_overrides(
+                &mut UpstreamRegistry::default(),
+                Some(""),
+                Some("ws://x"),
+                None,
+                None
+            ),
+            0
+        );
     }
 
     fn reg_node(url: &str) -> UpstreamNode {
-        UpstreamRegistry::default()
-            .upsert("main", req(url))
-            .node
+        UpstreamRegistry::default().upsert("main", req(url)).node
     }
 
     #[test]
@@ -1403,9 +1583,18 @@ mod tests {
             origin_of("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"),
             "https://generativelanguage.googleapis.com"
         );
-        assert_eq!(origin_of("https://text.pollinations.ai/openai"), "https://text.pollinations.ai");
-        assert_eq!(origin_of("https://gen.pollinations.ai/image"), "https://gen.pollinations.ai");
-        assert_eq!(origin_of("http://docling:5001/v1/convert/file"), "http://docling:5001");
+        assert_eq!(
+            origin_of("https://text.pollinations.ai/openai"),
+            "https://text.pollinations.ai"
+        );
+        assert_eq!(
+            origin_of("https://gen.pollinations.ai/image"),
+            "https://gen.pollinations.ai"
+        );
+        assert_eq!(
+            origin_of("http://docling:5001/v1/convert/file"),
+            "http://docling:5001"
+        );
     }
 
     #[test]
@@ -1467,7 +1656,10 @@ mod tests {
     async fn probe_node_supports_anthropic_headers_and_401_404_fallbacks() {
         use axum::{http::HeaderMap, response::IntoResponse, routing::get, Router};
         let app = Router::new()
-            .route("/health", get(|| async { axum::http::StatusCode::UNAUTHORIZED }))
+            .route(
+                "/health",
+                get(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+            )
             .route(
                 "/v1/models",
                 get(|headers: HeaderMap| async move {
@@ -1480,8 +1672,14 @@ mod tests {
                     }
                 }),
             )
-            .route("/only404/health", get(|| async { axum::http::StatusCode::NOT_FOUND }))
-            .route("/only404/v1/models", get(|| async { axum::http::StatusCode::NOT_FOUND }));
+            .route(
+                "/only404/health",
+                get(|| async { axum::http::StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/only404/v1/models",
+                get(|| async { axum::http::StatusCode::NOT_FOUND }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1633,7 +1831,10 @@ mod tests {
             }
         }
         // Reset counter away from exploration slot.
-        reg.counters.get("main").unwrap().store(0, std::sync::atomic::Ordering::Relaxed);
+        reg.counters
+            .get("main")
+            .unwrap()
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(reg.pick("main").unwrap().id, "b-slow");
     }
 }

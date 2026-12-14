@@ -50,10 +50,7 @@ fn compose_endpoint_url(base: &str, endpoint: &str) -> String {
 async fn proxy_json_api(state: Arc<GatewayState>, req: Request<Body>, service: &str) -> Response {
     let started = Instant::now();
     let (default_url, endpoint) = match service {
-        "embeddings" => (
-            state.config.embeddings_url.clone(),
-            "/v1/embeddings",
-        ),
+        "embeddings" => (state.config.embeddings_url.clone(), "/v1/embeddings"),
         "rerank" => (state.config.rerank_url.clone(), "/v1/rerank"),
         _ => unreachable!("unsupported embedding service"),
     };
@@ -110,6 +107,31 @@ async fn proxy_json_api(state: Arc<GatewayState>, req: Request<Body>, service: &
         }
     };
     let request_body = body.clone();
+    // Governance fail-closed: when cloak is effective, non-rewritable PII in
+    // the payload must never reach the upstream embedding/rerank service.
+    let resolved = state
+        .governance
+        .resolve_for_request(&headers, state.config.proxy_secret.as_deref());
+    if resolved.effective_cloak {
+        if let Ok(value) = serde_json::from_slice::<Value>(&request_body) {
+            let joined = collect_text_fields(&value);
+            if !joined.is_empty() {
+                if let Err(e) = crate::cloaking::check_non_rewritable_payload(
+                    &joined,
+                    &crate::pii::PiiDetectorConfig::default(),
+                ) {
+                    let code = e.error_code();
+                    return Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({"error": {"message": e.to_string(), "type": code, "code": code, "skip_retry": true}}).to_string(),
+                        ))
+                        .unwrap();
+                }
+            }
+        }
+    }
     // Per-node model alias (hosted APIs): rewrite the JSON body's `model`.
     let send_body = match node_model.as_deref() {
         Some(model) => registry::force_model_json(&body, model)
@@ -142,7 +164,11 @@ async fn proxy_json_api(state: Arc<GatewayState>, req: Request<Body>, service: &
             };
             if let Some(id) = node_id.as_deref() {
                 let latency = started.elapsed().as_millis() as u64;
-                state.registry.write().await.record_request_latency(id, latency);
+                state
+                    .registry
+                    .write()
+                    .await
+                    .record_request_latency(id, latency);
             }
             if status.is_success() {
                 state.usage.record(meter_json_api(
@@ -178,6 +204,29 @@ async fn proxy_json_api(state: Arc<GatewayState>, req: Request<Body>, service: &
                 .unwrap()
         }
     }
+}
+
+fn collect_text_fields(value: &Value) -> String {
+    fn collect_value(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => out.push(s.clone()),
+            Value::Array(items) => {
+                for item in items {
+                    collect_value(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(obj) = value.as_object() {
+        for key in ["input", "query", "documents", "prompt", "text"] {
+            if let Some(v) = obj.get(key) {
+                collect_value(v, &mut parts);
+            }
+        }
+    }
+    parts.join("\n")
 }
 
 /// Usage for a pass-through embeddings or rerank call. Embeddings count prompt

@@ -5,12 +5,7 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{Mutex, OnceLock};
 
-use axum::{
-    http::StatusCode,
-    response::IntoResponse,
-    routing::get,
-    Router,
-};
+use axum::{http::StatusCode, response::IntoResponse, routing::get, Router};
 use lru::LruCache;
 use prometheus::{opts, Encoder, TextEncoder};
 use tracing::error;
@@ -27,6 +22,8 @@ const MAX_ORIGIN_KEY_CHARS: usize = 128;
 pub struct MetricsRegistry {
     pub requests_total: prometheus::CounterVec,
     pub fallback_triggered: prometheus::CounterVec,
+    pub guardrail_decisions: prometheus::CounterVec,
+    pub pii_detections: prometheus::CounterVec,
     origin_counts: Mutex<LruCache<String, u64>>,
 }
 
@@ -37,6 +34,8 @@ impl MetricsRegistry {
         // statics so repeated init calls (tests, hot reloads) are idempotent.
         static REQUESTS: OnceLock<prometheus::CounterVec> = OnceLock::new();
         static FALLBACKS: OnceLock<prometheus::CounterVec> = OnceLock::new();
+        static GUARDRAIL_DECISIONS: OnceLock<prometheus::CounterVec> = OnceLock::new();
+        static PII_DETECTIONS: OnceLock<prometheus::CounterVec> = OnceLock::new();
 
         let requests_total = REQUESTS
             .get_or_init(|| {
@@ -68,6 +67,36 @@ impl MetricsRegistry {
             })
             .clone();
 
+        let guardrail_decisions = GUARDRAIL_DECISIONS
+            .get_or_init(|| {
+                let counter = prometheus::CounterVec::new(
+                    opts!(
+                        "cascade_guardrail_decisions_total",
+                        "Total number of guardrail decisions by action"
+                    ),
+                    &["action"],
+                )
+                .expect("valid cascade_guardrail_decisions_total CounterVec");
+                let _ = prometheus::register(Box::new(counter.clone()));
+                counter
+            })
+            .clone();
+
+        let pii_detections = PII_DETECTIONS
+            .get_or_init(|| {
+                let counter = prometheus::CounterVec::new(
+                    opts!(
+                        "cascade_pii_detections_total",
+                        "Total number of PII detections by entity type"
+                    ),
+                    &["entity_type"],
+                )
+                .expect("valid cascade_pii_detections_total CounterVec");
+                let _ = prometheus::register(Box::new(counter.clone()));
+                counter
+            })
+            .clone();
+
         let cap = NonZeroUsize::MIN.saturating_add(MAX_TRACKED_ORIGINS - 1);
         let origin_counts = Mutex::new(LruCache::new(cap));
 
@@ -82,10 +111,18 @@ impl MetricsRegistry {
         for reason in Self::fallback_reasons() {
             fallback_triggered.with_label_values(&[reason]);
         }
+        for action in Self::guardrail_actions() {
+            guardrail_decisions.with_label_values(&[action]);
+        }
+        for entity in Self::pii_entity_types() {
+            pii_detections.with_label_values(&[entity]);
+        }
 
         Self {
             requests_total,
             fallback_triggered,
+            guardrail_decisions,
+            pii_detections,
             origin_counts,
         }
     }
@@ -156,7 +193,10 @@ impl MetricsRegistry {
 
     /// The endpoint-hit label for a request path, if the path is counted.
     pub fn endpoint_path_label(path: &str) -> Option<&'static str> {
-        Self::endpoint_path_labels().iter().copied().find(|l| *l == path)
+        Self::endpoint_path_labels()
+            .iter()
+            .copied()
+            .find(|l| *l == path)
     }
 
     pub fn fallback_reasons() -> &'static [&'static str] {
@@ -173,17 +213,42 @@ impl MetricsRegistry {
         self.fallback_triggered.with_label_values(&[reason]).inc();
     }
 
+    pub fn guardrail_actions() -> &'static [&'static str] {
+        &["allow", "flag", "mask", "block", "cloak"]
+    }
+
+    pub fn pii_entity_types() -> &'static [&'static str] {
+        &[
+            "PERSON",
+            "EMAIL_ADDRESS",
+            "PHONE_NUMBER",
+            "IBAN_CODE",
+            "CREDIT_CARD",
+            "IP_ADDRESS",
+            "SECRET",
+            "OTHER",
+        ]
+    }
+
+    pub fn record_guardrail_decision(&self, action: &str) {
+        self.guardrail_decisions.with_label_values(&[action]).inc();
+    }
+
+    pub fn record_pii_detection(&self, entity_type: &str) {
+        self.pii_detections.with_label_values(&[entity_type]).inc();
+    }
+
     pub fn record_request_origin(&self, origin: &str) {
         let trimmed = origin.trim();
         let key = if trimmed.is_empty() {
             "unknown".to_string()
         } else {
-            trimmed.chars().take(MAX_ORIGIN_KEY_CHARS).collect::<String>()
+            trimmed
+                .chars()
+                .take(MAX_ORIGIN_KEY_CHARS)
+                .collect::<String>()
         };
-        let mut cache = self
-            .origin_counts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.origin_counts.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(count) = cache.get_mut(&key) {
             *count = count.saturating_add(1);
         } else {
@@ -192,10 +257,7 @@ impl MetricsRegistry {
     }
 
     pub fn get_origin_counts(&self) -> HashMap<String, u64> {
-        let cache = self
-            .origin_counts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let cache = self.origin_counts.lock().unwrap_or_else(|e| e.into_inner());
         cache.iter().map(|(k, v)| (k.clone(), *v)).collect()
     }
 }
@@ -212,7 +274,10 @@ pub async fn metrics_handler() -> impl IntoResponse {
         error!("Prometheus metrics encode error: {e}");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )],
             "Failed to encode metrics".to_string(),
         );
     }
@@ -229,7 +294,10 @@ pub async fn metrics_handler() -> impl IntoResponse {
             error!("Prometheus metrics UTF-8 error: {e}");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    "text/plain; charset=utf-8",
+                )],
                 "Failed to encode metrics as UTF-8".to_string(),
             )
         }
@@ -263,6 +331,36 @@ mod tests {
             assert!(
                 text.contains(&format!("selected_backend=\"{path}\"")),
                 "missing endpoint_path_label {path} in /metrics output"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn init_pre_seeds_governance_metrics() {
+        let _metrics = MetricsRegistry::init();
+        let resp = metrics_handler().await.into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+
+        assert!(
+            text.contains("cascade_guardrail_decisions_total"),
+            "missing cascade_guardrail_decisions_total in /metrics output"
+        );
+        for action in MetricsRegistry::guardrail_actions() {
+            assert!(
+                text.contains(&format!("action=\"{action}\"")),
+                "missing guardrail action label {action} in /metrics output"
+            );
+        }
+        assert!(
+            text.contains("cascade_pii_detections_total"),
+            "missing cascade_pii_detections_total in /metrics output"
+        );
+        for entity in MetricsRegistry::pii_entity_types() {
+            assert!(
+                text.contains(&format!("entity_type=\"{entity}\"")),
+                "missing pii entity label {entity} in /metrics output"
             );
         }
     }

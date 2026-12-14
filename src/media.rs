@@ -65,6 +65,26 @@ async fn image_generation_dispatch(
     req: Request<Body>,
 ) -> (Response, Option<String>) {
     let started = Instant::now();
+    // Governance fail-closed (before any dispatch incl. Pollinations): read
+    // the body once and reject non-rewritable PII when cloak is effective.
+    let (parts0, body0) = req.into_parts();
+    let headers0 = parts0.headers.clone();
+    let peek_bytes = match body0.collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(_) => {
+            return (
+                json_response(
+                    serde_json::json!({"error": {"message": "invalid body", "code": 400}}),
+                    StatusCode::BAD_REQUEST,
+                ),
+                None,
+            );
+        }
+    };
+    if let Some(resp) = governance_cloak_block(&state, &headers0, &peek_bytes) {
+        return (resp, None);
+    }
+    let req = Request::from_parts(parts0, Body::from(peek_bytes));
     let node = state.pick_node("image").await;
     if let Some(node) = &node {
         if is_pollinations(node) {
@@ -77,12 +97,7 @@ async fn image_generation_dispatch(
                     .await
                     .record_request_latency(&node.id, latency_ms);
             }
-            return (
-                resp,
-                node.model
-                    .clone()
-                    .filter(|m| !m.trim().is_empty()),
-            );
+            return (resp, node.model.clone().filter(|m| !m.trim().is_empty()));
         }
     }
     // Dynamic routing: an active `image` registry node wins; the static
@@ -309,6 +324,9 @@ pub async fn video_generation_handler(
             );
         }
     };
+    if let Some(resp) = governance_cloak_block(&state, &headers, &bytes) {
+        return resp;
+    }
     let req_json: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
     let req_model = req_json
         .as_ref()
@@ -368,6 +386,56 @@ pub async fn video_generation_handler(
     }
 
     response
+}
+
+fn governance_cloak_block(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    bytes: &[u8],
+) -> Option<Response> {
+    let resolved = state
+        .governance
+        .resolve_for_request(headers, state.config.proxy_secret.as_deref());
+    if !resolved.effective_cloak {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    fn collect(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::String(s) => out.push(s.clone()),
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(obj) = value.as_object() {
+        for key in ["prompt", "input", "query", "text", "documents"] {
+            if let Some(v) = obj.get(key) {
+                collect(v, &mut parts);
+            }
+        }
+    }
+    let joined = parts.join("\n");
+    if joined.is_empty() {
+        return None;
+    }
+    match crate::cloaking::check_non_rewritable_payload(
+        &joined,
+        &crate::pii::PiiDetectorConfig::default(),
+    ) {
+        Ok(()) => None,
+        Err(e) => {
+            let code = e.error_code();
+            Some(json_response(
+                serde_json::json!({"error": {"message": e.to_string(), "type": code, "code": code, "skip_retry": true}}),
+                StatusCode::BAD_REQUEST,
+            ))
+        }
+    }
 }
 
 fn is_pollinations(node: &UpstreamNode) -> bool {
@@ -447,12 +515,8 @@ fn build_pollinations_url(
 fn parse_size(size: Option<&str>) -> (u32, u32) {
     const MAX: u32 = 2048;
     size.and_then(|s| {
-        s.split_once('x').and_then(|(w, h)| {
-            Some((
-                w.trim().parse::<u32>().ok()?,
-                h.trim().parse::<u32>().ok()?,
-            ))
-        })
+        s.split_once('x')
+            .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)))
     })
     .map(|(w, h)| (w.clamp(64, MAX), h.clamp(64, MAX)))
     .unwrap_or((1024, 1024))
@@ -697,24 +761,58 @@ mod tests {
 
     #[test]
     fn encodes_path_segments() {
-        assert_eq!(encode_path_segment("a cat & dog!"), "a%20cat%20%26%20dog%21");
+        assert_eq!(
+            encode_path_segment("a cat & dog!"),
+            "a%20cat%20%26%20dog%21"
+        );
         assert_eq!(encode_path_segment("Straße"), "Stra%C3%9Fe");
         assert_eq!(encode_path_segment("-_.~"), "-_.~");
     }
 
     #[test]
     fn builds_pollinations_urls() {
-        let url = build_pollinations_url("https://image.pollinations.ai", "a cat", None, 1024, 1024, None);
+        let url = build_pollinations_url(
+            "https://image.pollinations.ai",
+            "a cat",
+            None,
+            1024,
+            1024,
+            None,
+        );
         assert_eq!(url, "https://image.pollinations.ai/prompt/a%20cat?width=1024&height=1024&model=flux&nologo=true");
 
-        let url = build_pollinations_url("https://image.pollinations.ai/", "x", Some("turbo"), 512, 768, Some(42));
-        assert!(url.ends_with("/prompt/x?width=512&height=768&model=turbo&seed=42&nologo=true"), "{url}");
+        let url = build_pollinations_url(
+            "https://image.pollinations.ai/",
+            "x",
+            Some("turbo"),
+            512,
+            768,
+            Some(42),
+        );
+        assert!(
+            url.ends_with("/prompt/x?width=512&height=768&model=turbo&seed=42&nologo=true"),
+            "{url}"
+        );
 
-        let gen_url = build_pollinations_url("https://gen.pollinations.ai/image", "a cat", Some("zimage"), 1024, 1024, None);
+        let gen_url = build_pollinations_url(
+            "https://gen.pollinations.ai/image",
+            "a cat",
+            Some("zimage"),
+            1024,
+            1024,
+            None,
+        );
         assert_eq!(gen_url, "https://gen.pollinations.ai/image/a%20cat?width=1024&height=1024&model=zimage&nologo=true");
 
         assert_eq!(
-            build_pollinations_url("https://img.example.com/prompt/pre?width=1", "ignored", None, 1, 1, None),
+            build_pollinations_url(
+                "https://img.example.com/prompt/pre?width=1",
+                "ignored",
+                None,
+                1,
+                1,
+                None
+            ),
             "https://img.example.com/prompt/pre?width=1&height=1&model=flux&nologo=true"
         );
     }
@@ -737,18 +835,40 @@ mod tests {
 
     #[test]
     fn normalizes_local_models_to_flux_on_pollinations_fallback() {
-        assert_eq!(normalize_pollinations_fallback_model(None, "z-image-turbo"), "flux");
-        assert_eq!(normalize_pollinations_fallback_model(Some(""), "z-image-turbo"), "flux");
-        assert_eq!(normalize_pollinations_fallback_model(Some("z-image-turbo"), "z-image-turbo"), "flux");
-        assert_eq!(normalize_pollinations_fallback_model(Some("dall-e-3"), "z-image-turbo"), "flux");
-        assert_eq!(normalize_pollinations_fallback_model(Some("custom-local"), "custom-local"), "flux");
-        assert_eq!(normalize_pollinations_fallback_model(Some("turbo"), "z-image-turbo"), "turbo");
+        assert_eq!(
+            normalize_pollinations_fallback_model(None, "z-image-turbo"),
+            "flux"
+        );
+        assert_eq!(
+            normalize_pollinations_fallback_model(Some(""), "z-image-turbo"),
+            "flux"
+        );
+        assert_eq!(
+            normalize_pollinations_fallback_model(Some("z-image-turbo"), "z-image-turbo"),
+            "flux"
+        );
+        assert_eq!(
+            normalize_pollinations_fallback_model(Some("dall-e-3"), "z-image-turbo"),
+            "flux"
+        );
+        assert_eq!(
+            normalize_pollinations_fallback_model(Some("custom-local"), "custom-local"),
+            "flux"
+        );
+        assert_eq!(
+            normalize_pollinations_fallback_model(Some("turbo"), "z-image-turbo"),
+            "turbo"
+        );
     }
 
     #[test]
     fn parses_sizes_with_clamp_and_fallback() {
         assert_eq!(parse_size(Some("512x768")), (512, 768));
-        assert_eq!(parse_size(Some("4096x10")), (2048, 64), "clamped into range");
+        assert_eq!(
+            parse_size(Some("4096x10")),
+            (2048, 64),
+            "clamped into range"
+        );
         assert_eq!(parse_size(None), (1024, 1024));
         assert_eq!(parse_size(Some("garbage")), (1024, 1024));
     }
@@ -757,8 +877,11 @@ mod tests {
 
     #[tokio::test]
     async fn pollinations_returns_application_json_respects_node_model_and_records_metric() {
+        use crate::{
+            cascade_features::MetricsRegistry, config::AppConfig, db::Db,
+            registry::RegisterUpstreamRequest,
+        };
         use axum::{routing::get, Router};
-        use crate::{cascade_features::MetricsRegistry, config::AppConfig, db::Db, registry::RegisterUpstreamRequest};
 
         let _metric_guard = IMAGE_METRIC_LOCK.lock().await;
         let captured_query = Arc::new(tokio::sync::Mutex::new(String::new()));
@@ -814,7 +937,11 @@ mod tests {
         let resp = image_generation_handler(State(state.clone()), req).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
-            resp.headers().get("content-type").unwrap().to_str().unwrap(),
+            resp.headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "application/json"
         );
         let body = resp.into_body().collect().await.unwrap().to_bytes();
@@ -829,20 +956,31 @@ mod tests {
             metrics.requests_total.with_label_values(&["image"]).get() >= before + 1.0,
             "image request counter must be incremented"
         );
-        assert!(state.registry.read().await.get(&node_id).unwrap().latency_ema_ms.is_some());
+        assert!(state
+            .registry
+            .read()
+            .await
+            .get(&node_id)
+            .unwrap()
+            .latency_ema_ms
+            .is_some());
     }
 
     #[tokio::test]
     async fn pollinations_response_format_url_skips_body_download() {
+        use crate::{
+            cascade_features::MetricsRegistry, config::AppConfig, db::Db,
+            registry::RegisterUpstreamRequest,
+        };
         use axum::{routing::get, Router};
-        use crate::{cascade_features::MetricsRegistry, config::AppConfig, db::Db, registry::RegisterUpstreamRequest};
 
         let _metric_guard = IMAGE_METRIC_LOCK.lock().await;
         let fake_pollinations = Router::new().route(
             "/prompt/*rest",
             get(|| async {
                 // Stream that yields headers and never finishes if read to EOF.
-                let pending_stream = futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
+                let pending_stream =
+                    futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
                 Response::builder()
                     .status(StatusCode::OK)
                     .header("content-type", "image/png")
@@ -883,13 +1021,16 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert!(json["data"][0]["url"].as_str().unwrap().contains("/prompt/a%20bird"));
+        assert!(json["data"][0]["url"]
+            .as_str()
+            .unwrap()
+            .contains("/prompt/a%20bird"));
     }
 
     #[tokio::test]
     async fn local_image_proxy_records_metric_and_strips_gateway_credentials() {
-        use axum::{routing::post, Router};
         use crate::{cascade_features::MetricsRegistry, config::AppConfig, db::Db};
+        use axum::{routing::post, Router};
 
         let _metric_guard = IMAGE_METRIC_LOCK.lock().await;
         let saw_cookie = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -953,15 +1094,24 @@ mod tests {
             .unwrap();
         let resp = image_generation_handler(State(state), req).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        assert!(!saw_cookie.load(std::sync::atomic::Ordering::SeqCst), "gateway credentials leaked upstream");
-        assert!(!saw_origin.load(std::sync::atomic::Ordering::SeqCst), "browser origin leaked to image backend");
+        assert!(
+            !saw_cookie.load(std::sync::atomic::Ordering::SeqCst),
+            "gateway credentials leaked upstream"
+        );
+        assert!(
+            !saw_origin.load(std::sync::atomic::Ordering::SeqCst),
+            "browser origin leaked to image backend"
+        );
         assert!(metrics.requests_total.with_label_values(&["image"]).get() >= before + 1.0);
     }
 
     #[tokio::test]
     async fn video_generation_uses_video_url_not_image_pool_and_meters_usage() {
+        use crate::{
+            cascade_features::MetricsRegistry, config::AppConfig, db::Db,
+            registry::RegisterUpstreamRequest, usage::UsageRecorder,
+        };
         use axum::{routing::post, Router};
-        use crate::{cascade_features::MetricsRegistry, config::AppConfig, db::Db, registry::RegisterUpstreamRequest, usage::UsageRecorder};
 
         let image_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let image_hit_c = image_hit.clone();
@@ -980,9 +1130,18 @@ mod tests {
             "/v1/video/generations",
             post(|| async {
                 let mut h = HeaderMap::new();
-                h.insert("content-type", axum::http::header::HeaderValue::from_static("application/json"));
-                h.append("x-multi", axum::http::header::HeaderValue::from_static("v1"));
-                h.append("x-multi", axum::http::header::HeaderValue::from_static("v2"));
+                h.insert(
+                    "content-type",
+                    axum::http::header::HeaderValue::from_static("application/json"),
+                );
+                h.append(
+                    "x-multi",
+                    axum::http::header::HeaderValue::from_static("v1"),
+                );
+                h.append(
+                    "x-multi",
+                    axum::http::header::HeaderValue::from_static("v2"),
+                );
                 (StatusCode::OK, h, r#"{"id":"vid-1"}"#)
             }),
         );

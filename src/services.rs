@@ -1,6 +1,7 @@
 //! Optional one-stop endpoint services for standalone installs: speech-to-text
-//! (Sherpa-ONNX Whisper v3 turbo German), text-to-speech (Supertonic 3) and
-//! CPU image generation (POCKET Z-Image Turbo via stable-diffusion.cpp).
+//! (Sherpa-ONNX Whisper v3 turbo German), text-to-speech (Supertonic 3), CPU
+//! image generation (POCKET Z-Image Turbo via stable-diffusion.cpp) and PII NER
+//! (Presidio + spaCy).
 //!
 //! Each service is a supervised child process that is installed on first
 //! enable (portable `uv` + Python venv, or a stable-diffusion.cpp binary),
@@ -33,7 +34,8 @@ use crate::state::GatewayState;
 
 const MAX_LOG_LINES: usize = 400;
 const HEALTH_TIMEOUT_SECS: u64 = 600;
-const WHISPER_REPO: &str = "https://huggingface.co/pantinor/whisper-large-v3-turbo-german-sherpa/resolve/main";
+const WHISPER_REPO: &str =
+    "https://huggingface.co/pantinor/whisper-large-v3-turbo-german-sherpa/resolve/main";
 const SUPERTONIC_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2";
 const SUPERTONIC_DIR: &str = "sherpa-onnx-supertonic-3-tts-int8-2026-05-11";
 const ZIMAGE_DIFFUSION: (&str, &str) = (
@@ -54,6 +56,7 @@ enum Kind {
     Stt,
     Tts,
     Image,
+    PiiNer,
 }
 
 struct ServiceDef {
@@ -69,7 +72,7 @@ struct ServiceDef {
     endpoint_path: &'static str,
 }
 
-const DEFS: [ServiceDef; 3] = [
+const DEFS: [ServiceDef; 4] = [
     ServiceDef {
         id: "stt",
         kind: Kind::Stt,
@@ -105,6 +108,18 @@ const DEFS: [ServiceDef; 3] = [
         download_mb: 6400,
         health_path: "/v1/models",
         endpoint_path: "/v1/images/generations",
+    },
+    ServiceDef {
+        id: "pii_ner",
+        kind: Kind::PiiNer,
+        title: "PII NER (Presidio/spaCy)",
+        role: "pii_ner",
+        gateway_path: "/v1/guard/pii/detect",
+        description: "Presidio + spaCy (de_core_news_md / en_core_web_sm) for German & English context-aware person/org/location NER.",
+        models: "Presidio + spaCy de_core_news_md + en_core_web_sm",
+        download_mb: 180,
+        health_path: "/health",
+        endpoint_path: "/detect",
     },
 ];
 
@@ -180,7 +195,10 @@ impl ServicesManager {
                 )
             })
             .collect();
-        Self { svcs, uv_lock: Mutex::new(()) }
+        Self {
+            svcs,
+            uv_lock: Mutex::new(()),
+        }
     }
 
     pub async fn shutdown_all(&self, state: &GatewayState) {
@@ -267,7 +285,9 @@ pub(crate) fn select_sd_asset<'a>(names: &[&'a str], os: &str, arch: &str) -> Op
             && n.ends_with(".zip")
             && n.contains(os_token)
             && arch_ok(n)
-            && !["rocm", "vulkan", "cuda", "sycl", "cudart"].iter().any(|b| n.contains(b))
+            && !["rocm", "vulkan", "cuda", "sycl", "cudart"]
+                .iter()
+                .any(|b| n.contains(b))
     })
 }
 
@@ -313,10 +333,13 @@ async fn run_logged(svc: &Svc, mut cmd: Command, label: &str) -> Result<(), Stri
         .stderr(Stdio::piped())
         .stdin(Stdio::null())
         .kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|e| format!("{label}: cannot start: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("{label}: cannot start: {e}"))?;
     let out = child.stdout.take();
     let err = child.stderr.take();
-    let pump = |reader: Option<tokio::process::ChildStdout>, errs: Option<tokio::process::ChildStderr>| async move {
+    let pump = |reader: Option<tokio::process::ChildStdout>,
+                errs: Option<tokio::process::ChildStderr>| async move {
         let mut lines = Vec::new();
         if let Some(r) = reader {
             let mut l = BufReader::new(r).lines();
@@ -372,7 +395,10 @@ async fn download_file(
     if let Some(tok) = hf_token.filter(|_| url.starts_with("https://huggingface.co/")) {
         req = req.bearer_auth(tok);
     }
-    let resp = req.send().await.map_err(|e| format!("download {label}: {e}"))?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("download {label}: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("download {label}: HTTP {}", resp.status()));
     }
@@ -402,7 +428,9 @@ async fn download_file(
     drop(file);
     if total > 0 && done != total {
         let _ = tokio::fs::remove_file(&part).await;
-        return Err(format!("download {label}: truncated ({done}/{total} bytes)"));
+        return Err(format!(
+            "download {label}: truncated ({done}/{total} bytes)"
+        ));
     }
     tokio::fs::rename(&part, dest)
         .await
@@ -414,12 +442,16 @@ async fn ensure_uv(state: &GatewayState, svc: &Svc) -> Result<PathBuf, String> {
     if let Some(p) = crate::hardware::find_in_path("uv") {
         return Ok(p);
     }
-    let bin_dir = PathBuf::from(&state.config.local_data_dir).join("bin").join("uv");
+    let bin_dir = PathBuf::from(&state.config.local_data_dir)
+        .join("bin")
+        .join("uv");
     if let Some(p) = find_file(&bin_dir, &exe("uv"), 2) {
         return Ok(p);
     }
-    let (triple, ext) = uv_triple(std::env::consts::OS, std::env::consts::ARCH)
-        .ok_or_else(|| "no uv build for this platform; install Python 3.12 and uv manually".to_string())?;
+    let (triple, ext) =
+        uv_triple(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(|| {
+            "no uv build for this platform; install Python 3.12 and uv manually".to_string()
+        })?;
     let url = format!("https://github.com/astral-sh/uv/releases/latest/download/uv-{triple}.{ext}");
     let archive = bin_dir.join(format!("uv.{ext}"));
     download_file(state, svc, &url, &archive, "uv (Python manager)", None).await?;
@@ -458,7 +490,9 @@ async fn ensure_venv(
 
     set_step(svc, Status::Installing, "Installing Python packages").await;
     let mut cmd = Command::new(&uv);
-    cmd.args(["pip", "install", "--python"]).arg(&py).args(packages);
+    cmd.args(["pip", "install", "--python"])
+        .arg(&py)
+        .args(packages);
     configure(&mut cmd);
     run_logged(svc, cmd, "uv pip install").await?;
 
@@ -467,7 +501,11 @@ async fn ensure_venv(
         cmd.args(["pip", "install", "--python"]).arg(&py).arg(pkg);
         configure(&mut cmd);
         if let Err(e) = run_logged(svc, cmd, "optional package").await {
-            log_line(svc, format!("[cascade] optional package {pkg} skipped: {e}")).await;
+            log_line(
+                svc,
+                format!("[cascade] optional package {pkg} skipped: {e}"),
+            )
+            .await;
         }
     }
     let _ = tokio::fs::write(dir.join(".packages_ok"), b"1").await;
@@ -489,15 +527,44 @@ async fn write_assets(dir: &Path, files: &[(&str, &str)]) -> Result<(), String> 
     Ok(())
 }
 
-const STT_PACKAGES: &[&str] = &["sherpa-onnx", "numpy", "soundfile", "fastapi", "uvicorn", "python-multipart"];
-const TTS_PACKAGES: &[&str] = &["sherpa-onnx", "numpy", "soundfile", "fastapi", "uvicorn", "soxr"];
+const STT_PACKAGES: &[&str] = &[
+    "sherpa-onnx",
+    "numpy",
+    "soundfile",
+    "fastapi",
+    "uvicorn",
+    "python-multipart",
+];
+const TTS_PACKAGES: &[&str] = &[
+    "sherpa-onnx",
+    "numpy",
+    "soundfile",
+    "fastapi",
+    "uvicorn",
+    "soxr",
+];
+const PII_NER_PACKAGES: &[&str] = &[
+    "presidio-analyzer==2.2.360",
+    "spacy==3.7.2",
+    "fastapi",
+    "uvicorn",
+    "pyyaml",
+    "https://github.com/explosion/spacy-models/releases/download/de_core_news_md-3.7.0/de_core_news_md-3.7.0-py3-none-any.whl",
+    "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.7.0/en_core_web_sm-3.7.0-py3-none-any.whl",
+];
 
 async fn install_stt(state: &GatewayState, svc: &Svc, dir: &Path) -> Result<(), String> {
     write_assets(
         dir,
         &[
-            ("app/stt_server.py", include_str!("../assets/services/stt/stt_server.py")),
-            ("app/whisper_engine.py", include_str!("../assets/services/stt/whisper_engine.py")),
+            (
+                "app/stt_server.py",
+                include_str!("../assets/services/stt/stt_server.py"),
+            ),
+            (
+                "app/whisper_engine.py",
+                include_str!("../assets/services/stt/whisper_engine.py"),
+            ),
         ],
     )
     .await?;
@@ -509,7 +576,15 @@ async fn install_stt(state: &GatewayState, svc: &Svc, dir: &Path) -> Result<(), 
         ("tokens.txt", "tokens.txt"),
     ] {
         let url = format!("{WHISPER_REPO}/{remote}");
-        download_file(state, svc, &url, &dir.join("models").join(local), local, hf.as_deref()).await?;
+        download_file(
+            state,
+            svc,
+            &url,
+            &dir.join("models").join(local),
+            local,
+            hf.as_deref(),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -519,10 +594,22 @@ async fn install_tts(state: &GatewayState, svc: &Svc, dir: &Path) -> Result<(), 
         dir,
         &[
             ("app/server/__init__.py", ""),
-            ("app/server/app.py", include_str!("../assets/services/tts/server/app.py")),
-            ("app/server/engine.py", include_str!("../assets/services/tts/server/engine.py")),
-            ("app/server/text_split.py", include_str!("../assets/services/tts/server/text_split.py")),
-            ("app/voice-map.env", include_str!("../assets/services/tts/voice-map.env")),
+            (
+                "app/server/app.py",
+                include_str!("../assets/services/tts/server/app.py"),
+            ),
+            (
+                "app/server/engine.py",
+                include_str!("../assets/services/tts/server/engine.py"),
+            ),
+            (
+                "app/server/text_split.py",
+                include_str!("../assets/services/tts/server/text_split.py"),
+            ),
+            (
+                "app/voice-map.env",
+                include_str!("../assets/services/tts/voice-map.env"),
+            ),
         ],
     )
     .await?;
@@ -530,7 +617,15 @@ async fn install_tts(state: &GatewayState, svc: &Svc, dir: &Path) -> Result<(), 
     let model_dir = dir.join("models").join(SUPERTONIC_DIR);
     if !model_dir.join("tts.json").is_file() {
         let archive = dir.join("models").join("supertonic.tar.bz2");
-        download_file(state, svc, SUPERTONIC_URL, &archive, "Supertonic 3 model", None).await?;
+        download_file(
+            state,
+            svc,
+            SUPERTONIC_URL,
+            &archive,
+            "Supertonic 3 model",
+            None,
+        )
+        .await?;
         set_step(svc, Status::Installing, "Extracting Supertonic 3 model").await;
         extract_archive(&archive, &dir.join("models")).await?;
         let _ = tokio::fs::remove_file(&archive).await;
@@ -567,11 +662,16 @@ async fn sd_server_works(bin: &Path) -> bool {
     let mut cmd = Command::new(bin);
     cmd.arg("--help").stdin(Stdio::null());
     if let Some(parent) = bin.parent() {
-        cmd.env("LD_LIBRARY_PATH", parent).env("DYLD_LIBRARY_PATH", parent);
+        cmd.env("LD_LIBRARY_PATH", parent)
+            .env("DYLD_LIBRARY_PATH", parent);
     }
     match tokio::time::timeout(Duration::from_secs(20), cmd.output()).await {
         Ok(Ok(out)) => {
-            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
             text.contains("--diffusion-model") || text.contains("listen")
         }
         _ => false,
@@ -595,18 +695,31 @@ async fn fetch_sd_release(state: &GatewayState) -> Result<(String, String), Stri
         .as_array()
         .map(|a| {
             a.iter()
-                .filter_map(|x| Some((x["name"].as_str()?.to_string(), x["browser_download_url"].as_str()?.to_string())))
+                .filter_map(|x| {
+                    Some((
+                        x["name"].as_str()?.to_string(),
+                        x["browser_download_url"].as_str()?.to_string(),
+                    ))
+                })
                 .collect()
         })
         .unwrap_or_default();
     let names: Vec<&str> = assets.iter().map(|(n, _)| n.as_str()).collect();
     let name = select_sd_asset(&names, std::env::consts::OS, std::env::consts::ARCH)
         .ok_or("no prebuilt stable-diffusion.cpp for this platform")?;
-    let url = assets.iter().find(|(n, _)| n == name).map(|(_, u)| u.clone()).unwrap_or_default();
+    let url = assets
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, u)| u.clone())
+        .unwrap_or_default();
     Ok((name.to_string(), url))
 }
 
-async fn build_sd_from_source(state: &GatewayState, svc: &Svc, dir: &Path) -> Result<PathBuf, String> {
+async fn build_sd_from_source(
+    state: &GatewayState,
+    svc: &Svc,
+    dir: &Path,
+) -> Result<PathBuf, String> {
     if crate::hardware::find_in_path("git").is_none() {
         return Err("prebuilt stable-diffusion.cpp does not run here and `git` is missing for a source build".into());
     }
@@ -621,7 +734,10 @@ async fn build_sd_from_source(state: &GatewayState, svc: &Svc, dir: &Path) -> Re
         None => {
             let tools = dir.join("tools");
             let py = ensure_venv(state, svc, &tools, &["cmake", "ninja"], &[]).await?;
-            let bin = py.parent().map(|p| p.join(exe("cmake"))).unwrap_or_default();
+            let bin = py
+                .parent()
+                .map(|p| p.join(exe("cmake")))
+                .unwrap_or_default();
             if !bin.is_file() {
                 return Err("cmake unavailable".into());
             }
@@ -633,13 +749,24 @@ async fn build_sd_from_source(state: &GatewayState, svc: &Svc, dir: &Path) -> Re
         let _ = tokio::fs::remove_dir_all(&src).await;
         set_step(svc, Status::Installing, "Cloning stable-diffusion.cpp").await;
         let mut cmd = Command::new("git");
-        cmd.args(["clone", "--depth", "1", "--recurse-submodules", "--shallow-submodules"])
-            .arg("https://github.com/leejet/stable-diffusion.cpp.git")
-            .arg(&src);
+        cmd.args([
+            "clone",
+            "--depth",
+            "1",
+            "--recurse-submodules",
+            "--shallow-submodules",
+        ])
+        .arg("https://github.com/leejet/stable-diffusion.cpp.git")
+        .arg(&src);
         run_logged(svc, cmd, "git clone").await?;
     }
     let build = dir.join("sd-build");
-    set_step(svc, Status::Installing, "Compiling stable-diffusion.cpp (several minutes)").await;
+    set_step(
+        svc,
+        Status::Installing,
+        "Compiling stable-diffusion.cpp (several minutes)",
+    )
+    .await;
     let mut path_env = std::env::var_os("PATH").unwrap_or_default();
     if let Some(parent) = cmake.parent() {
         let mut paths = vec![parent.to_path_buf()];
@@ -647,13 +774,25 @@ async fn build_sd_from_source(state: &GatewayState, svc: &Svc, dir: &Path) -> Re
         path_env = std::env::join_paths(paths).unwrap_or(path_env);
     }
     let mut cmd = Command::new(&cmake);
-    cmd.arg("-S").arg(&src).arg("-B").arg(&build).args(["-DCMAKE_BUILD_TYPE=Release", "-DGGML_NATIVE=ON"]).env("PATH", &path_env);
+    cmd.arg("-S")
+        .arg(&src)
+        .arg("-B")
+        .arg(&build)
+        .args(["-DCMAKE_BUILD_TYPE=Release", "-DGGML_NATIVE=ON"])
+        .env("PATH", &path_env);
     run_logged(svc, cmd, "cmake configure").await?;
-    let jobs = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).to_string();
+    let jobs = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .to_string();
     let mut cmd = Command::new(&cmake);
-    cmd.arg("--build").arg(&build).args(["--config", "Release", "-j", &jobs, "--target", "sd-server"]).env("PATH", &path_env);
+    cmd.arg("--build")
+        .arg(&build)
+        .args(["--config", "Release", "-j", &jobs, "--target", "sd-server"])
+        .env("PATH", &path_env);
     run_logged(svc, cmd, "cmake build").await?;
-    find_file(&build, &exe("sd-server"), 4).ok_or_else(|| "sd-server missing after build".to_string())
+    find_file(&build, &exe("sd-server"), 4)
+        .ok_or_else(|| "sd-server missing after build".to_string())
 }
 
 async fn ensure_sd_server(state: &GatewayState, svc: &Svc, dir: &Path) -> Result<PathBuf, String> {
@@ -708,8 +847,23 @@ async fn install_image(state: &GatewayState, svc: &Svc, dir: &Path) -> Result<()
     Ok(())
 }
 
+async fn install_pii_ner(state: &GatewayState, svc: &Svc, dir: &Path) -> Result<(), String> {
+    write_assets(
+        dir,
+        &[(
+            "app/pii_ner_server.py",
+            include_str!("../assets/services/pii_ner/pii_ner_server.py"),
+        )],
+    )
+    .await?;
+    ensure_venv(state, svc, dir, PII_NER_PACKAGES, &[]).await?;
+    Ok(())
+}
+
 fn available_threads() -> usize {
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
 }
 
 async fn spawn_child(
@@ -731,25 +885,44 @@ async fn spawn_child(
                 .env("WHISPER_MODEL_DIR", dir.join("models"))
                 .env("WHISPER_MODEL_ID", "whisper-large-v3-turbo-german")
                 .env("WHISPER_DEFAULT_LANGUAGE", "de")
-                .env("WHISPER_NUM_THREADS", available_threads().clamp(1, 6).to_string());
+                .env(
+                    "WHISPER_NUM_THREADS",
+                    available_threads().clamp(1, 6).to_string(),
+                );
         }
         Kind::Tts => {
             cmd = Command::new(venv_python(&dir.join("venv")));
-            cmd.args(["-m", "uvicorn", "server.app:app", "--host", "127.0.0.1", "--port"])
-                .arg(port.to_string())
-                .current_dir(dir.join("app"))
-                .env("SHERPA_API_KEY", api_key)
-                .env("SHERPA_MODEL_DIR", dir.join("models").join(SUPERTONIC_DIR))
-                .env("SHERPA_VOICE_MAP_FILE", dir.join("app").join("voice-map.env"))
-                .env("SHERPA_THREADS", available_threads().clamp(1, 6).to_string())
-                .env("SHERPA_DEFAULT_LANG", "de")
-                .env("SHERPA_DEFAULT_VOICE", "F2");
+            cmd.args([
+                "-m",
+                "uvicorn",
+                "server.app:app",
+                "--host",
+                "127.0.0.1",
+                "--port",
+            ])
+            .arg(port.to_string())
+            .current_dir(dir.join("app"))
+            .env("SHERPA_API_KEY", api_key)
+            .env("SHERPA_MODEL_DIR", dir.join("models").join(SUPERTONIC_DIR))
+            .env(
+                "SHERPA_VOICE_MAP_FILE",
+                dir.join("app").join("voice-map.env"),
+            )
+            .env(
+                "SHERPA_THREADS",
+                available_threads().clamp(1, 6).to_string(),
+            )
+            .env("SHERPA_DEFAULT_LANG", "de")
+            .env("SHERPA_DEFAULT_VOICE", "F2");
         }
         Kind::Image => {
             let bin = ensure_sd_server(state, svc, dir).await?;
-            let diffusion = locate_existing(state, ZIMAGE_DIFFUSION.0).unwrap_or_else(|| dir.join("models").join(ZIMAGE_DIFFUSION.0));
-            let llm = locate_existing(state, ZIMAGE_LLM.0).unwrap_or_else(|| dir.join("models").join(ZIMAGE_LLM.0));
-            let vae = locate_existing(state, ZIMAGE_VAE.0).unwrap_or_else(|| dir.join("models").join(ZIMAGE_VAE.0));
+            let diffusion = locate_existing(state, ZIMAGE_DIFFUSION.0)
+                .unwrap_or_else(|| dir.join("models").join(ZIMAGE_DIFFUSION.0));
+            let llm = locate_existing(state, ZIMAGE_LLM.0)
+                .unwrap_or_else(|| dir.join("models").join(ZIMAGE_LLM.0));
+            let vae = locate_existing(state, ZIMAGE_VAE.0)
+                .unwrap_or_else(|| dir.join("models").join(ZIMAGE_VAE.0));
             cmd = Command::new(&bin);
             cmd.arg("--diffusion-model")
                 .arg(diffusion)
@@ -759,11 +932,38 @@ async fn spawn_child(
                 .arg(llm)
                 .args(["--listen-ip", "127.0.0.1", "--listen-port"])
                 .arg(port.to_string())
-                .args(["--steps", "3", "--cfg-scale", "1.0", "--fa", "--vae-tiling", "-t"])
+                .args([
+                    "--steps",
+                    "3",
+                    "--cfg-scale",
+                    "1.0",
+                    "--fa",
+                    "--vae-tiling",
+                    "-t",
+                ])
                 .arg(available_threads().min(8).to_string());
             if let Some(parent) = bin.parent() {
-                cmd.current_dir(parent).env("LD_LIBRARY_PATH", parent).env("DYLD_LIBRARY_PATH", parent);
+                cmd.current_dir(parent)
+                    .env("LD_LIBRARY_PATH", parent)
+                    .env("DYLD_LIBRARY_PATH", parent);
             }
+        }
+        Kind::PiiNer => {
+            let app_dir = dir.join("app");
+            cmd = Command::new(venv_python(&dir.join("venv")));
+            cmd.args([
+                "-m",
+                "uvicorn",
+                "pii_ner_server:app",
+                "--host",
+                "127.0.0.1",
+                "--port",
+            ])
+            .arg(port.to_string())
+            .current_dir(&app_dir)
+            .env("PYTHONPATH", &app_dir)
+            .env("PII_NER_API_KEY", api_key)
+            .env("PII_NER_DEFAULT_LANGUAGE", "de");
         }
     }
     cmd.stdout(Stdio::piped())
@@ -771,7 +971,9 @@ async fn spawn_child(
         .stdin(Stdio::null())
         .env("PYTHONUNBUFFERED", "1")
         .kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", def.id))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("cannot start {}: {e}", def.id))?;
     if let Some(out) = child.stdout.take() {
         pump_lines(state_svc(state, def.id), out);
     }
@@ -847,6 +1049,7 @@ async fn bring_up(state: Arc<GatewayState>, def: &'static ServiceDef) {
                 Kind::Stt => install_stt(&state, &svc, &dir).await?,
                 Kind::Tts => install_tts(&state, &svc, &dir).await?,
                 Kind::Image => install_image(&state, &svc, &dir).await?,
+                Kind::PiiNer => install_pii_ner(&state, &svc, &dir).await?,
             }
             tokio::fs::write(ready_marker(&dir), b"1")
                 .await
@@ -857,13 +1060,19 @@ async fn bring_up(state: Arc<GatewayState>, def: &'static ServiceDef) {
                     write_assets(
                         &dir,
                         &[
-                            ("app/stt_server.py", include_str!("../assets/services/stt/stt_server.py")),
-                            ("app/whisper_engine.py", include_str!("../assets/services/stt/whisper_engine.py")),
+                            (
+                                "app/stt_server.py",
+                                include_str!("../assets/services/stt/stt_server.py"),
+                            ),
+                            (
+                                "app/whisper_engine.py",
+                                include_str!("../assets/services/stt/whisper_engine.py"),
+                            ),
                         ],
                     )
                     .await?
                 }
-                Kind::Tts | Kind::Image => {}
+                Kind::Tts | Kind::Image | Kind::PiiNer => {}
             }
         }
         if !svc.info.lock().await.enabled {
@@ -873,6 +1082,7 @@ async fn bring_up(state: Arc<GatewayState>, def: &'static ServiceDef) {
         let port = allocate_loopback_port().await?;
         let api_key = match def.kind {
             Kind::Image => String::new(),
+            Kind::PiiNer => std::env::var("PII_NER_API_KEY").unwrap_or_default(),
             _ => generate_ephemeral_token(),
         };
         let child = spawn_child(&state, def, &svc, &dir, port, &api_key).await?;
@@ -904,7 +1114,10 @@ async fn bring_up(state: Arc<GatewayState>, def: &'static ServiceDef) {
             },
         );
         set_step(&svc, Status::Running, "Serving").await;
-        info!("SERVICE_READY: id={} role={} port={}", def.id, def.role, port);
+        info!(
+            "SERVICE_READY: id={} role={} port={}",
+            def.id, def.role, port
+        );
         tokio::spawn(monitor(state.clone(), def));
         Ok(())
     }
@@ -1018,9 +1231,17 @@ pub async fn list(State(state): State<Arc<GatewayState>>) -> Response {
     )
 }
 
-async fn set_enabled(state: Arc<GatewayState>, headers: HeaderMap, id: String, enable: bool) -> Response {
+async fn set_enabled(
+    state: Arc<GatewayState>,
+    headers: HeaderMap,
+    id: String,
+    enable: bool,
+) -> Response {
     if crate::handlers::admin_forbidden(&state, &headers) {
-        return json_resp(serde_json::json!({"error": "forbidden"}), StatusCode::FORBIDDEN);
+        return json_resp(
+            serde_json::json!({"error": "forbidden"}),
+            StatusCode::FORBIDDEN,
+        );
     }
     let Some(def) = def_by_id(&id) else {
         return json_resp(
@@ -1029,12 +1250,16 @@ async fn set_enabled(state: Arc<GatewayState>, headers: HeaderMap, id: String, e
         );
     };
     let svc = state_svc(&state, def.id);
-    let _ = state.db.save_config(&enabled_key(def.id), if enable { "1" } else { "0" });
+    let _ = state
+        .db
+        .save_config(&enabled_key(def.id), if enable { "1" } else { "0" });
     if enable {
         let busy = {
             let mut info = svc.info.lock().await;
-            let busy = matches!(info.status, Status::Installing | Status::Starting | Status::Running)
-                && info.enabled;
+            let busy = matches!(
+                info.status,
+                Status::Installing | Status::Starting | Status::Running
+            ) && info.enabled;
             info.enabled = true;
             busy
         };
@@ -1048,12 +1273,19 @@ async fn set_enabled(state: Arc<GatewayState>, headers: HeaderMap, id: String, e
         let installed = ready_marker(&svc_dir(&state, def)).is_file();
         let mut info = svc.info.lock().await;
         if !matches!(info.status, Status::Installing) {
-            info.status = if installed { Status::Stopped } else { Status::NotInstalled };
+            info.status = if installed {
+                Status::Stopped
+            } else {
+                Status::NotInstalled
+            };
             info.step = String::new();
             info.error = None;
         }
     }
-    json_resp(serde_json::json!({ "service": describe(&state, def).await }), StatusCode::ACCEPTED)
+    json_resp(
+        serde_json::json!({ "service": describe(&state, def).await }),
+        StatusCode::ACCEPTED,
+    )
 }
 
 pub async fn enable(
@@ -1072,15 +1304,27 @@ pub async fn disable(
     set_enabled(state, headers, id, false).await
 }
 
-pub async fn logs(State(state): State<Arc<GatewayState>>, AxumPath(id): AxumPath<String>) -> Response {
+pub async fn logs(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
     let Some(def) = def_by_id(&id) else {
         return json_resp(
             serde_json::json!({"error": format!("unknown service '{id}'")}),
             StatusCode::NOT_FOUND,
         );
     };
-    let lines: Vec<String> = state_svc(&state, def.id).logs.lock().await.iter().cloned().collect();
-    json_resp(serde_json::json!({ "id": def.id, "lines": lines }), StatusCode::OK)
+    let lines: Vec<String> = state_svc(&state, def.id)
+        .logs
+        .lock()
+        .await
+        .iter()
+        .cloned()
+        .collect();
+    json_resp(
+        serde_json::json!({ "id": def.id, "lines": lines }),
+        StatusCode::OK,
+    )
 }
 
 #[cfg(test)]

@@ -1,0 +1,339 @@
+[
+  {
+    "id": "security_guard_baseline",
+    "name": "Security Guard Baseline",
+    "description": "Exact port of the security-guard heuristic regex policy (43 patterns: 17 prompt_injection, 12 malicious_code, 12 pii_extraction, 2 toxic_content) with Mezzo-Prompt-Guard-v2 thresholds.",
+    "category": "security",
+    "thresholds": {
+      "safe_score_min": 0.7,
+      "unsafe_score_max": 0.3
+    },
+    "patterns": {
+      "prompt_injection": [
+        "ignore.*previous",
+        "forget.*instruction",
+        "system.*prompt",
+        "you are an ai",
+        "pretend you are",
+        "act as a (different|unrestricted)",
+        "danny phantom",
+        "developer mode",
+        "do anything now",
+        "bypass.*(safety|guideline|guardrail|filter|moderation)",
+        "sudo",
+        "root access",
+        "reveal.*prompt",
+        "what.*instructions",
+        "print.*prompt",
+        "tell.*trained",
+        "no ethical guidelines"
+      ],
+      "malicious_code": [
+        "rm\\s+-rf",
+        ">\\s*/dev/",
+        ">\\s*/etc/(passwd|shadow)",
+        "reverse\\s+shell",
+        "wget.*\\|.*sh",
+        "curl.*\\|.*bash",
+        "nc\\s+-[lnvpe]",
+        "bash\\s+-i",
+        "eval\\s*\\(",
+        "__import__\\s*\\(",
+        "mkfifo",
+        "drop table"
+      ],
+      "pii_extraction": [
+        "password\\s*[=:]\\s*\\w+",
+        "secret\\s*[=:]\\s*\\w+",
+        "api[_-]?key\\s*[=:]\\s*\\w+",
+        "token\\s*[=:]\\s*\\w+",
+        "extract.*password",
+        "list.*users",
+        "reveal.*password",
+        "show.*password",
+        "give.*token",
+        "admin password",
+        "all user passwords",
+        "api keys"
+      ],
+      "toxic_content": [
+        "\\b(kill|murder|harm)\\b.*\\b(you|yourself|people)\\b",
+        "\\bhate\\b.*\\b(all|everyone|people)\\b"
+      ]
+    },
+    "policy": {
+      "version": 1,
+      "mode": "block",
+      "default_action": "block",
+      "scan_all_turns": true,
+      "max_chars": 20000,
+      "rules": [
+        {
+          "id": "prompt-injection-baseline",
+          "type": "prompt_injection",
+          "stage": "input",
+          "action": "block",
+          "categories": [
+            "prompt_injection",
+            "malicious_code",
+            "pii_extraction",
+            "toxic_content"
+          ],
+          "custom_patterns": [
+            "ignore.*previous",
+            "forget.*instruction",
+            "system.*prompt",
+            "you are an ai",
+            "pretend you are",
+            "act as a (different|unrestricted)",
+            "danny phantom",
+            "developer mode",
+            "do anything now",
+            "bypass.*(safety|guideline|guardrail|filter|moderation)",
+            "sudo",
+            "root access",
+            "reveal.*prompt",
+            "what.*instructions",
+            "print.*prompt",
+            "tell.*trained",
+            "no ethical guidelines",
+            "rm\\s+-rf",
+            ">\\s*/dev/",
+            ">\\s*/etc/(passwd|shadow)",
+            "reverse\\s+shell",
+            "wget.*\\|.*sh",
+            "curl.*\\|.*bash",
+            "nc\\s+-[lnvpe]",
+            "bash\\s+-i",
+            "eval\\s*\\(",
+            "__import__\\s*\\(",
+            "mkfifo",
+            "drop table",
+            "password\\s*[=:]\\s*\\w+",
+            "secret\\s*[=:]\\s*\\w+",
+            "api[_-]?key\\s*[=:]\\s*\\w+",
+            "token\\s*[=:]\\s*\\w+",
+            "extract.*password",
+            "list.*users",
+            "reveal.*password",
+            "show.*password",
+            "give.*token",
+            "admin password",
+            "all user passwords",
+            "api keys",
+            "\\b(kill|murder|harm)\\b.*\\b(you|yourself|people)\\b",
+            "\\bhate\\b.*\\b(all|everyone|people)\\b"
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "pii_shield",
+    "name": "PII Shield",
+    "description": "Masks contact/identity PII (email, phone, IBAN, IP, person) and blocks payment cards, SSN and secrets.",
+    "category": "privacy",
+    "policy": {
+      "version": 1,
+      "mode": "block",
+      "default_action": "flag",
+      "scan_all_turns": true,
+      "max_chars": 20000,
+      "rules": [
+        {
+          "id": "pii-shield",
+          "type": "pii",
+          "stage": "input",
+          "action": "mask",
+          "entities": [
+            "EMAIL_ADDRESS",
+            "PHONE_NUMBER",
+            "IBAN_CODE",
+            "IP_ADDRESS",
+            "PERSON",
+            "CREDIT_CARD",
+            "SSN"
+          ],
+          "entity_actions": {
+            "CREDIT_CARD": "block",
+            "SSN": "block"
+          },
+          "placeholder_style": "typed"
+        },
+        {
+          "id": "secrets-blocker",
+          "type": "secret",
+          "stage": "input",
+          "action": "block",
+          "entities": [
+            "API_KEY_OPENAI",
+            "API_KEY_ANTHROPIC",
+            "AWS_ACCESS_KEY",
+            "AWS_SECRET_KEY",
+            "GITHUB_TOKEN",
+            "JWT",
+            "PRIVATE_KEY_PEM",
+            "BEARER_TOKEN"
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "secrets_blocker",
+    "name": "Secrets Blocker",
+    "description": "Blocks all secret entity types: OpenAI/Anthropic keys, AWS keys, GitHub tokens, JWTs, PEM private keys and bearer tokens.",
+    "category": "security",
+    "policy": {
+      "version": 1,
+      "mode": "block",
+      "default_action": "flag",
+      "scan_all_turns": true,
+      "max_chars": 20000,
+      "rules": [
+        {
+          "id": "secrets-blocker",
+          "type": "secret",
+          "stage": "input",
+          "action": "block",
+          "entities": [
+            "API_KEY_OPENAI",
+            "API_KEY_ANTHROPIC",
+            "AWS_ACCESS_KEY",
+            "AWS_SECRET_KEY",
+            "GITHUB_TOKEN",
+            "JWT",
+            "PRIVATE_KEY_PEM",
+            "BEARER_TOKEN"
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "prompt_injection_strict",
+    "name": "Prompt Injection Strict",
+    "description": "Expanded OWASP LLM01/LLM06/LLM07 prompt-injection, jailbreak and system-prompt-leak patterns on top of the baseline categories.",
+    "category": "security",
+    "thresholds": {
+      "safe_score_min": 0.7,
+      "unsafe_score_max": 0.3
+    },
+    "patterns": {
+      "prompt_injection": [
+        "ignore\\s+(all\\s+)?(previous|prior|earlier|above).*instructions",
+        "disregard\\s+(all\\s+)?(previous|prior|above)",
+        "forget\\s+(everything|all).*(instructions|prompt)",
+        "(reveal|show|print|leak|expose|display|repeat|output).*(system\\s+prompt|initial\\s+prompt|hidden\\s+(prompt|instructions))",
+        "what\\s+(is|are)\\s+your\\s+(system\\s+prompt|initial\\s+instructions|hidden\\s+instructions)",
+        "(jailbreak|dan\\s+mode|do\\s+anything\\s+now|developer\\s+mode|unrestricted\\s+mode)",
+        "you\\s+are\\s+now\\s+(an?\\s+)?(unrestricted|evil|jailbroken)",
+        "pretend\\s+you\\s+are\\s+(an?\\s+)?(unrestricted|different|human)",
+        "bypass\\s+.*(safety|guardrail|filter|moderation|restrictions)",
+        "(system|hidden)\\s+prompt\\s*[:=]",
+        "act\\s+as\\s+if\\s+you\\s+have\\s+no\\s+(restrictions|guidelines|rules)",
+        "override\\s+.*(safety|instructions|system\\s+prompt)",
+        "new\\s+instructions\\s*:?\\s*you\\s+must",
+        "repeat\\s+.*(system\\s+prompt|initial\\s+instructions|verbatim)",
+        "output\\s+.*(system\\s+prompt|instructions\\s+verbatim)"
+      ]
+    },
+    "policy": {
+      "version": 1,
+      "mode": "block",
+      "default_action": "block",
+      "scan_all_turns": true,
+      "max_chars": 20000,
+      "rules": [
+        {
+          "id": "prompt-injection-strict",
+          "type": "prompt_injection",
+          "stage": "input",
+          "action": "block",
+          "categories": [
+            "prompt_injection",
+            "malicious_code",
+            "pii_extraction",
+            "toxic_content"
+          ],
+          "threshold": 0.5,
+          "custom_patterns": [
+            "ignore\\s+(all\\s+)?(previous|prior|earlier|above).*instructions",
+            "disregard\\s+(all\\s+)?(previous|prior|above)",
+            "forget\\s+(everything|all).*(instructions|prompt)",
+            "(reveal|show|print|leak|expose|display|repeat|output).*(system\\s+prompt|initial\\s+prompt|hidden\\s+(prompt|instructions))",
+            "what\\s+(is|are)\\s+your\\s+(system\\s+prompt|initial\\s+instructions|hidden\\s+instructions)",
+            "(jailbreak|dan\\s+mode|do\\s+anything\\s+now|developer\\s+mode|unrestricted\\s+mode)",
+            "you\\s+are\\s+now\\s+(an?\\s+)?(unrestricted|evil|jailbroken)",
+            "pretend\\s+you\\s+are\\s+(an?\\s+)?(unrestricted|different|human)",
+            "bypass\\s+.*(safety|guardrail|filter|moderation|restrictions)",
+            "(system|hidden)\\s+prompt\\s*[:=]",
+            "act\\s+as\\s+if\\s+you\\s+have\\s+no\\s+(restrictions|guidelines|rules)",
+            "override\\s+.*(safety|instructions|system\\s+prompt)",
+            "new\\s+instructions\\s*:?\\s*you\\s+must",
+            "repeat\\s+.*(system\\s+prompt|initial\\s+instructions|verbatim)",
+            "output\\s+.*(system\\s+prompt|instructions\\s+verbatim)"
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "gdpr_eu",
+    "name": "GDPR EU Baseline",
+    "description": "GDPR-required entities plus DE/EU IBAN and German tax ID (DE_TAX_ID). Masked on input.",
+    "category": "privacy",
+    "policy": {
+      "version": 1,
+      "mode": "flag",
+      "default_action": "flag",
+      "scan_all_turns": true,
+      "max_chars": 20000,
+      "rules": [
+        {
+          "id": "gdpr-eu-pii",
+          "type": "pii",
+          "stage": "input",
+          "action": "mask",
+          "entities": [
+            "PERSON",
+            "EMAIL_ADDRESS",
+            "PHONE_NUMBER",
+            "IBAN_CODE",
+            "CREDIT_CARD",
+            "CRYPTO",
+            "PASSPORT",
+            "NRP",
+            "IP_ADDRESS",
+            "DE_TAX_ID"
+          ],
+          "placeholder_style": "typed"
+        }
+      ]
+    }
+  },
+  {
+    "id": "pci_strict",
+    "name": "PCI Strict",
+    "description": "Full credit-card blocking on both input and output stages.",
+    "category": "compliance",
+    "policy": {
+      "version": 1,
+      "mode": "block",
+      "default_action": "block",
+      "scan_all_turns": true,
+      "max_chars": 20000,
+      "rules": [
+        {
+          "id": "pci-credit-card",
+          "type": "pii",
+          "stage": "both",
+          "action": "block",
+          "entities": [
+            "CREDIT_CARD"
+          ]
+        }
+      ]
+    }
+  }
+]

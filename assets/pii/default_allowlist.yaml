@@ -1,0 +1,202 @@
+# PII-Guard Allowlist
+# Wörter in dieser Liste werden NIEMALS als PII redigiert.
+# Nützlich für historische Figuren (DSGVO gilt nur für Lebende), Bauwerke, geografische Namen.
+
+# Kategorien:
+#   building  - Bauwerke, Denkmäler, Gebäude
+#   place     - Geografische Namen (Städte, Länder, Berge, Flüsse)
+#   person_historical - Historische/tote Personen (nicht DSGVO-relevant)
+#   title    - Höfische/Adelstitel (keine Personen selbst)
+#   org_static - Feste Organisationsnamen (nicht personenbezogen)
+
+allowlist:
+  # === Gebäude / Bauwerke ===
+  building:
+    de:
+      - schloss
+      - burg
+      - palais
+      - palast
+      - dom
+      - kathedrale
+      - kirche
+      - kapelle
+      - kloster
+      - tempel
+      - pavillon
+      - villa
+      - residenz
+      - grotte
+      - denkmal
+      - monument
+      - pyramide
+    en:
+      - palace
+      - castle
+      - cathedral
+      - church
+      - chapel
+      - temple
+      - pavilion
+      - villa
+      - residence
+      - grotto
+      - monument
+      - pyramid
+
+  # === Geografische Namen (Städte, Länder, Berge, Flüsse, Regionen) ===
+  place:
+    # A city name is not personal data (DSGVO Art. 4(1) needs a natural
+    # person), and redacting "Stuttgart" destroys the meaning of a business
+    # sentence while protecting nobody. Kept in step with `en` below: the two
+    # lists are the same set of places, and a city missing from `de` is
+    # redacted while its English twin is not — which is how stuttgart and
+    # düsseldorf came to be caught by tests/test_pii_guard.py while
+    # frankfurt, directly beside them in the same sentence, was not.
+    de:
+      - wien
+      - berlin
+      - münchen
+      - hamburg
+      - köln
+      - frankfurt
+      - dresden
+      - stuttgart
+      - düsseldorf
+      - leipzig
+      - bremen
+      - hannover
+      - nürnberg
+      - st. pölten
+      - linz
+      - graz
+      - salzburg
+      - bayern
+      - österreich
+      - deutschland
+      - schweiz
+      - schloss schönbrunn
+      - hofburg
+      - kaisergruft
+      - donau
+      - rhein
+      - alpen
+      - ostsee
+      - nordsee
+      - bodensee
+      - wienerwald
+      - salzkammergut
+    en:
+      - vienna
+      - austria
+      - germany
+      - switzerland
+      - berlin
+      - munich
+      - hamburg
+      - cologne
+      - bavaria
+      - danube
+      - rhine
+      - alps
+      - baltic sea
+      - north sea
+      - lake constance
+
+  # === Historische/tote Personen (DSGVO Art. 1: nur lebende natürliche Personen) ===
+  person_historical:
+    de:
+      - kaiserin sisi
+      - kaiserin elisabeth
+      - kaiser franz joseph
+      - kaiser franz josef
+      - kaiser franz
+      - könig ludwig
+      - königin viktoria
+      - mozart
+      - beethoven
+      - haydn
+      - schubert
+      - strauss
+      - goethe
+      - schiller
+      - bismarck
+      - maria teresia
+      - maria theresia
+      - napoleon
+      - kleopatra
+      - julius caesar
+      - augustus
+      - leonardo da vinci
+      - michelangelo
+      - rembrandt
+      - dürer
+      - strauss
+      - haydn
+    en:
+      - mozart
+      - beethoven
+      - napoleon
+      - cleopatra
+      - julius caesar
+      - leonardo da vinci
+      - michelangelo
+      - rembrandt
+      - durer
+      - queen victoria
+      - king louis
+      - emperor franz joseph
+      - empress sisi
+      - bismarck
+      - maria theresa
+
+  # === Höfische/Adelstitel (keine Personenidentifikation) ===
+  title:
+    de:
+      - kaiser
+      - kaiserin
+      - könig
+      - königin
+      - herzog
+      - herzogin
+      - fürst
+      - fürstin
+      - graf
+      - gräfin
+      - kurfürst
+      - kurfürstin
+      - baron
+      - baronin
+    en:
+      - emperor
+      - empress
+      - king
+      - queen
+      - duke
+      - duchess
+      - prince
+      - princess
+      - count
+      - countess
+      - baron
+      - baroness
+
+  # === Feste Organgisationsnamen (nicht personenbezogen) ===
+  org_static:
+    de:
+      - firma muster
+      - mustermann gmbh
+      - max mustermann kg
+    en:
+      - acme corporation
+      - example inc
+      - contoso ltd
+
+# Globale Einstellungen für Allowlist
+settings:
+  case_sensitive: false
+  match_mode: substring      # "word" = exakter Wortabgleich, "substring" = Teilstring, "regex" = RegExp
+  apply_to_entities:
+    - PERSON
+    - LOCATION
+    - ORGANIZATION

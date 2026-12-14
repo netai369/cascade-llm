@@ -49,7 +49,12 @@ fn install_fake_stt(data_dir: &Path) {
     std::fs::write(root.join(".ready"), b"1").unwrap();
 }
 
-async fn wait_status(client: &reqwest::Client, base: &str, id: &str, want: &str) -> serde_json::Value {
+async fn wait_status(
+    client: &reqwest::Client,
+    base: &str,
+    id: &str,
+    want: &str,
+) -> serde_json::Value {
     for _ in 0..100 {
         let v: serde_json::Value = client
             .get(format!("{base}/web/api/services"))
@@ -111,7 +116,11 @@ async fn services_toggle_registers_and_routes_transcription() {
     let client = reqwest::Client::new();
 
     // Read needs a session/admin key in standalone; mutation needs the admin key.
-    let unauth = client.get(format!("{base}/web/api/services")).send().await.unwrap();
+    let unauth = client
+        .get(format!("{base}/web/api/services"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
     let forbidden = client
         .post(format!("{base}/web/api/services/stt/enable"))
@@ -135,7 +144,7 @@ async fn services_toggle_registers_and_routes_transcription() {
         .iter()
         .map(|s| s["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, ["stt", "tts", "image"]);
+    assert_eq!(ids, ["stt", "tts", "image", "pii_ner"]);
     let stt = &listing["services"][0];
     assert_eq!(stt["role"], "transcription");
     assert_eq!(stt["installed"], true);
@@ -164,7 +173,11 @@ async fn services_toggle_registers_and_routes_transcription() {
     assert_eq!(running["enabled"], true);
     assert!(running["pid"].is_u64());
     assert_eq!(
-        state.db.load_config("service_stt_enabled").unwrap().as_deref(),
+        state
+            .db
+            .load_config("service_stt_enabled")
+            .unwrap()
+            .as_deref(),
         Some("1")
     );
     assert!(state
@@ -195,12 +208,19 @@ async fn services_toggle_registers_and_routes_transcription() {
     let resp = client
         .post(format!("{base}/v1/audio/transcriptions"))
         .header("x-cascade-admin-key", "test-admin-key")
-        .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
         .body(body)
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), reqwest::StatusCode::OK, "transcription route");
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::OK,
+        "transcription route"
+    );
     let json: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(json["text"], "mock-transcript");
 
@@ -213,7 +233,11 @@ async fn services_toggle_registers_and_routes_transcription() {
         .json()
         .await
         .unwrap();
-    assert!(lines["lines"].as_array().unwrap().iter().any(|l| l == "[cascade] Serving"));
+    assert!(lines["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| l == "[cascade] Serving"));
 
     // Switch off: process gone, node deregistered, state persisted.
     let off = client
@@ -225,9 +249,19 @@ async fn services_toggle_registers_and_routes_transcription() {
     assert_eq!(off.status(), reqwest::StatusCode::ACCEPTED);
     let stopped = wait_status(&client, &base, "stt", "stopped").await;
     assert_eq!(stopped["enabled"], false);
-    assert!(!state.registry.read().await.nodes().iter().any(|n| n.id == "svc-stt"));
+    assert!(!state
+        .registry
+        .read()
+        .await
+        .nodes()
+        .iter()
+        .any(|n| n.id == "svc-stt"));
     assert_eq!(
-        state.db.load_config("service_stt_enabled").unwrap().as_deref(),
+        state
+            .db
+            .load_config("service_stt_enabled")
+            .unwrap()
+            .as_deref(),
         Some("0")
     );
 
