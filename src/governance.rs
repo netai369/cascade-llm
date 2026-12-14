@@ -662,11 +662,29 @@ impl GovernanceManager {
                     .get_guardrail_policy_by_name(requested)
                     .ok()
                     .flatten()
-            })?;
-        if !row.enabled {
-            return None;
+            });
+        if let Some(row) = row {
+            if !row.enabled {
+                return None;
+            }
+            return Some((requested.to_string(), row));
         }
-        Some((requested.to_string(), row))
+        let preset = crate::guardrails::get_preset(requested)?;
+        let config_json = serde_json::to_string(&preset.policy).ok()?;
+        Some((
+            requested.to_string(),
+            GuardrailPolicyRow {
+                id: format!("preset-{}", preset.id),
+                name: preset.id.clone(),
+                enabled: true,
+                is_default: false,
+                log_raw_content: false,
+                config_json,
+                version: 1,
+                created_at: 0,
+                updated_at: 0,
+            },
+        ))
     }
 
     fn persist_settings(&self, settings: &GovernanceSettings) -> Result<(), String> {

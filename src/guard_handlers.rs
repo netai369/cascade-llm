@@ -96,11 +96,24 @@ fn audit(
     });
 }
 
-fn span_to_json(span: &PiiSpan) -> Value {
+fn span_to_json(text: &str, span: &PiiSpan) -> Value {
+    let mut byte_start = span.start.min(text.len());
+    while byte_start > 0 && !text.is_char_boundary(byte_start) {
+        byte_start -= 1;
+    }
+    let mut byte_end = span.end.min(text.len());
+    while byte_end > 0 && !text.is_char_boundary(byte_end) {
+        byte_end -= 1;
+    }
+    if byte_end < byte_start {
+        byte_end = byte_start;
+    }
+    let char_start = text[..byte_start].chars().count();
+    let char_end = text[..byte_end].chars().count();
     json!({
         "entity_type": span.entity_type,
-        "start": span.start,
-        "end": span.end,
+        "start": char_start,
+        "end": char_end,
         "score": span.score,
         "text": span.text,
         "source": match span.source {
@@ -232,7 +245,10 @@ pub async fn pii_detect(
     }
     json_response(
         json!({
-            "entities": spans.iter().map(span_to_json).collect::<Vec<_>>(),
+            "entities": spans
+                .iter()
+                .map(|span| span_to_json(text, span))
+                .collect::<Vec<_>>(),
             "count": spans.len(),
             "gdpr_compliant": is_gdpr_compliant(&active_entities(&cfg)),
             "engine": if tier2_configured { "hybrid" } else { "rust" },
@@ -292,7 +308,10 @@ pub async fn pii_redact(
     json_response(
         json!({
             "redacted_text": redacted_text,
-            "detected_entities": spans.iter().map(span_to_json).collect::<Vec<_>>(),
+            "detected_entities": spans
+                .iter()
+                .map(|span| span_to_json(text, span))
+                .collect::<Vec<_>>(),
             "redaction_count": spans.len(),
             "gdpr_compliant": is_gdpr_compliant(&active_entities(&cfg)),
         }),
