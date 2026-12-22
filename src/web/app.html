@@ -3600,10 +3600,19 @@ function renderHudTooltip(node) {
       return frag;
     }
     const status = hudTargetStatus(tgt);
-    const activeSpec = tgt.id === "main"
+    const amRoles = cache.activeModels?.roles || {};
+    const amEntry = tgt.id === "main"
+      ? (amRoles.main || cache.activeModels?.main)
+      : tgt.id === "aux"
+      ? (amRoles.auxiliary || cache.activeModels?.auxiliary)
+      : null;
+    const rawSpec = tgt.id === "main"
       ? (hudHostModels?.main || []).find((m) => m.active)
       : tgt.id === "aux"
       ? (hudHostModels?.aux || []).find((m) => m.active)
+      : null;
+    const activeSpec = rawSpec && (!amEntry?.model || amEntry.model === rawSpec.slot || amEntry.model === rawSpec.profile)
+      ? rawSpec
       : null;
     frag.append(
       el("strong", { text: tgt.title }),
@@ -4670,21 +4679,31 @@ async function refreshHud() {
   const amRoles = cache.activeModels?.roles || {};
   const amMain = amRoles.main || cache.activeModels?.main;
   const amAux = amRoles.auxiliary || cache.activeModels?.auxiliary;
-  const activeMain = (hModels?.main || []).find((m) => m.active);
+  const activeMainRaw = (hModels?.main || []).find((m) => m.active);
+  const activeMain = activeMainRaw && (!amMain?.model || amMain.model === activeMainRaw.slot || amMain.model === activeMainRaw.profile)
+    ? activeMainRaw
+    : null;
   if (activeMain) {
     HUD_TARGETS[0].title = activeMain.slot || amMain?.model || "main";
     HUD_TARGETS[0].sub = activeMain.model_name || activeMain.profile;
   } else {
     HUD_TARGETS[0].title = amMain?.model || ov.cascade_model || "Main LLM";
-    HUD_TARGETS[0].sub = (!ov.standalone && ov.main_model) ? ov.main_model : (amMain?.active ? "Active" : amMain?.endpoint ? "Configured" : "Not configured");
+    HUD_TARGETS[0].sub = amMain?.model
+      ? (amMain.source || (amMain.active ? "Active" : amMain.endpoint ? "Configured" : "Not configured"))
+      : ((!ov.standalone && ov.main_model) ? ov.main_model : (amMain?.active ? "Active" : amMain?.endpoint ? "Configured" : "Not configured"));
   }
-  const activeAux = (hModels?.aux || []).find((m) => m.active);
+  const activeAuxRaw = (hModels?.aux || []).find((m) => m.active);
+  const activeAux = activeAuxRaw && (!amAux?.model || amAux.model === activeAuxRaw.slot || amAux.model === activeAuxRaw.profile)
+    ? activeAuxRaw
+    : null;
   if (activeAux) {
     HUD_TARGETS[1].title = activeAux.slot || amAux?.model || "auxiliary";
     HUD_TARGETS[1].sub = activeAux.model_name || activeAux.profile;
   } else {
     HUD_TARGETS[1].title = amAux?.model || "Auxiliary LLM";
-    HUD_TARGETS[1].sub = (!ov.standalone && ov.small_model) ? ov.small_model : (amAux?.active ? "Active" : amAux?.endpoint ? "Configured" : "Not configured");
+    HUD_TARGETS[1].sub = amAux?.model
+      ? (amAux.source || (amAux.active ? "Active" : amAux.endpoint ? "Configured" : "Not configured"))
+      : ((!ov.standalone && ov.small_model) ? ov.small_model : (amAux?.active ? "Active" : amAux?.endpoint ? "Configured" : "Not configured"));
   }
 
   const activeEmb = (hModels?.embedding || []).find((m) => m.active);
