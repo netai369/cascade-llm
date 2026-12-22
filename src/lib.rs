@@ -6,6 +6,7 @@
 pub mod compliance;
 pub mod skill_scanner;
 pub mod mcp_gateway;
+pub mod mcp_server;
 pub mod firewall;
 pub mod access;
 pub mod anthropic;

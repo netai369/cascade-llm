@@ -640,10 +640,24 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/settings", get(handlers::settings_redirect))
         .layer(DefaultBodyLimit::max(ADMIN_BODY_LIMIT));
 
+    // Streamable HTTP MCP endpoint (`/mcp`), guarded by the same standalone API key
+    // and CSRF checks as the inference routes.
+    let mcp_routes = Router::new()
+        .nest_service("/mcp", crate::mcp_server::service(state.clone()))
+        .route_layer(middleware::from_fn(|req, next| {
+            enforce_body_limit(INFERENCE_BODY_LIMIT, req, next)
+        }))
+        .route_layer(middleware::from_fn(csrf_guard))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            handlers::require_standalone_api_key,
+        ));
+
     Router::new()
         .merge(admin_routes)
         .merge(console_read_routes)
         .merge(inference_routes)
+        .merge(mcp_routes)
         .merge(auth_login_routes)
         .merge(auth_logout_routes)
         .merge(public_routes)
