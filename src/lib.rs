@@ -3,6 +3,10 @@
 //! Library target so integration tests can exercise the router, registry and
 //! state machinery directly; the binary in `main.rs` is a thin bootstrap.
 
+pub mod compliance;
+pub mod skill_scanner;
+pub mod mcp_gateway;
+pub mod firewall;
 pub mod access;
 pub mod anthropic;
 pub mod audio;

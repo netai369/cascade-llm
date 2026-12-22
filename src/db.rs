@@ -521,6 +521,109 @@ pub struct AdminAuditRow {
     pub snapshot_json: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FirewallPolicyRow {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub is_default: bool,
+    pub default_verdict: String,
+    pub shadow_mode: bool,
+    pub config_json: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FirewallRuleRow {
+    pub id: String,
+    pub policy_id: String,
+    pub priority: i64,
+    pub label: String,
+    pub stage: Option<String>,
+    pub tool_name_glob: String,
+    pub skill_name_glob: Option<String>,
+    pub verdict: String,
+    pub config_json: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FirewallEventRow {
+    pub id: String,
+    pub ts_ms: i64,
+    pub request_id: Option<String>,
+    pub run_id: Option<String>,
+    pub session_id: Option<String>,
+    pub policy_id: Option<String>,
+    pub rule_id: Option<String>,
+    pub surface: String,
+    pub tool_name: String,
+    pub verdict: String,
+    pub reason: Option<String>,
+    pub metadata_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FirewallApprovalRow {
+    pub id: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub status: String,
+    pub tool_name: String,
+    pub args_hash: String,
+    pub rule_id: Option<String>,
+    pub token_hash: Option<String>,
+    pub resolved_by: Option<String>,
+    pub resolved_at: Option<i64>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerRow {
+    pub id: String,
+    pub name: String,
+    pub endpoint: String,
+    pub auth_mode: String,
+    #[serde(default, skip_serializing)]
+    pub auth_encrypted: Option<String>,
+    pub enabled: bool,
+    pub status: String,
+    pub last_checked_at: Option<i64>,
+    pub tools_json: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillManifestRow {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub source: String,
+    pub manifest_json: String,
+    pub risk_score: i64,
+    pub risk_band: String,
+    pub mode: String,
+    pub findings_json: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComplianceReportRow {
+    pub id: String,
+    pub framework: String,
+    pub declared_region: Option<String>,
+    pub period_start: i64,
+    pub period_end: i64,
+    pub sha256: String,
+    pub signature_b64: String,
+    pub payload_json: String,
+    pub created_at: i64,
+}
+
 fn guardrail_policy_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GuardrailPolicyRow> {
     Ok(GuardrailPolicyRow {
         id: row.get(0)?,
@@ -589,6 +692,115 @@ fn admin_audit_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AdminAuditR
         target_id: row.get(5)?,
         summary: row.get(6)?,
         snapshot_json: row.get(7)?,
+    })
+}
+
+fn firewall_policy_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FirewallPolicyRow> {
+    Ok(FirewallPolicyRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        enabled: row.get::<_, i64>(2)? != 0,
+        is_default: row.get::<_, i64>(3)? != 0,
+        default_verdict: row.get(4)?,
+        shadow_mode: row.get::<_, i64>(5)? != 0,
+        config_json: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
+}
+
+fn firewall_rule_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FirewallRuleRow> {
+    Ok(FirewallRuleRow {
+        id: row.get(0)?,
+        policy_id: row.get(1)?,
+        priority: row.get(2)?,
+        label: row.get(3)?,
+        stage: row.get(4)?,
+        tool_name_glob: row.get(5)?,
+        skill_name_glob: row.get(6)?,
+        verdict: row.get(7)?,
+        config_json: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
+    })
+}
+
+fn firewall_event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FirewallEventRow> {
+    Ok(FirewallEventRow {
+        id: row.get(0)?,
+        ts_ms: row.get(1)?,
+        request_id: row.get(2)?,
+        run_id: row.get(3)?,
+        session_id: row.get(4)?,
+        policy_id: row.get(5)?,
+        rule_id: row.get(6)?,
+        surface: row.get(7)?,
+        tool_name: row.get(8)?,
+        verdict: row.get(9)?,
+        reason: row.get(10)?,
+        metadata_json: row.get(11)?,
+    })
+}
+
+fn firewall_approval_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FirewallApprovalRow> {
+    Ok(FirewallApprovalRow {
+        id: row.get(0)?,
+        created_at: row.get(1)?,
+        expires_at: row.get(2)?,
+        status: row.get(3)?,
+        tool_name: row.get(4)?,
+        args_hash: row.get(5)?,
+        rule_id: row.get(6)?,
+        token_hash: row.get(7)?,
+        resolved_by: row.get(8)?,
+        resolved_at: row.get(9)?,
+        note: row.get(10)?,
+    })
+}
+
+fn mcp_server_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<McpServerRow> {
+    Ok(McpServerRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        endpoint: row.get(2)?,
+        auth_mode: row.get(3)?,
+        auth_encrypted: row.get(4)?,
+        enabled: row.get::<_, i64>(5)? != 0,
+        status: row.get(6)?,
+        last_checked_at: row.get(7)?,
+        tools_json: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
+    })
+}
+
+fn skill_manifest_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillManifestRow> {
+    Ok(SkillManifestRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        kind: row.get(2)?,
+        source: row.get(3)?,
+        manifest_json: row.get(4)?,
+        risk_score: row.get(5)?,
+        risk_band: row.get(6)?,
+        mode: row.get(7)?,
+        findings_json: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
+    })
+}
+
+fn compliance_report_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ComplianceReportRow> {
+    Ok(ComplianceReportRow {
+        id: row.get(0)?,
+        framework: row.get(1)?,
+        declared_region: row.get(2)?,
+        period_start: row.get(3)?,
+        period_end: row.get(4)?,
+        sha256: row.get(5)?,
+        signature_b64: row.get(6)?,
+        payload_json: row.get(7)?,
+        created_at: row.get(8)?,
     })
 }
 
@@ -989,6 +1201,584 @@ impl Db {
         )?;
         let limit = if limit == 0 { 100 } else { limit };
         let rows = stmt.query_map(params![limit as i64], admin_audit_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+    }
+}
+
+/// Sovereign-governance persistence: firewall, MCP servers, skills, compliance.
+#[allow(dead_code)]
+impl Db {
+    pub fn upsert_firewall_policy(&self, row: &FirewallPolicyRow) -> Result<(), rusqlite::Error> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if row.is_default {
+            tx.execute("UPDATE firewall_policies SET is_default = 0", [])?;
+        }
+        tx.execute(
+            "INSERT INTO firewall_policies (
+                id, name, enabled, is_default, default_verdict, shadow_mode,
+                config_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                enabled = excluded.enabled,
+                is_default = excluded.is_default,
+                default_verdict = excluded.default_verdict,
+                shadow_mode = excluded.shadow_mode,
+                config_json = excluded.config_json,
+                updated_at = excluded.updated_at",
+            params![
+                row.id,
+                row.name,
+                row.enabled as i64,
+                row.is_default as i64,
+                row.default_verdict,
+                row.shadow_mode as i64,
+                row.config_json,
+                row.created_at,
+                row.updated_at,
+            ],
+        )?;
+        tx.commit()
+    }
+
+    pub fn get_firewall_policy(
+        &self,
+        id: &str,
+    ) -> Result<Option<FirewallPolicyRow>, rusqlite::Error> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT id, name, enabled, is_default, default_verdict, shadow_mode,
+                    config_json, created_at, updated_at
+             FROM firewall_policies WHERE id = ?1",
+            params![id],
+            firewall_policy_from_row,
+        )
+        .optional()
+    }
+
+    pub fn list_firewall_policies(&self) -> Result<Vec<FirewallPolicyRow>, rusqlite::Error> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, enabled, is_default, default_verdict, shadow_mode,
+                    config_json, created_at, updated_at
+             FROM firewall_policies ORDER BY name",
+        )?;
+        let rows = stmt.query_map([], firewall_policy_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+    }
+
+    /// Delete a firewall policy and all of its rules in one transaction.
+    /// Returns true when the policy itself existed.
+    pub fn delete_firewall_policy(&self, id: &str) -> Result<bool, rusqlite::Error> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM firewall_rules WHERE policy_id = ?1",
+            params![id],
+        )?;
+        let deleted = tx.execute("DELETE FROM firewall_policies WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
+    pub fn upsert_firewall_rule(&self, row: &FirewallRuleRow) -> Result<(), rusqlite::Error> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO firewall_rules (
+                id, policy_id, priority, label, stage, tool_name_glob,
+                skill_name_glob, verdict, config_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+                policy_id = excluded.policy_id,
+                priority = excluded.priority,
+                label = excluded.label,
+                stage = excluded.stage,
+                tool_name_glob = excluded.tool_name_glob,
+                skill_name_glob = excluded.skill_name_glob,
+                verdict = excluded.verdict,
+                config_json = excluded.config_json,
+                updated_at = excluded.updated_at",
+            params![
+                row.id,
+                row.policy_id,
+                row.priority,
+                row.label,
+                row.stage,
+                row.tool_name_glob,
+                row.skill_name_glob,
+                row.verdict,
+                row.config_json,
+                row.created_at,
+                row.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_firewall_rule(&self, id: &str) -> Result<Option<FirewallRuleRow>, rusqlite::Error> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT id, policy_id, priority, label, stage, tool_name_glob,
+                    skill_name_glob, verdict, config_json, created_at, updated_at
+             FROM firewall_rules WHERE id = ?1",
+            params![id],
+            firewall_rule_from_row,
+        )
+        .optional()
+    }
+
+    pub fn list_firewall_rules_by_policy(
+        &self,
+        policy_id: &str,
+    ) -> Result<Vec<FirewallRuleRow>, rusqlite::Error> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, policy_id, priority, label, stage, tool_name_glob,
+                    skill_name_glob, verdict, config_json, created_at, updated_at
+             FROM firewall_rules WHERE policy_id = ?1 ORDER BY priority, id",
+        )?;
+        let rows = stmt.query_map(params![policy_id], firewall_rule_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+    }
+
+    /// Alias for `list_firewall_rules_by_policy`.
+    pub fn list_firewall_rules(
+        &self,
+        policy_id: &str,
+    ) -> Result<Vec<FirewallRuleRow>, rusqlite::Error> {
+        self.list_firewall_rules_by_policy(policy_id)
+    }
+
+    pub fn delete_firewall_rule(&self, id: &str) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn();
+        let deleted = conn.execute("DELETE FROM firewall_rules WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn insert_firewall_event(&self, row: &FirewallEventRow) -> Result<(), rusqlite::Error> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO firewall_events (
+                id, ts_ms, request_id, run_id, session_id, policy_id, rule_id,
+                surface, tool_name, verdict, reason, metadata_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                row.id,
+                row.ts_ms,
+                row.request_id,
+                row.run_id,
+                row.session_id,
+                row.policy_id,
+                row.rule_id,
+                row.surface,
+                row.tool_name,
+                row.verdict,
+                row.reason,
+                row.metadata_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_firewall_events(
+        &self,
+        limit: usize,
+        verdict: Option<&str>,
+        surface: Option<&str>,
+        tool_name: Option<&str>,
+    ) -> Result<Vec<FirewallEventRow>, rusqlite::Error> {
+        let mut sql = String::from(
+            "SELECT id, ts_ms, request_id, run_id, session_id, policy_id, rule_id,
+                    surface, tool_name, verdict, reason, metadata_json
+             FROM firewall_events WHERE 1 = 1",
+        );
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if let Some(v) = verdict {
+            sql.push_str(" AND verdict = ?");
+            args.push(Box::new(v.to_string()));
+        }
+        if let Some(v) = surface {
+            sql.push_str(" AND surface = ?");
+            args.push(Box::new(v.to_string()));
+        }
+        if let Some(v) = tool_name {
+            sql.push_str(" AND tool_name = ?");
+            args.push(Box::new(v.to_string()));
+        }
+        sql.push_str(" ORDER BY ts_ms DESC, rowid DESC LIMIT ?");
+        let limit = if limit == 0 { 100 } else { limit };
+        args.push(Box::new(limit as i64));
+
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
+        let rows = stmt.query_map(params.as_slice(), firewall_event_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+    }
+
+    pub fn count_firewall_events_since(
+        &self,
+        since_ts_ms: i64,
+        verdict: Option<&str>,
+    ) -> Result<i64, rusqlite::Error> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT COUNT(*) FROM firewall_events
+             WHERE ts_ms >= ?1 AND (?2 IS NULL OR verdict = ?2)",
+            params![since_ts_ms, verdict],
+            |row| row.get(0),
+        )
+    }
+
+    pub fn purge_firewall_events_older_than(&self, ts_ms: i64) -> Result<usize, rusqlite::Error> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM firewall_events WHERE ts_ms < ?1",
+            params![ts_ms],
+        )
+    }
+
+    pub fn create_firewall_approval(
+        &self,
+        row: &FirewallApprovalRow,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO firewall_approvals (
+                id, created_at, expires_at, status, tool_name, args_hash,
+                rule_id, token_hash, resolved_by, resolved_at, note
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                row.id,
+                row.created_at,
+                row.expires_at,
+                row.status,
+                row.tool_name,
+                row.args_hash,
+                row.rule_id,
+                row.token_hash,
+                row.resolved_by,
+                row.resolved_at,
+                row.note,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Alias for `create_firewall_approval`.
+    pub fn create_approval(&self, row: &FirewallApprovalRow) -> Result<(), rusqlite::Error> {
+        self.create_firewall_approval(row)
+    }
+
+    pub fn get_firewall_approval(
+        &self,
+        id: &str,
+    ) -> Result<Option<FirewallApprovalRow>, rusqlite::Error> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT id, created_at, expires_at, status, tool_name, args_hash,
+                    rule_id, token_hash, resolved_by, resolved_at, note
+             FROM firewall_approvals WHERE id = ?1",
+            params![id],
+            firewall_approval_from_row,
+        )
+        .optional()
+    }
+
+    /// Alias for `get_firewall_approval`.
+    pub fn get_approval(&self, id: &str) -> Result<Option<FirewallApprovalRow>, rusqlite::Error> {
+        self.get_firewall_approval(id)
+    }
+
+    pub fn list_firewall_approvals(
+        &self,
+        status: Option<&str>,
+    ) -> Result<Vec<FirewallApprovalRow>, rusqlite::Error> {
+        let conn = self.conn();
+        let mut stmt = match status {
+            Some(_) => conn.prepare(
+                "SELECT id, created_at, expires_at, status, tool_name, args_hash,
+                        rule_id, token_hash, resolved_by, resolved_at, note
+                 FROM firewall_approvals WHERE status = ?1
+                 ORDER BY created_at DESC, rowid DESC",
+            )?,
+            None => conn.prepare(
+                "SELECT id, created_at, expires_at, status, tool_name, args_hash,
+                        rule_id, token_hash, resolved_by, resolved_at, note
+                 FROM firewall_approvals
+                 ORDER BY created_at DESC, rowid DESC",
+            )?,
+        };
+        let rows = match status {
+            Some(status) => stmt.query_map(params![status], firewall_approval_from_row)?,
+            None => stmt.query_map([], firewall_approval_from_row)?,
+        };
+        rows.collect::<Result<Vec<_>, _>>()
+    }
+
+    /// Alias for `list_firewall_approvals`.
+    pub fn list_approvals(
+        &self,
+        status: Option<&str>,
+    ) -> Result<Vec<FirewallApprovalRow>, rusqlite::Error> {
+        self.list_firewall_approvals(status)
+    }
+
+    /// Transition a pending approval to `status`, stamping `resolved_at`.
+    /// Returns false when the approval is missing or no longer pending.
+    pub fn resolve_firewall_approval(
+        &self,
+        id: &str,
+        status: &str,
+        resolved_by: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn();
+        let updated = conn.execute(
+            "UPDATE firewall_approvals
+             SET status = ?2, resolved_by = ?3, resolved_at = ?4, note = ?5
+             WHERE id = ?1 AND status = 'pending'",
+            params![id, status, resolved_by, Self::now_secs(), note],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Alias for `resolve_firewall_approval`.
+    pub fn resolve_approval(
+        &self,
+        id: &str,
+        status: &str,
+        resolved_by: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<bool, rusqlite::Error> {
+        self.resolve_firewall_approval(id, status, resolved_by, note)
+    }
+
+    /// Mark pending approvals whose `expires_at` is at or before `now` expired.
+    pub fn expire_old_firewall_approvals(&self, now: i64) -> Result<usize, rusqlite::Error> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE firewall_approvals SET status = 'expired'
+             WHERE status = 'pending' AND expires_at <= ?1",
+            params![now],
+        )
+    }
+
+    /// Alias for `expire_old_firewall_approvals`.
+    pub fn expire_old_approvals(&self, now: i64) -> Result<usize, rusqlite::Error> {
+        self.expire_old_firewall_approvals(now)
+    }
+
+    pub fn upsert_mcp_server(&self, row: &McpServerRow) -> Result<(), rusqlite::Error> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO mcp_servers (
+                id, name, endpoint, auth_mode, auth_encrypted, enabled, status,
+                last_checked_at, tools_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                endpoint = excluded.endpoint,
+                auth_mode = excluded.auth_mode,
+                auth_encrypted = excluded.auth_encrypted,
+                enabled = excluded.enabled,
+                status = excluded.status,
+                last_checked_at = excluded.last_checked_at,
+                tools_json = excluded.tools_json,
+                updated_at = excluded.updated_at",
+            params![
+                row.id,
+                row.name,
+                row.endpoint,
+                row.auth_mode,
+                row.auth_encrypted,
+                row.enabled as i64,
+                row.status,
+                row.last_checked_at,
+                row.tools_json,
+                row.created_at,
+                row.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_mcp_server(&self, id: &str) -> Result<Option<McpServerRow>, rusqlite::Error> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT id, name, endpoint, auth_mode, auth_encrypted, enabled, status,
+                    last_checked_at, tools_json, created_at, updated_at
+             FROM mcp_servers WHERE id = ?1",
+            params![id],
+            mcp_server_from_row,
+        )
+        .optional()
+    }
+
+    pub fn list_mcp_servers(&self) -> Result<Vec<McpServerRow>, rusqlite::Error> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, endpoint, auth_mode, auth_encrypted, enabled, status,
+                    last_checked_at, tools_json, created_at, updated_at
+             FROM mcp_servers ORDER BY name",
+        )?;
+        let rows = stmt.query_map([], mcp_server_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+    }
+
+    pub fn delete_mcp_server(&self, id: &str) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn();
+        let deleted = conn.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    /// Record a health-check outcome: status plus advertised tools.
+    /// Stamps `last_checked_at` and `updated_at` with the current time.
+    pub fn update_mcp_server_status_and_tools(
+        &self,
+        id: &str,
+        status: &str,
+        tools_json: Option<&str>,
+    ) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn();
+        let now = Self::now_secs();
+        let updated = conn.execute(
+            "UPDATE mcp_servers
+             SET status = ?2, tools_json = ?3, last_checked_at = ?4, updated_at = ?4
+             WHERE id = ?1",
+            params![id, status, tools_json, now],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn upsert_skill_manifest(&self, row: &SkillManifestRow) -> Result<(), rusqlite::Error> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO skill_manifests (
+                id, name, kind, source, manifest_json, risk_score, risk_band,
+                mode, findings_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                kind = excluded.kind,
+                source = excluded.source,
+                manifest_json = excluded.manifest_json,
+                risk_score = excluded.risk_score,
+                risk_band = excluded.risk_band,
+                mode = excluded.mode,
+                findings_json = excluded.findings_json,
+                updated_at = excluded.updated_at",
+            params![
+                row.id,
+                row.name,
+                row.kind,
+                row.source,
+                row.manifest_json,
+                row.risk_score,
+                row.risk_band,
+                row.mode,
+                row.findings_json,
+                row.created_at,
+                row.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_skill_manifest(
+        &self,
+        id: &str,
+    ) -> Result<Option<SkillManifestRow>, rusqlite::Error> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT id, name, kind, source, manifest_json, risk_score, risk_band,
+                    mode, findings_json, created_at, updated_at
+             FROM skill_manifests WHERE id = ?1",
+            params![id],
+            skill_manifest_from_row,
+        )
+        .optional()
+    }
+
+    pub fn list_skill_manifests(&self) -> Result<Vec<SkillManifestRow>, rusqlite::Error> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, kind, source, manifest_json, risk_score, risk_band,
+                    mode, findings_json, created_at, updated_at
+             FROM skill_manifests ORDER BY name",
+        )?;
+        let rows = stmt.query_map([], skill_manifest_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+    }
+
+    pub fn delete_skill_manifest(&self, id: &str) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn();
+        let deleted = conn.execute("DELETE FROM skill_manifests WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn set_skill_manifest_mode(&self, id: &str, mode: &str) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn();
+        let updated = conn.execute(
+            "UPDATE skill_manifests SET mode = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, mode, Self::now_secs()],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn insert_compliance_report(
+        &self,
+        row: &ComplianceReportRow,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO compliance_reports (
+                id, framework, declared_region, period_start, period_end,
+                sha256, signature_b64, payload_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                row.id,
+                row.framework,
+                row.declared_region,
+                row.period_start,
+                row.period_end,
+                row.sha256,
+                row.signature_b64,
+                row.payload_json,
+                row.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_compliance_report(
+        &self,
+        id: &str,
+    ) -> Result<Option<ComplianceReportRow>, rusqlite::Error> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT id, framework, declared_region, period_start, period_end,
+                    sha256, signature_b64, payload_json, created_at
+             FROM compliance_reports WHERE id = ?1",
+            params![id],
+            compliance_report_from_row,
+        )
+        .optional()
+    }
+
+    pub fn list_compliance_reports(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ComplianceReportRow>, rusqlite::Error> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, framework, declared_region, period_start, period_end,
+                    sha256, signature_b64, payload_json, created_at
+             FROM compliance_reports ORDER BY created_at DESC, rowid DESC LIMIT ?1",
+        )?;
+        let limit = if limit == 0 { 100 } else { limit };
+        let rows = stmt.query_map(params![limit as i64], compliance_report_from_row)?;
         rows.collect::<Result<Vec<_>, _>>()
     }
 }
@@ -1793,5 +2583,478 @@ mod governance_tests {
 
         first.summary = None;
         assert!(first.summary.is_none());
+    }
+
+    fn fw_policy(id: &str, name: &str, is_default: bool) -> FirewallPolicyRow {
+        FirewallPolicyRow {
+            id: id.into(),
+            name: name.into(),
+            enabled: true,
+            is_default,
+            default_verdict: "audit".into(),
+            shadow_mode: false,
+            config_json: "{}".into(),
+            created_at: 1_000,
+            updated_at: 1_000,
+        }
+    }
+
+    fn fw_rule(id: &str, policy_id: &str, priority: i64) -> FirewallRuleRow {
+        FirewallRuleRow {
+            id: id.into(),
+            policy_id: policy_id.into(),
+            priority,
+            label: format!("rule-{id}"),
+            stage: Some("tool_call".into()),
+            tool_name_glob: "*".into(),
+            skill_name_glob: None,
+            verdict: "audit".into(),
+            config_json: "{}".into(),
+            created_at: 1_000,
+            updated_at: 1_000,
+        }
+    }
+
+    fn fw_event(
+        id: &str,
+        ts_ms: i64,
+        verdict: &str,
+        surface: &str,
+        tool_name: &str,
+    ) -> FirewallEventRow {
+        FirewallEventRow {
+            id: id.into(),
+            ts_ms,
+            request_id: Some("req-1".into()),
+            run_id: None,
+            session_id: None,
+            policy_id: Some("fp1".into()),
+            rule_id: None,
+            surface: surface.into(),
+            tool_name: tool_name.into(),
+            verdict: verdict.into(),
+            reason: None,
+            metadata_json: None,
+        }
+    }
+
+    fn fw_approval(
+        id: &str,
+        created_at: i64,
+        expires_at: i64,
+        status: &str,
+    ) -> FirewallApprovalRow {
+        FirewallApprovalRow {
+            id: id.into(),
+            created_at,
+            expires_at,
+            status: status.into(),
+            tool_name: "fs.write".into(),
+            args_hash: "abc123".into(),
+            rule_id: Some("r1".into()),
+            token_hash: None,
+            resolved_by: None,
+            resolved_at: None,
+            note: None,
+        }
+    }
+
+    fn mcp_row(id: &str, name: &str) -> McpServerRow {
+        McpServerRow {
+            id: id.into(),
+            name: name.into(),
+            endpoint: "https://mcp.example.com/rpc".into(),
+            auth_mode: "bearer".into(),
+            auth_encrypted: Some("enc-secret".into()),
+            enabled: true,
+            status: "ok".into(),
+            last_checked_at: None,
+            tools_json: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+        }
+    }
+
+    fn skill_row(id: &str, name: &str, mode: &str, risk_score: i64) -> SkillManifestRow {
+        SkillManifestRow {
+            id: id.into(),
+            name: name.into(),
+            kind: "skill".into(),
+            source: "local".into(),
+            manifest_json: "{}".into(),
+            risk_score,
+            risk_band: "high".into(),
+            mode: mode.into(),
+            findings_json: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+        }
+    }
+
+    fn compliance_row(id: &str, created_at: i64) -> ComplianceReportRow {
+        ComplianceReportRow {
+            id: id.into(),
+            framework: "eu-ai-act".into(),
+            declared_region: Some("eu".into()),
+            period_start: 100,
+            period_end: 200,
+            sha256: format!("sha-{id}"),
+            signature_b64: "c2ln".into(),
+            payload_json: "{}".into(),
+            created_at,
+        }
+    }
+
+    #[test]
+    fn firewall_policy_crud_default_switching_and_cascade_delete() {
+        let db = Db::new_in_memory().unwrap();
+        db.upsert_firewall_policy(&fw_policy("fp-z", "Zeta", true))
+            .unwrap();
+        db.upsert_firewall_policy(&fw_policy("fp-a", "Alpha", false))
+            .unwrap();
+
+        let by_id = db.get_firewall_policy("fp-z").unwrap().unwrap();
+        assert_eq!(by_id.name, "Zeta");
+        assert!(by_id.is_default);
+        assert_eq!(by_id.default_verdict, "audit");
+        assert!(!by_id.shadow_mode);
+        // Policies list in name order, like guardrail policies.
+        let names: Vec<String> = db
+            .list_firewall_policies()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(names, vec!["Alpha".to_string(), "Zeta".to_string()]);
+
+        // A new default demotes the previous one atomically.
+        db.upsert_firewall_policy(&fw_policy("fp-a", "Alpha", true))
+            .unwrap();
+        assert!(db.get_firewall_policy("fp-a").unwrap().unwrap().is_default);
+        assert!(!db.get_firewall_policy("fp-z").unwrap().unwrap().is_default);
+
+        // Upsert on the same id updates in place.
+        let mut updated = fw_policy("fp-z", "Zeta", false);
+        updated.default_verdict = "deny".into();
+        updated.shadow_mode = true;
+        db.upsert_firewall_policy(&updated).unwrap();
+        let fetched = db.get_firewall_policy("fp-z").unwrap().unwrap();
+        assert_eq!(fetched.default_verdict, "deny");
+        assert!(fetched.shadow_mode);
+        assert_eq!(db.list_firewall_policies().unwrap().len(), 2);
+
+        // Deleting a policy cascades to its rules only.
+        db.upsert_firewall_rule(&fw_rule("r1", "fp-z", 10)).unwrap();
+        db.upsert_firewall_rule(&fw_rule("r2", "fp-z", 20)).unwrap();
+        db.upsert_firewall_rule(&fw_rule("r3", "fp-a", 10)).unwrap();
+        assert!(db.delete_firewall_policy("fp-z").unwrap());
+        assert!(!db.delete_firewall_policy("fp-z").unwrap());
+        assert!(db.get_firewall_policy("fp-z").unwrap().is_none());
+        assert!(db.list_firewall_rules_by_policy("fp-z").unwrap().is_empty());
+        assert_eq!(db.list_firewall_rules_by_policy("fp-a").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn firewall_rules_upsert_priority_ordering_and_delete() {
+        let db = Db::new_in_memory().unwrap();
+        db.upsert_firewall_policy(&fw_policy("fp1", "Main", true))
+            .unwrap();
+        // Inserted out of order; ties on priority break by id.
+        db.upsert_firewall_rule(&fw_rule("r-b", "fp1", 20)).unwrap();
+        db.upsert_firewall_rule(&fw_rule("r-a", "fp1", 10)).unwrap();
+        db.upsert_firewall_rule(&fw_rule("r-c", "fp1", 10)).unwrap();
+        db.upsert_firewall_rule(&fw_rule("r-other", "fp2", 1))
+            .unwrap();
+
+        let ids: Vec<String> = db
+            .list_firewall_rules_by_policy("fp1")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["r-a".to_string(), "r-c".to_string(), "r-b".to_string()]
+        );
+        // Alias agrees.
+        assert_eq!(db.list_firewall_rules("fp1").unwrap().len(), 3);
+
+        // Upsert updates priority/verdict and moves the rule in ordering.
+        let mut moved = fw_rule("r-b", "fp1", 5);
+        moved.verdict = "deny".into();
+        moved.updated_at = 2_000;
+        db.upsert_firewall_rule(&moved).unwrap();
+        let fetched = db.get_firewall_rule("r-b").unwrap().unwrap();
+        assert_eq!(fetched.verdict, "deny");
+        assert_eq!(fetched.priority, 5);
+        assert_eq!(
+            db.list_firewall_rules_by_policy("fp1").unwrap()[0].id,
+            "r-b"
+        );
+
+        assert!(db.delete_firewall_rule("r-a").unwrap());
+        assert!(!db.delete_firewall_rule("r-a").unwrap());
+        assert!(db.get_firewall_rule("r-a").unwrap().is_none());
+        assert_eq!(db.list_firewall_rules_by_policy("fp1").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn firewall_events_ordering_filters_count_and_purge() {
+        let db = Db::new_in_memory().unwrap();
+        db.insert_firewall_event(&fw_event("e1", 100, "allow", "mcp", "fs.read"))
+            .unwrap();
+        db.insert_firewall_event(&fw_event("e2", 200, "deny", "mcp", "fs.write"))
+            .unwrap();
+        // Same ts_ms as e2: rowid DESC puts the later insert first.
+        db.insert_firewall_event(&fw_event("e3", 200, "allow", "skill", "scan"))
+            .unwrap();
+        db.insert_firewall_event(&fw_event("e4", 300, "deny", "mcp", "fs.read"))
+            .unwrap();
+
+        let ids = |rows: Vec<FirewallEventRow>| rows.into_iter().map(|e| e.id).collect::<Vec<_>>();
+        let all = db.list_firewall_events(0, None, None, None).unwrap();
+        assert_eq!(
+            ids(all),
+            vec![
+                "e4".to_string(),
+                "e3".to_string(),
+                "e2".to_string(),
+                "e1".to_string()
+            ]
+        );
+        assert_eq!(
+            db.list_firewall_events(2, None, None, None).unwrap().len(),
+            2
+        );
+
+        let denied = db
+            .list_firewall_events(100, Some("deny"), None, None)
+            .unwrap();
+        assert_eq!(ids(denied), vec!["e4".to_string(), "e2".to_string()]);
+        let skill = db
+            .list_firewall_events(100, None, Some("skill"), None)
+            .unwrap();
+        assert_eq!(ids(skill), vec!["e3".to_string()]);
+        let writes = db
+            .list_firewall_events(100, None, None, Some("fs.write"))
+            .unwrap();
+        assert_eq!(ids(writes), vec!["e2".to_string()]);
+        let combined = db
+            .list_firewall_events(100, Some("allow"), Some("mcp"), None)
+            .unwrap();
+        assert_eq!(ids(combined), vec!["e1".to_string()]);
+
+        assert_eq!(db.count_firewall_events_since(200, None).unwrap(), 3);
+        assert_eq!(
+            db.count_firewall_events_since(200, Some("deny")).unwrap(),
+            2
+        );
+        assert_eq!(db.count_firewall_events_since(0, Some("allow")).unwrap(), 2);
+        assert_eq!(db.count_firewall_events_since(301, None).unwrap(), 0);
+
+        // Purge is strict: ts_ms < cutoff (e1 only), then nothing left to purge.
+        assert_eq!(db.purge_firewall_events_older_than(200).unwrap(), 1);
+        assert_eq!(db.purge_firewall_events_older_than(200).unwrap(), 0);
+        assert_eq!(db.count_firewall_events_since(0, None).unwrap(), 3);
+    }
+
+    #[test]
+    fn firewall_approvals_lifecycle_expire_and_aliases() {
+        let db = Db::new_in_memory().unwrap();
+        db.create_approval(&fw_approval("a1", 100, 500, "pending"))
+            .unwrap();
+        db.create_firewall_approval(&fw_approval("a2", 200, 5_000, "pending"))
+            .unwrap();
+        db.create_firewall_approval(&fw_approval("a3", 300, 500, "approved"))
+            .unwrap();
+        db.create_firewall_approval(&fw_approval("a4", 400, 500, "pending"))
+            .unwrap();
+
+        // Newest first by created_at.
+        let ids: Vec<String> = db
+            .list_firewall_approvals(None)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "a4".to_string(),
+                "a3".to_string(),
+                "a2".to_string(),
+                "a1".to_string()
+            ]
+        );
+        let pending: Vec<String> = db
+            .list_approvals(Some("pending"))
+            .unwrap()
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(
+            pending,
+            vec!["a4".to_string(), "a2".to_string(), "a1".to_string()]
+        );
+
+        // Resolve stamps resolver fields; missing ids report false.
+        assert!(db
+            .resolve_firewall_approval("a1", "approved", Some("admin"), Some("ok"))
+            .unwrap());
+        let resolved = db.get_approval("a1").unwrap().unwrap();
+        assert_eq!(resolved.status, "approved");
+        assert_eq!(resolved.resolved_by.as_deref(), Some("admin"));
+        assert_eq!(resolved.note.as_deref(), Some("ok"));
+        assert!(resolved.resolved_at.is_some());
+        assert!(db
+            .resolve_approval("a2", "denied", Some("admin"), None)
+            .unwrap());
+        assert!(!db
+            .resolve_firewall_approval("missing", "approved", None, None)
+            .unwrap());
+
+        // Expiry at now=1000: only pending a4 (expires 500) flips; the
+        // terminal approved a3/a1 keep their status despite past expiry.
+        assert_eq!(db.expire_old_firewall_approvals(1_000).unwrap(), 1);
+        assert_eq!(
+            db.get_firewall_approval("a4").unwrap().unwrap().status,
+            "expired"
+        );
+        assert_eq!(
+            db.get_firewall_approval("a3").unwrap().unwrap().status,
+            "approved"
+        );
+        assert_eq!(db.expire_old_approvals(1_000).unwrap(), 0);
+        assert!(db.get_firewall_approval("missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn mcp_servers_crud_status_update_and_auth_not_serialized() {
+        let db = Db::new_in_memory().unwrap();
+        db.upsert_mcp_server(&mcp_row("s1", "zeta")).unwrap();
+        db.upsert_mcp_server(&mcp_row("s2", "alpha")).unwrap();
+
+        let fetched = db.get_mcp_server("s1").unwrap().unwrap();
+        assert_eq!(fetched.endpoint, "https://mcp.example.com/rpc");
+        assert!(fetched.enabled);
+        // Opaque ciphertext is readable server-side but never serialized out.
+        assert_eq!(fetched.auth_encrypted.as_deref(), Some("enc-secret"));
+        let json = serde_json::to_string(&fetched).unwrap();
+        assert!(!json.contains("enc-secret"), "auth leaked in JSON: {json}");
+        assert!(!json.contains("auth_encrypted"), "auth key in JSON: {json}");
+
+        // Listed by name.
+        let names: Vec<String> = db
+            .list_mcp_servers()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, vec!["alpha".to_string(), "zeta".to_string()]);
+
+        // Upsert updates in place.
+        let mut updated = mcp_row("s1", "zeta");
+        updated.endpoint = "https://mcp2.example.com/rpc".into();
+        updated.updated_at = 2_000;
+        db.upsert_mcp_server(&updated).unwrap();
+        assert_eq!(db.list_mcp_servers().unwrap().len(), 2);
+        assert_eq!(
+            db.get_mcp_server("s1").unwrap().unwrap().endpoint,
+            "https://mcp2.example.com/rpc"
+        );
+
+        // Status/tools probe update stamps last_checked_at.
+        assert!(db
+            .update_mcp_server_status_and_tools("s1", "degraded", Some("[\"fs.read\"]"))
+            .unwrap());
+        let probed = db.get_mcp_server("s1").unwrap().unwrap();
+        assert_eq!(probed.status, "degraded");
+        assert_eq!(probed.tools_json.as_deref(), Some("[\"fs.read\"]"));
+        assert!(probed.last_checked_at.is_some());
+        assert!(!db
+            .update_mcp_server_status_and_tools("missing", "ok", None)
+            .unwrap());
+
+        assert!(db.delete_mcp_server("s1").unwrap());
+        assert!(!db.delete_mcp_server("s1").unwrap());
+        assert!(db.get_mcp_server("s1").unwrap().is_none());
+    }
+
+    #[test]
+    fn skill_manifests_crud_and_set_mode() {
+        let db = Db::new_in_memory().unwrap();
+        db.upsert_skill_manifest(&skill_row("sk1", "zeta", "allow", 80))
+            .unwrap();
+        db.upsert_skill_manifest(&skill_row("sk2", "alpha", "allow", 10))
+            .unwrap();
+
+        let fetched = db.get_skill_manifest("sk1").unwrap().unwrap();
+        assert_eq!(fetched.risk_score, 80);
+        assert_eq!(fetched.risk_band, "high");
+        assert_eq!(fetched.mode, "allow");
+
+        let names: Vec<String> = db
+            .list_skill_manifests()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, vec!["alpha".to_string(), "zeta".to_string()]);
+
+        assert!(db.set_skill_manifest_mode("sk1", "quarantine").unwrap());
+        assert_eq!(
+            db.get_skill_manifest("sk1").unwrap().unwrap().mode,
+            "quarantine"
+        );
+        assert!(!db.set_skill_manifest_mode("missing", "allow").unwrap());
+
+        // Upsert can refresh manifest/risk fields.
+        let mut updated = skill_row("sk1", "zeta", "quarantine", 95);
+        updated.manifest_json = "{\"name\":\"zeta\",\"v\":2}".into();
+        db.upsert_skill_manifest(&updated).unwrap();
+        let refreshed = db.get_skill_manifest("sk1").unwrap().unwrap();
+        assert_eq!(refreshed.risk_score, 95);
+        assert_eq!(db.list_skill_manifests().unwrap().len(), 2);
+
+        assert!(db.delete_skill_manifest("sk2").unwrap());
+        assert!(!db.delete_skill_manifest("sk2").unwrap());
+        assert!(db.get_skill_manifest("sk2").unwrap().is_none());
+    }
+
+    #[test]
+    fn compliance_reports_insert_list_ordering_and_get() {
+        let db = Db::new_in_memory().unwrap();
+        db.insert_compliance_report(&compliance_row("r1", 100))
+            .unwrap();
+        db.insert_compliance_report(&compliance_row("r2", 300))
+            .unwrap();
+        db.insert_compliance_report(&compliance_row("r3", 200))
+            .unwrap();
+
+        let fetched = db.get_compliance_report("r2").unwrap().unwrap();
+        assert_eq!(fetched.framework, "eu-ai-act");
+        assert_eq!(fetched.declared_region.as_deref(), Some("eu"));
+        assert_eq!(fetched.sha256, "sha-r2");
+        assert!(db.get_compliance_report("missing").unwrap().is_none());
+
+        // Newest first by created_at; limit caps, 0 falls back to 100.
+        let ids: Vec<String> = db
+            .list_compliance_reports(10)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["r2".to_string(), "r3".to_string(), "r1".to_string()]
+        );
+        let capped: Vec<String> = db
+            .list_compliance_reports(2)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(capped, vec!["r2".to_string(), "r3".to_string()]);
+        assert_eq!(db.list_compliance_reports(0).unwrap().len(), 3);
     }
 }
